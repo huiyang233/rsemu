@@ -4,12 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["unicorn"]
+unicorn = ["dep:rsemu-cpu-unicorn"]
+
 [dependencies]
-rsemu-core.workspace = true
-rsemu-cpu-unicorn.workspace = true
+rsemu-core = { workspace = true, default-features = false }
+rsemu-cpu-interp.workspace = true
+rsemu-cpu-unicorn = { workspace = true, optional = true }
 rsemu-ip-stm32.workspace = true
 rsemu-ip-esp32.workspace = true
-rsemu-peripherals.workspace = true
+rsemu-peripherals = { workspace = true, default-features = false }
 rsemu-svd.workspace = true
 serde.workspace = true
 serde_json = "1.0"

@@ -7,7 +7,7 @@
 pub mod builder;
 pub mod schema;
 
-pub use builder::{BoardDevices, BoardHandles, SocBuilder};
+pub use builder::{BoardDevices, BoardHandles, CpuEngine, SocBuilder};
 pub use schema::{
     AliasConfig, BitBandConfig, FallbackRangeConfig, IntcConfig, MemoryRegionEntryConfig,
     SocArchConfig, SocConfig, SocPeripheralConfig,

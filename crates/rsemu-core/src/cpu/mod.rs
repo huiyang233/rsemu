@@ -1,4 +1,6 @@
+#[cfg(feature = "legacy-unicorn")]
 pub mod armv7em;
+#[cfg(feature = "legacy-unicorn")]
 pub mod armv7m;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -16,7 +16,7 @@ use rsemu_peripherals::PinMapping;
 use rsemu_peripherals::display::St7789;
 use rsemu_peripherals::ssd1306::Ssd1306I2c;
 use rsemu_soc::schema::parse_u64_addr;
-use rsemu_soc::{BoardDevices, SocBuilder};
+use rsemu_soc::{BoardDevices, CpuEngine, SocBuilder};
 
 struct CaptureUart {
     tx: Arc<Mutex<Vec<u8>>>,
@@ -139,6 +139,7 @@ impl GpioListener for CaptureGpio {
 struct Args {
     soc: String,
     bin: String,
+    backend: String,
     load_addr: Option<u64>,
     run_ms: Option<u64>,
     max_insns: u64,
@@ -162,6 +163,11 @@ fn parse_args() -> Result<Args, String> {
     let mut it = env::args().skip(1);
     let mut soc = None;
     let mut bin = None;
+    let mut backend = if cfg!(feature = "unicorn") {
+        "unicorn".to_string()
+    } else {
+        "interp".to_string()
+    };
     let mut load_addr = None;
     let mut run_ms = None;
     let mut max_insns = 500_000u64;
@@ -185,6 +191,7 @@ fn parse_args() -> Result<Args, String> {
         match flag.as_str() {
             "--soc" => soc = Some(next()?),
             "--bin" | "--fw" => bin = Some(next()?),
+            "--backend" => backend = next()?,
             "--load-addr" => load_addr = Some(parse_u64_addr(&next()?)?),
             "--run-ms" => {
                 run_ms = Some(next()?.parse::<u64>().map_err(|e| format!("run-ms: {e}"))?)
@@ -262,6 +269,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         soc: soc.ok_or_else(|| "missing --soc".to_string())?,
         bin: bin.ok_or_else(|| "missing --bin".to_string())?,
+        backend,
         load_addr,
         run_ms,
         max_insns,
@@ -460,7 +468,14 @@ fn main() -> Result<(), String> {
             ));
     }
 
-    let (mut machine, handles) = SocBuilder::build(&config, svd_xml.as_deref(), devices)?;
+    let engine = match args.backend.as_str() {
+        "interp" => CpuEngine::Interp,
+        #[cfg(feature = "unicorn")]
+        "unicorn" => CpuEngine::Unicorn,
+        other => return Err(format!("unknown or disabled --backend '{other}'")),
+    };
+    let (mut machine, handles) =
+        SocBuilder::build_with_engine(&config, svd_xml.as_deref(), devices, engine)?;
 
     let default_load = args
         .load_addr
@@ -495,11 +510,19 @@ fn main() -> Result<(), String> {
     machine.reset()?;
 
     // Run either by virtual time or by instruction budget.
+    let run_start = std::time::Instant::now();
     let stop_reason = if let Some(ms) = args.run_ms {
         machine.run_for_ps(ms_to_ps(ms))?
     } else {
         let (_insns, reason) = machine.run_insns_with_reason(args.max_insns)?;
         reason
+    };
+    let elapsed = run_start.elapsed();
+    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+    let mips = if elapsed.as_secs_f64() > 0.0 {
+        (machine.total_insns() as f64) / elapsed.as_secs_f64() / 1_000_000.0
+    } else {
+        0.0
     };
 
     for (line, rising) in &args.exti {
@@ -517,8 +540,11 @@ fn main() -> Result<(), String> {
     let gpios = gpio_log.lock().map(|v| v.clone()).unwrap_or_default();
 
     println!("soc={}", config.id);
+    println!("backend={}", args.backend);
     println!("stop_reason={stop_reason:?}");
     println!("insns={}", machine.total_insns());
+    println!("elapsed_ms={elapsed_ms:.3}");
+    println!("mips={mips:.2}");
     println!("virtual_time_us={}", machine.now_ps() / 1_000_000);
     println!("cpu_hz={}", machine.clocks().hz(&config.cpu_clock_domain));
     println!("pc=0x{:08x}", machine.pc());

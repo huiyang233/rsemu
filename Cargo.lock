@@ -2978,6 +2978,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsemu-cpu-interp"
+version = "0.1.0"
+dependencies = [
+ "rsemu-core",
+ "tracing",
+]
+
+[[package]]
 name = "rsemu-cpu-unicorn"
 version = "0.1.0"
 dependencies = [
@@ -3035,6 +3043,7 @@ name = "rsemu-soc"
 version = "0.1.0"
 dependencies = [
  "rsemu-core",
+ "rsemu-cpu-interp",
  "rsemu-cpu-unicorn",
  "rsemu-ip-esp32",
  "rsemu-ip-stm32",

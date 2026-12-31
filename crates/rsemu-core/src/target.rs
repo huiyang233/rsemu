@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::cpu::{ArchitectureId, CpuCore};
+use crate::cpu::ArchitectureId;
+#[cfg(feature = "legacy-unicorn")]
+use crate::cpu::CpuCore;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryRegion {
@@ -66,6 +68,7 @@ pub struct TargetSpec {
     pub peripherals: Vec<PeripheralSpec>,
 }
 
+#[cfg(feature = "legacy-unicorn")]
 impl CpuType {
     /// Construct a boxed CPU core for this type.
     /// Adding a new CPU variant only requires updating this method + the enum.

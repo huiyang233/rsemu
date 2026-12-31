@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/rsemu-core",
+    "crates/rsemu-cpu-interp",
     "crates/rsemu-cpu-unicorn",
     "crates/rsemu-ip-stm32",
     "crates/rsemu-ip-esp32",
@@ -22,6 +23,7 @@ version = "0.1.0"
 [workspace.dependencies]
 # Internal crates
 rsemu-core = { path = "crates/rsemu-core" }
+rsemu-cpu-interp = { path = "crates/rsemu-cpu-interp" }
 rsemu-cpu-unicorn = { path = "crates/rsemu-cpu-unicorn" }
 rsemu-ip-stm32 = { path = "crates/rsemu-ip-stm32" }
 rsemu-ip-esp32 = { path = "crates/rsemu-ip-esp32" }
@@ -47,6 +49,9 @@ lto = "fat"
 codegen-units = 1
 
 [profile.dev.package.rsemu-core]
+opt-level = 3
+
+[profile.dev.package.rsemu-cpu-interp]
 opt-level = 3
 
 [profile.dev.package.rsemu-peripherals]

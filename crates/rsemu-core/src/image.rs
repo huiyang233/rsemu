@@ -12,6 +12,15 @@ pub enum FirmwareFormat {
 pub struct FirmwareLoader;
 
 impl FirmwareLoader {
+    /// Loads a firmware image from raw bytes, auto-detecting ELF32 vs flat binary.
+    pub fn load_bytes(bytes: &[u8], default_bin_address: u64) -> Result<FirmwareImage, String> {
+        if bytes.len() >= 4 && &bytes[0..4] == b"\x7FELF" {
+            parse_elf32(bytes)
+        } else {
+            Ok(FirmwareImage::from_bin(default_bin_address, bytes))
+        }
+    }
+
     pub fn load_file(
         path: impl AsRef<Path>,
         default_bin_address: u64,

@@ -8,6 +8,11 @@ use rsemu_core::{
     AddressSpace, AliasRegion, AnalogSource, BitBandRegion, ClockTree, CpuBackend, GpioListener,
     I2cSlave, InterruptController, MemorySegment, MmioPeripheral, SimMachine, SpiSlave, UartDevice,
 };
+use rsemu_cpu_interp::{
+    ArmMProfile as InterpArmMProfile, InterpArmM, InterpRiscv32,
+    Riscv32Profile as InterpRiscv32Profile,
+};
+#[cfg(feature = "unicorn")]
 use rsemu_cpu_unicorn::{ArmMProfile, Riscv32Profile, UnicornArmM, UnicornRiscv32};
 use rsemu_ip_esp32::{
     Esp32C3Efuse, Esp32C3Gpio, Esp32C3I2c, Esp32C3IntController, Esp32C3IntMatrixMmio,
@@ -47,23 +52,50 @@ pub struct BoardHandles {
     pub esp32_gpio_inputs: HashMap<String, Esp32GpioInputHandle>,
 }
 
+/// Selectable CPU execution backend for `SocBuilder::build_with_engine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CpuEngine {
+    /// Pure-Rust, WASM-compatible interpreter backend (`rsemu-cpu-interp`).
+    #[cfg_attr(not(feature = "unicorn"), default)]
+    Interp,
+    /// Native Unicorn/QEMU TCG backend (`rsemu-cpu-unicorn`).
+    #[cfg(feature = "unicorn")]
+    #[cfg_attr(feature = "unicorn", default)]
+    Unicorn,
+}
+
 /// Assembles declarative `SocConfig` manifests into live `SimMachine` instances.
 pub struct SocBuilder;
 
 impl SocBuilder {
+    /// Parses a `SocConfig` JSON manifest from an in-memory string (WASM-friendly).
+    pub fn load_config_str(raw: &str) -> Result<SocConfig, String> {
+        serde_json::from_str(raw).map_err(|e| format!("failed to parse SoC config: {e}"))
+    }
+
     /// Loads a `SocConfig` JSON file from disk.
     pub fn load_config(path: &Path) -> Result<SocConfig, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read SoC config '{}': {e}", path.display()))?;
-        serde_json::from_str(&raw)
+        Self::load_config_str(&raw)
             .map_err(|e| format!("failed to parse SoC config '{}': {e}", path.display()))
     }
 
-    /// Assembles a `SimMachine` and returns attached interactive board handles.
+    /// Assembles a `SimMachine` using the default engine (`Unicorn` when enabled, else `Interp`).
     pub fn build(
         config: &SocConfig,
         svd_xml: Option<&str>,
+        devices: BoardDevices,
+    ) -> Result<(SimMachine, BoardHandles), String> {
+        Self::build_with_engine(config, svd_xml, devices, CpuEngine::default())
+    }
+
+    /// Assembles a `SimMachine` with an explicitly chosen CPU backend engine.
+    pub fn build_with_engine(
+        config: &SocConfig,
+        svd_xml: Option<&str>,
         mut devices: BoardDevices,
+        engine: CpuEngine,
     ) -> Result<(SimMachine, BoardHandles), String> {
         let mut space = AddressSpace::new();
         let mut handles = BoardHandles::default();
@@ -227,8 +259,29 @@ impl SocBuilder {
             }
         }
 
-        let cpu: Box<dyn CpuBackend> = match config.arch {
-            SocArchConfig::ArmM => {
+        let cpu: Box<dyn CpuBackend> = match (engine, config.arch) {
+            (CpuEngine::Interp, SocArchConfig::ArmM) => {
+                let profile = match config.cpu_profile.as_str() {
+                    "cortex_m0" => InterpArmMProfile::CortexM0,
+                    "cortex_m0plus" => InterpArmMProfile::CortexM0Plus,
+                    "cortex_m3" => InterpArmMProfile::CortexM3,
+                    "cortex_m4" => InterpArmMProfile::CortexM4,
+                    "cortex_m7" => InterpArmMProfile::CortexM7,
+                    "cortex_m33" => InterpArmMProfile::CortexM33,
+                    other => return Err(format!("unknown ARM-M cpu_profile '{other}'")),
+                };
+                Box::new(InterpArmM::new(profile)?)
+            }
+            (CpuEngine::Interp, SocArchConfig::Riscv32) => {
+                let profile = match config.cpu_profile.as_str() {
+                    "rv32imc" => InterpRiscv32Profile::Rv32Imc,
+                    "rv32imac" => InterpRiscv32Profile::Rv32Imac,
+                    other => return Err(format!("unknown RISC-V cpu_profile '{other}'")),
+                };
+                Box::new(InterpRiscv32::new(profile)?)
+            }
+            #[cfg(feature = "unicorn")]
+            (CpuEngine::Unicorn, SocArchConfig::ArmM) => {
                 let profile = match config.cpu_profile.as_str() {
                     "cortex_m0" => ArmMProfile::CortexM0,
                     "cortex_m0plus" => ArmMProfile::CortexM0Plus,
@@ -240,7 +293,8 @@ impl SocBuilder {
                 };
                 Box::new(UnicornArmM::new(profile)?)
             }
-            SocArchConfig::Riscv32 => {
+            #[cfg(feature = "unicorn")]
+            (CpuEngine::Unicorn, SocArchConfig::Riscv32) => {
                 let profile = match config.cpu_profile.as_str() {
                     "rv32imc" => Riscv32Profile::Rv32Imc,
                     "rv32imac" => Riscv32Profile::Rv32Imac,
@@ -527,6 +581,57 @@ mod tests {
         let entry = parse_u64_addr(&esp_cfg.entry_addr).unwrap();
         let mut prog = vec![0u8; 16];
         // addi a0, x0, 99; wfi; jal x0, 0
+        prog[0..4].copy_from_slice(&0x0630_0513u32.to_le_bytes());
+        prog[4..8].copy_from_slice(&0x1050_0073u32.to_le_bytes());
+        prog[8..12].copy_from_slice(&0x0000_006Fu32.to_le_bytes());
+        esp.address_space_mut().load_bytes(entry, &prog).unwrap();
+        esp.reset().unwrap();
+        let report = esp.step_quantum(16).unwrap();
+        assert_eq!(report.stop_reason, StopReason::Wfi);
+        assert_eq!(esp.read_reg(10).unwrap(), 99);
+    }
+
+    #[test]
+    fn builds_and_runs_with_interp_engine() {
+        for file in ["stm32f103.json", "stm32f407.json", "stm32g431.json"] {
+            let cfg = load_soc(file);
+            let (mut machine, _handles) = SocBuilder::build_with_engine(
+                &cfg,
+                None,
+                BoardDevices::default(),
+                CpuEngine::Interp,
+            )
+            .unwrap();
+            let mut flash = vec![0u8; 32];
+            flash[0..4].copy_from_slice(&0x2000_2000u32.to_le_bytes());
+            flash[4..8].copy_from_slice(&0x0800_0009u32.to_le_bytes());
+            flash[8..10].copy_from_slice(&0x202Au16.to_le_bytes());
+            flash[10..12].copy_from_slice(&0xBF30u16.to_le_bytes());
+            flash[12..14].copy_from_slice(&0xE7FEu16.to_le_bytes());
+            machine
+                .address_space_mut()
+                .load_bytes(0x0800_0000, &flash)
+                .unwrap();
+            machine.reset().unwrap();
+            let report = machine.step_quantum(16).unwrap();
+            assert_eq!(
+                report.stop_reason,
+                StopReason::Wfi,
+                "interp failed for {file}"
+            );
+            assert_eq!(machine.read_reg(0).unwrap(), 42, "interp failed for {file}");
+        }
+
+        let esp_cfg = load_soc("esp32c3.json");
+        let (mut esp, _handles) = SocBuilder::build_with_engine(
+            &esp_cfg,
+            None,
+            BoardDevices::default(),
+            CpuEngine::Interp,
+        )
+        .unwrap();
+        let entry = parse_u64_addr(&esp_cfg.entry_addr).unwrap();
+        let mut prog = vec![0u8; 16];
         prog[0..4].copy_from_slice(&0x0630_0513u32.to_le_bytes());
         prog[4..8].copy_from_slice(&0x1050_0073u32.to_le_bytes());
         prog[8..12].copy_from_slice(&0x0000_006Fu32.to_le_bytes());

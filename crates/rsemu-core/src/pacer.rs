@@ -1,6 +1,8 @@
 //! Decoupled wall-clock pacing for real-time visualization vs deterministic full-speed tests.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 use crate::time::SimTimePs;
@@ -16,6 +18,7 @@ pub enum PacingMode {
 }
 
 /// Host wall-clock pacer decoupled from virtual hardware timing.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub struct RealTimePacer {
     mode: PacingMode,
@@ -24,12 +27,14 @@ pub struct RealTimePacer {
     last_ratio: f64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for RealTimePacer {
     fn default() -> Self {
         Self::new(PacingMode::AsFastAsPossible)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl RealTimePacer {
     /// Creates a new pacer in the requested mode.
     pub fn new(mode: PacingMode) -> Self {
@@ -89,5 +94,41 @@ impl RealTimePacer {
     /// Returns the most recently computed `virtual_time / wall_time` ratio.
     pub fn speed_ratio(&self) -> f64 {
         self.last_ratio
+    }
+}
+
+/// No-op pacer on `wasm32`, where the browser host drives frame pacing via `requestAnimationFrame`.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Default)]
+pub struct RealTimePacer {
+    mode: PacingMode,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl RealTimePacer {
+    /// Creates a new pacer in the requested mode.
+    pub fn new(mode: PacingMode) -> Self {
+        Self { mode }
+    }
+
+    /// Returns the active pacing mode.
+    pub fn mode(&self) -> PacingMode {
+        self.mode
+    }
+
+    /// Changes pacing mode (no-op on `wasm32`).
+    pub fn set_mode(&mut self, mode: PacingMode, _now_ps: SimTimePs) {
+        self.mode = mode;
+    }
+
+    /// Resets the correlation anchor (no-op on `wasm32`).
+    pub fn reset_anchor(&mut self, _now_ps: SimTimePs) {}
+
+    /// No-op on `wasm32`; browser hosts control wall-clock scheduling.
+    pub fn pace(&mut self, _now_ps: SimTimePs) {}
+
+    /// Returns `1.0` on `wasm32` where wall-clock pacing is managed externally.
+    pub fn speed_ratio(&self) -> f64 {
+        1.0
     }
 }
