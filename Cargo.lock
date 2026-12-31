@@ -2978,6 +2978,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsemu-cpu-unicorn"
+version = "0.1.0"
+dependencies = [
+ "rsemu-core",
+ "tracing",
+ "unicorn-engine",
+ "unicorn-engine-sys",
+]
+
+[[package]]
 name = "rsemu-gui"
 version = "0.1.0"
 dependencies = [
@@ -2993,6 +3003,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsemu-ip-esp32"
+version = "0.1.0"
+dependencies = [
+ "rsemu-core",
+ "tracing",
+]
+
+[[package]]
+name = "rsemu-ip-stm32"
+version = "0.1.0"
+dependencies = [
+ "rsemu-core",
+ "tracing",
+]
+
+[[package]]
 name = "rsemu-peripherals"
 version = "0.1.0"
 dependencies = [
@@ -3001,6 +3027,21 @@ dependencies = [
  "rsemu-core",
  "serde",
  "serde_yaml",
+ "tracing",
+]
+
+[[package]]
+name = "rsemu-soc"
+version = "0.1.0"
+dependencies = [
+ "rsemu-core",
+ "rsemu-cpu-unicorn",
+ "rsemu-ip-esp32",
+ "rsemu-ip-stm32",
+ "rsemu-peripherals",
+ "rsemu-svd",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 

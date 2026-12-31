@@ -1,0 +1,11 @@
+[package]
+name = "rsemu-cpu-unicorn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rsemu-core.workspace = true
+unicorn-engine.workspace = true
+unicorn-engine-sys = "2.1.5"
+tracing.workspace = true
