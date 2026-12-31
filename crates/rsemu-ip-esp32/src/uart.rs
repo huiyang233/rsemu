@@ -59,9 +59,12 @@ impl Esp32C3Uart {
 
     fn frame_time_ps(&self, ctx: &SimContext<'_>) -> SimTimePs {
         let clk = ctx.clock_hz(&self.clock_domain).max(1);
-        let div_int = u64::from((self.clkdiv & 0x0FFF_FFFF).max(1));
-        let baud = (clk / div_int).max(1);
-        cycles_to_ps(10, baud).max(1)
+        // ESP32 TRM UART_CLKDIV_REG: bits 11:0 = integer divider, bits 23:20 = fractional (1/16).
+        let div_int = u64::from(self.clkdiv & 0xFFF).max(1);
+        let div_frag = u64::from((self.clkdiv >> 20) & 0xF);
+        let total_sixteenths = div_int.saturating_mul(16).saturating_add(div_frag).max(1);
+        let baud = clk.saturating_mul(16) / total_sixteenths;
+        cycles_to_ps(10, baud.max(1)).max(1)
     }
 
     fn pump_rx(&mut self) {

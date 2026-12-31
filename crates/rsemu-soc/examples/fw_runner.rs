@@ -328,15 +328,32 @@ fn to_hex(bytes: &[u8]) -> String {
         .join("")
 }
 
+fn resolve_soc_path(soc: &str) -> Result<std::path::PathBuf, String> {
+    let direct = Path::new(soc);
+    if direct.exists() {
+        return Ok(direct.to_path_buf());
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/soc");
+    let filename = format!("{soc}.json");
+    for sub in ["", "stm32f1", "stm32f4", "stm32g4", "esp32"] {
+        let candidate = if sub.is_empty() {
+            root.join(&filename)
+        } else {
+            root.join(sub).join(&filename)
+        };
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "SoC manifest '{soc}' not found under '{}'",
+        root.display()
+    ))
+}
+
 fn main() -> Result<(), String> {
     let args = parse_args()?;
-    let soc_path = if Path::new(&args.soc).exists() {
-        Path::new(&args.soc).to_path_buf()
-    } else {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../configs/soc")
-            .join(format!("{}.json", args.soc))
-    };
+    let soc_path = resolve_soc_path(&args.soc)?;
     let config = SocBuilder::load_config(&soc_path)?;
     let svd_xml = config.svd_file.as_ref().and_then(|file| {
         let p = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -453,6 +470,12 @@ fn main() -> Result<(), String> {
         machine
             .address_space_mut()
             .load_bytes(seg.load_address, &seg.bytes)?;
+    }
+    if config.arch == rsemu_soc::SocArchConfig::Riscv32
+        && args.load_addr.is_none()
+        && let Some(ep) = image.entry_point()
+    {
+        machine.set_entry_addr(ep);
     }
 
     for (port, pin, high) in &args.gpio_in {

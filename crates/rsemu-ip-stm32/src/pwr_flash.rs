@@ -37,8 +37,8 @@ impl MmioPeripheral for Stm32Pwr {
     fn read(&mut self, offset: u64, width: AccessWidth, _ctx: &mut SimContext<'_>) -> u32 {
         let reg = offset & !3;
         let mut word = self.regs.get(&reg).copied().unwrap_or(0);
-        if reg == self.csr_offset {
-            word |= 1 << 14; // VOSRDY
+        if reg == self.csr_offset && self.csr_offset == 0x04 {
+            word |= 1 << 14; // VOSRDY (F4 CSR)
         }
         extract_read(word, offset, width)
     }
@@ -52,7 +52,13 @@ impl MmioPeripheral for Stm32Pwr {
 
     fn reset(&mut self) {
         self.regs.clear();
-        self.regs.insert(self.csr_offset, 1 << 14);
+        if self.csr_offset == 0x14 {
+            // STM32G4 RM0440: CR1 resets to 0x200 (VOS=0b01 Range 1), CR5 resets to 0x100 (R1MODE=1).
+            self.regs.insert(0x00, 0x0000_0200);
+            self.regs.insert(0x80, 0x0000_0100);
+        } else {
+            self.regs.insert(self.csr_offset, 1 << 14);
+        }
     }
 }
 

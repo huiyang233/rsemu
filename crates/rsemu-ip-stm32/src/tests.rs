@@ -115,6 +115,87 @@ fn systick_fires_at_exact_1ms_without_divider() {
 }
 
 #[test]
+fn systick_cvr_clamps_to_zero_until_event_fires() {
+    let state = ArmNvicState::shared(0x410F_C241);
+    let mut intc = ArmNvicController::new(state.clone());
+    let mut systick = SysTickMmio::new(state);
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("cpu", 16_000_000);
+    clocks.set_hz("hclk", 16_000_000);
+    let mut sched = EventScheduler::new();
+    let mut stop = false;
+
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        systick.write(0x04, AccessWidth::Word, 15_999, &mut ctx); // 1ms period
+        systick.write(0x08, AccessWidth::Word, 0, &mut ctx);
+        systick.write(0x00, AccessWidth::Word, 0b111, &mut ctx);
+    }
+
+    // Halfway through the period CVR is ~8000.
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(1) / 2,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        let mid = systick.read(0x08, AccessWidth::Word, &mut ctx);
+        assert!(mid > 7_000 && mid < 9_000, "unexpected mid CVR={mid}");
+    }
+
+    // Slightly past 1ms before on_event() runs: CVR must clamp at 0 instead of pre-wrapping.
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(1) + 500_000,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        assert_eq!(systick.read(0x08, AccessWidth::Word, &mut ctx), 0);
+        assert_eq!(
+            systick.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 16),
+            0
+        );
+    }
+
+    // Once on_event() fires, CVR reloads to period - 1 and COUNTFLAG asserts.
+    let ev = sched.pop_due(ms_to_ps(1)).expect("expected SysTick event");
+    {
+        let mut ctx = SimContext::new(
+            ev.fire_at_ps,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        systick.on_event(ev.tag, &mut ctx);
+        assert_eq!(systick.read(0x08, AccessWidth::Word, &mut ctx), 15_999);
+        assert_ne!(
+            systick.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 16),
+            0
+        );
+        assert_eq!(intc.next_pending().map(|p| p.number), Some(15));
+    }
+}
+
+#[test]
 fn rcc_f4_switches_pll_to_168mhz() {
     let mut rcc = Stm32Rcc::new("RCC", RccVariant::F4, 16_000_000, 8_000_000);
     let mut clocks = ClockTree::new();
@@ -232,6 +313,12 @@ fn usart_v1_and_v2_lazy_baud_timing() {
     );
     assert_ne!(
         u2.read(0x1C, AccessWidth::Word, &mut ctx_later2) & (1 << 7),
+        0
+    );
+    // ICR.TCCF (bit 6) must clear TC and keep it cleared until next transmission.
+    u2.write(0x20, AccessWidth::Word, 1 << 6, &mut ctx_later2);
+    assert_eq!(
+        u2.read(0x1C, AccessWidth::Word, &mut ctx_later2) & (1 << 6),
         0
     );
     assert_eq!(*tx2.lock().unwrap(), vec![b'Z']);
@@ -507,4 +594,68 @@ fn timer_and_dma_v1_v2_timing_and_transfer() {
         dma2.write(0x10, AccessWidth::Word, (2 << 6) | (1 << 4) | 1, &mut ctx); // M2M | TCIE | EN
     }
     assert_eq!(&mem2.0[32..36], &[5, 6, 7, 8]);
+}
+
+#[test]
+fn dwt_cyccnt_and_pwr_g4_defaults() {
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("cpu", 16_000_000);
+    let mut sched = EventScheduler::new();
+    let mut intc = NullInterruptController;
+    let mut stop = false;
+
+    let mut dwt = crate::DwtMmio::new();
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        assert_eq!(dwt.read(0x04, AccessWidth::Word, &mut ctx), 0);
+        dwt.write(0x00, AccessWidth::Word, 1, &mut ctx); // CYCCNTENA
+    }
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(1),
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        assert_eq!(dwt.read(0x04, AccessWidth::Word, &mut ctx), 16_000);
+        dwt.write(0x00, AccessWidth::Word, 0, &mut ctx); // disable freezes CYCCNT
+    }
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(2),
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        assert_eq!(dwt.read(0x04, AccessWidth::Word, &mut ctx), 16_000);
+    }
+
+    // STM32G4 PWR reset defaults: CR1=0x200 (VOS=Range1), CR5=0x100 (R1MODE=1)
+    let mut pwr = crate::Stm32Pwr::new("PWR", 0x14);
+    let mut ctx = SimContext::new(
+        0,
+        &mut clocks,
+        &mut sched,
+        &mut intc,
+        PeriphId(1),
+        &mut stop,
+        None,
+    );
+    assert_eq!(pwr.read(0x00, AccessWidth::Word, &mut ctx), 0x0000_0200);
+    assert_eq!(pwr.read(0x80, AccessWidth::Word, &mut ctx), 0x0000_0100);
+    assert_eq!(pwr.read(0x14, AccessWidth::Word, &mut ctx), 0);
 }

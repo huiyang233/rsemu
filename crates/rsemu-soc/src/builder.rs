@@ -12,13 +12,15 @@ use rsemu_cpu_unicorn::{ArmMProfile, Riscv32Profile, UnicornArmM, UnicornRiscv32
 use rsemu_ip_esp32::{
     Esp32C3Efuse, Esp32C3Gpio, Esp32C3I2c, Esp32C3IntController, Esp32C3IntMatrixMmio,
     Esp32C3IntMatrixState, Esp32C3RtcCntl, Esp32C3Spi, Esp32C3System, Esp32C3Systimer, Esp32C3Timg,
-    Esp32C3Uart, Esp32GpioInputHandle,
+    Esp32C3Uart, Esp32ClicController, Esp32ClicIntMtxMmio, Esp32ClicMmio, Esp32ClicState,
+    Esp32GpioInputHandle, Esp32I2cAnaMst, Esp32IntMtxMmio, Esp32LpTimer, Esp32LpWdt, Esp32Pcr,
+    Esp32PlicController, Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, encode_rom_stub,
 };
 use rsemu_ip_stm32::{
-    AdcInputHandle, ArmNvicController, ArmNvicState, ExtiHandle, GpioInputHandle, NvicMmio,
-    RccVariant, ScbMmio, Stm32Adc, Stm32DmaV1, Stm32DmaV2, Stm32Exti, Stm32Flash, Stm32GpioV1,
-    Stm32GpioV2, Stm32I2cV1, Stm32I2cV2, Stm32Pwr, Stm32Rcc, Stm32SpiV1, Stm32SpiV2, Stm32Timer,
-    Stm32UsartV1, Stm32UsartV2, SysTickMmio,
+    AdcInputHandle, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle, GpioInputHandle,
+    NvicMmio, RccVariant, ScbMmio, Stm32Adc, Stm32DmaV1, Stm32DmaV2, Stm32Exti, Stm32Flash,
+    Stm32GpioV1, Stm32GpioV2, Stm32I2cV1, Stm32I2cV2, Stm32Pwr, Stm32Rcc, Stm32SpiV1, Stm32SpiV2,
+    Stm32Timer, Stm32UsartV1, Stm32UsartV2, SysTickMmio,
 };
 use rsemu_svd::parse_svd;
 
@@ -115,6 +117,7 @@ impl SocBuilder {
                     _ => 0x410F_C241,
                 };
                 let state = ArmNvicState::shared(cpuid);
+                space.register_peripheral(0xE000_1000, 0x100, Box::new(DwtMmio::new()));
                 space.register_peripheral(
                     0xE000_E010,
                     0x10,
@@ -125,17 +128,69 @@ impl SocBuilder {
                     0xC00,
                     Box::new(NvicMmio::new(state.clone())),
                 );
-                space.register_peripheral(0xE000_ED00, 0x90, Box::new(ScbMmio::new(state.clone())));
+                space.register_peripheral(
+                    0xE000_ED00,
+                    0x100,
+                    Box::new(ScbMmio::new(state.clone())),
+                );
                 Box::new(ArmNvicController::new(state))
             }
             IntcConfig::Esp32c3IntMatrix => {
+                let base = match &config.intc_base {
+                    Some(raw) => parse_u64_addr(raw)?,
+                    None => 0x600C_2000,
+                };
                 let state = Esp32C3IntMatrixState::shared();
                 space.register_peripheral(
-                    0x600C_2000,
+                    base,
                     0x1000,
                     Box::new(Esp32C3IntMatrixMmio::new("INT_MATRIX", state.clone())),
                 );
                 Box::new(Esp32C3IntController::new(state))
+            }
+            IntcConfig::Esp32Plic => {
+                let mtx_base = match &config.intc_base {
+                    Some(raw) => parse_u64_addr(raw)?,
+                    None => 0x6001_0000,
+                };
+                let plic_base = match &config.intc_ctrl_base {
+                    Some(raw) => parse_u64_addr(raw)?,
+                    None => 0x2000_1000,
+                };
+                let state = Esp32PlicState::shared();
+                space.register_peripheral(
+                    mtx_base,
+                    0x1000,
+                    Box::new(Esp32IntMtxMmio::new("INT_MATRIX", state.clone())),
+                );
+                space.register_peripheral(
+                    plic_base,
+                    0x1000,
+                    Box::new(Esp32PlicMxMmio::new("PLIC_MX", state.clone())),
+                );
+                Box::new(Esp32PlicController::new(state))
+            }
+            IntcConfig::Esp32Clic => {
+                let mtx_base = match &config.intc_base {
+                    Some(raw) => parse_u64_addr(raw)?,
+                    None => 0x6001_0000,
+                };
+                let clic_base = match &config.intc_ctrl_base {
+                    Some(raw) => parse_u64_addr(raw)?,
+                    None => 0x2080_0000,
+                };
+                let state = Esp32ClicState::shared();
+                space.register_peripheral(
+                    mtx_base,
+                    0x1000,
+                    Box::new(Esp32ClicIntMtxMmio::new("INT_MATRIX", state.clone())),
+                );
+                space.register_peripheral(
+                    clic_base,
+                    0x2000,
+                    Box::new(Esp32ClicMmio::new("CLIC", state.clone())),
+                );
+                Box::new(Esp32ClicController::new(state))
             }
         };
 
@@ -144,6 +199,32 @@ impl SocBuilder {
             let size = parse_u64_addr(&p.size)?;
             let periph = build_peripheral(p, &mut devices, &mut handles)?;
             space.register_peripheral(base, size, periph);
+        }
+
+        let mut stub_pool_addr = config
+            .memory_regions
+            .iter()
+            .find(|r| r.name == "IROM_MASK")
+            .and_then(|r| {
+                let s = parse_u64_addr(&r.start).ok()?;
+                let sz = parse_u64_addr(&r.size).ok()?;
+                Some(s + sz.saturating_sub(0x1000))
+            });
+        for stub in &config.rom_stubs {
+            let addr = parse_u64_addr(&stub.addr)?;
+            let code = encode_rom_stub(&stub.kind)?;
+            if code.len() > 4
+                && let Some(pool) = stub_pool_addr.as_mut()
+            {
+                let target = *pool;
+                space.load_bytes(target, &code)?;
+                *pool += ((code.len() as u64) + 3) & !3;
+                let off = (target as i64) - (addr as i64);
+                let jal = encode_rv32_jal_x0(off)?;
+                space.load_bytes(addr, &jal.to_le_bytes())?;
+            } else {
+                space.load_bytes(addr, &code)?;
+            }
         }
 
         let cpu: Box<dyn CpuBackend> = match config.arch {
@@ -311,7 +392,33 @@ fn build_peripheral(
         }
         "esp32c3.system" => Ok(Box::new(Esp32C3System::new(&p.name))),
         "esp32c3.rtc_cntl" => Ok(Box::new(Esp32C3RtcCntl::new(&p.name))),
-        "esp32c3.efuse" => Ok(Box::new(Esp32C3Efuse::new(&p.name))),
+        "esp32.pcr" => Ok(Box::new(Esp32Pcr::new(
+            &p.name,
+            param_u64(p, "sysclk_offset", 0x110),
+            param_u64(p, "xtal_mhz", 40) as u32,
+        ))),
+        "esp32.pmu" => Ok(Box::new(Esp32Pmu::new(&p.name))),
+        "esp32.lp_wdt" => Ok(Box::new(Esp32LpWdt::new(&p.name))),
+        "esp32.lp_timer" => Ok(Box::new(Esp32LpTimer::new(
+            &p.name,
+            param_u64(p, "freq_hz", 136_000),
+        ))),
+        "esp32.i2c_ana_mst" => Ok(Box::new(Esp32I2cAnaMst::new(&p.name))),
+        "esp32c3.efuse" => {
+            let mut words = HashMap::new();
+            for (k, v) in &p.params {
+                if let Some(off_str) = k.strip_prefix("word_")
+                    && let (Ok(off), Ok(val)) = (parse_u64_addr(off_str), parse_u64_addr(v))
+                {
+                    words.insert(off, val as u32);
+                }
+            }
+            if words.is_empty() {
+                Ok(Box::new(Esp32C3Efuse::new(&p.name)))
+            } else {
+                Ok(Box::new(Esp32C3Efuse::with_words(&p.name, words)))
+            }
+        }
         "esp32c3.uart" => Ok(Box::new(Esp32C3Uart::new(
             &p.name,
             p.clock_domain.as_deref().unwrap_or("apb"),
@@ -358,6 +465,18 @@ fn build_peripheral(
             p.name
         )),
     }
+}
+
+fn encode_rv32_jal_x0(offset: i64) -> Result<u32, String> {
+    if !(-1_048_576..=1_048_574).contains(&offset) || (offset & 1) != 0 {
+        return Err(format!("RV32 JAL offset {offset} out of range"));
+    }
+    let imm = offset as u32;
+    let b20 = (imm >> 20) & 0x1;
+    let b10_1 = (imm >> 1) & 0x3FF;
+    let b11 = (imm >> 11) & 0x1;
+    let b19_12 = (imm >> 12) & 0xFF;
+    Ok((b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | 0x6F)
 }
 
 fn param_u64(p: &SocPeripheralConfig, key: &str, default: u64) -> u64 {
@@ -416,5 +535,39 @@ mod tests {
         let report = esp.step_quantum(16).unwrap();
         assert_eq!(report.stop_reason, StopReason::Wfi);
         assert_eq!(esp.read_reg(10).unwrap(), 99);
+    }
+
+    fn collect_json_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_json_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn validates_entire_generated_soc_catalog() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/soc");
+        let mut files = Vec::new();
+        collect_json_files(&root, &mut files);
+        files.sort();
+        assert!(
+            files.len() >= 340,
+            "expected >= 340 SoC manifests, found {}",
+            files.len()
+        );
+        for path in &files {
+            let cfg = SocBuilder::load_config(path)
+                .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
+            // Verify every manifest assembles cleanly with zero IP/memory/ROM-stub errors.
+            let _ = SocBuilder::build(&cfg, None, BoardDevices::default())
+                .unwrap_or_else(|e| panic!("failed to build {}: {e}", path.display()));
+        }
     }
 }

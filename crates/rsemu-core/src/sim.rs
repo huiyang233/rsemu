@@ -74,6 +74,11 @@ impl SimMachine {
         }
     }
 
+    /// Updates the reset entry address used by the next `reset()`.
+    pub fn set_entry_addr(&mut self, addr: u64) {
+        self.entry_addr = addr;
+    }
+
     /// Resets CPU, peripherals, interrupt controller, scheduler, and virtual clock.
     pub fn reset(&mut self) -> Result<(), String> {
         self.scheduler.clear();

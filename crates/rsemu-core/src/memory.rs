@@ -7,6 +7,7 @@ pub struct FirmwareSegment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirmwareImage {
     segments: Vec<FirmwareSegment>,
+    entry_point: Option<u64>,
 }
 
 impl FirmwareImage {
@@ -16,11 +17,24 @@ impl FirmwareImage {
                 load_address,
                 bytes: bytes.to_vec(),
             }],
+            entry_point: None,
         }
     }
 
     pub fn from_segments(segments: Vec<FirmwareSegment>) -> Self {
-        Self { segments }
+        Self {
+            segments,
+            entry_point: None,
+        }
+    }
+
+    pub fn with_entry_point(mut self, entry: u64) -> Self {
+        self.entry_point = Some(entry);
+        self
+    }
+
+    pub fn entry_point(&self) -> Option<u64> {
+        self.entry_point
     }
 
     pub fn segments(&self) -> &[FirmwareSegment] {

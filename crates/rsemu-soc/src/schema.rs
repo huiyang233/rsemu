@@ -18,6 +18,15 @@ pub enum SocArchConfig {
 pub enum IntcConfig {
     ArmNvic,
     Esp32c3IntMatrix,
+    Esp32Plic,
+    Esp32Clic,
+}
+
+/// Optional Mask ROM trampoline stub loaded into an executable ROM region.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RomStubConfig {
+    pub addr: String,
+    pub kind: String,
 }
 
 /// Contiguous RAM or ROM/Flash segment declaration.
@@ -81,6 +90,10 @@ pub struct SocConfig {
     pub arch: SocArchConfig,
     pub cpu_profile: String,
     pub intc: IntcConfig,
+    #[serde(default)]
+    pub intc_base: Option<String>,
+    #[serde(default)]
+    pub intc_ctrl_base: Option<String>,
     pub entry_addr: String,
     #[serde(default = "default_cpu_domain")]
     pub cpu_clock_domain: String,
@@ -94,6 +107,8 @@ pub struct SocConfig {
     pub bitbands: Vec<BitBandConfig>,
     #[serde(default)]
     pub fallback_ranges: Vec<FallbackRangeConfig>,
+    #[serde(default)]
+    pub rom_stubs: Vec<RomStubConfig>,
     #[serde(default)]
     pub svd_file: Option<String>,
     #[serde(default)]

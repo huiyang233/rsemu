@@ -27,6 +27,9 @@ pub struct Esp32C3Timg {
     t0_event: Option<EventToken>,
     wdt_config: [u32; 6],
     wdt_wprotect: u32,
+    rtccalicfg: u32,
+    rtccalicfg1: u32,
+    rtccalicfg2: u32,
     int_ena: u32,
     int_raw: u32,
 }
@@ -51,6 +54,9 @@ impl Esp32C3Timg {
             t0_event: None,
             wdt_config: [0; 6],
             wdt_wprotect: 0,
+            rtccalicfg: 0,
+            rtccalicfg1: 0,
+            rtccalicfg2: 0,
             int_ena: 0,
             int_raw: 0,
         }
@@ -112,9 +118,12 @@ impl MmioPeripheral for Esp32C3Timg {
             0x1C => (self.t0_load >> 32) as u32,
             0x48..=0x5C => self.wdt_config[((reg - 0x48) / 4) as usize],
             0x64 => self.wdt_wprotect,
+            0x68 => self.rtccalicfg,
+            0x6C => self.rtccalicfg1,
             0x70 => self.int_ena,
             0x74 => self.int_raw,
             0x78 => self.int_raw & self.int_ena,
+            0x80 => self.rtccalicfg2,
             _ => 0,
         };
         extract_read(word, offset, width)
@@ -155,6 +164,20 @@ impl MmioPeripheral for Esp32C3Timg {
                 }
             }
             0x64 => self.wdt_wprotect = w,
+            0x68 => {
+                let mut next = merge_write(self.rtccalicfg, offset, width, value);
+                if (next & (1 << 31)) != 0 {
+                    // Complete RTC slow clock calibration immediately with ~136 kHz ratio vs 40 MHz XTAL.
+                    let slow_cycles = u64::from((next >> 16) & 0x7FFF).max(1);
+                    let xtal_cycles = (slow_cycles.saturating_mul(40_000_000) / 136_000).max(1);
+                    self.rtccalicfg1 = ((xtal_cycles & 0x01FF_FFFF) as u32) << 7;
+                    next |= 1 << 15; // RTC_CALI_RDY
+                }
+                self.rtccalicfg = next;
+            }
+            0x80 => {
+                self.rtccalicfg2 = merge_write(self.rtccalicfg2, offset, width, value);
+            }
             0x70 => {
                 self.int_ena = merge_write(self.int_ena, offset, width, value);
                 if let Some(src) = self.irq_source {
@@ -206,6 +229,9 @@ impl MmioPeripheral for Esp32C3Timg {
         self.t0_event = None;
         self.wdt_config = [0; 6];
         self.wdt_wprotect = 0;
+        self.rtccalicfg = 0;
+        self.rtccalicfg1 = 0;
+        self.rtccalicfg2 = 0;
         self.int_ena = 0;
         self.int_raw = 0;
     }

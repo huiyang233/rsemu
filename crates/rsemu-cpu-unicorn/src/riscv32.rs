@@ -6,11 +6,11 @@
 
 use rsemu_core::{AddressSpace, CpuBackend, RunContext, StepOutcome, StopReason};
 use unicorn_engine::Unicorn;
-use unicorn_engine::unicorn_const::{Arch, HookType, Mode, RegisterRISCV, uc_error};
+use unicorn_engine::unicorn_const::{Arch, HookType, Mode, Prot, RegisterRISCV, uc_error};
 
 use crate::hook_bridge::{
-    BlockInfo, RunCtxGuard, UcBridge, ensure_mmio_hooks, map_address_space_memory, uc_read_mem,
-    uc_write_mem,
+    BlockInfo, RunCtxGuard, UC_PAGE_SIZE, UcBridge, ensure_mmio_hooks, map_address_space_memory,
+    uc_read_mem, uc_write_mem,
 };
 
 const RISCV_WFI: u32 = 0x1050_0073;
@@ -41,6 +41,7 @@ pub struct UnicornRiscv32 {
     profile: Riscv32Profile,
     uc: Unicorn<'static, UcBridge>,
     active_irqs: Vec<u32>,
+    aux_csrs: std::collections::HashMap<u32, u32>,
 }
 
 // SAFETY: `UnicornRiscv32` exclusively owns its `Unicorn` engine handle and never clones the
@@ -114,12 +115,119 @@ impl UnicornRiscv32 {
             profile,
             uc,
             active_irqs: Vec::new(),
+            aux_csrs: std::collections::HashMap::new(),
         })
     }
 
     /// Returns the configured RISC-V profile.
     pub fn profile(&self) -> Riscv32Profile {
         self.profile
+    }
+
+    /// Emulates Zicsr accesses to optional debug trigger (`0x7A0..=0x7A8`) and
+    /// vendor-specific M-mode CSRs (`0x7E0..=0x7FF`, `0xBC0..=0xBFF`, `0xFC0..=0xFFF`)
+    /// that Unicorn's generic RV32 core does not implement.
+    fn try_emulate_aux_csr(&mut self, start_pc: u64) -> bool {
+        let cur_pc = self.pc();
+        let (csr_pc, advance) = if self.is_aux_csr_at(cur_pc) {
+            (cur_pc, true)
+        } else if cur_pc >= start_pc.saturating_add(4) && self.is_aux_csr_at(cur_pc - 4) {
+            // Unicorn 2.1.5 RV32 may advance PC past the faulting CSR instruction on exception.
+            (cur_pc - 4, false)
+        } else {
+            return false;
+        };
+        let mut buf = [0u8; 4];
+        if self.uc.mem_read(csr_pc, &mut buf).is_err() {
+            return false;
+        }
+        let insn = u32::from_le_bytes(buf);
+        let funct3 = (insn >> 12) & 0x7;
+        let csr = (insn >> 20) & 0xFFF;
+        let rd = (insn >> 7) & 0x1F;
+        let rs1 = (insn >> 15) & 0x1F;
+        let src = if (funct3 & 0x4) != 0 {
+            rs1
+        } else {
+            self.read_reg(rs1).unwrap_or(0) as u32
+        };
+        let old = self.aux_csrs.get(&csr).copied().unwrap_or(0);
+        let next = match funct3 & 0x3 {
+            1 => src,
+            2 => old | src,
+            3 => old & !src,
+            _ => return false,
+        };
+        if (funct3 & 0x3) == 1 || rs1 != 0 {
+            self.aux_csrs.insert(csr, next);
+        }
+        if rd != 0 {
+            let _ = self.write_reg(rd, u64::from(old));
+        }
+        if advance {
+            let _ = self.uc.reg_write(RegisterRISCV::PC, csr_pc + 4);
+        }
+        true
+    }
+
+    fn is_aux_csr_at(&self, addr: u64) -> bool {
+        let mut buf = [0u8; 4];
+        if self.uc.mem_read(addr, &mut buf).is_err() {
+            return false;
+        }
+        let insn = u32::from_le_bytes(buf);
+        if (insn & 0x7F) != 0x73 {
+            return false;
+        }
+        let funct3 = (insn >> 12) & 0x7;
+        if funct3 == 0 || funct3 == 4 {
+            return false;
+        }
+        let csr = (insn >> 20) & 0xFFF;
+        matches!(
+            csr,
+            0x7A0..=0x7AF | 0x7E0..=0x7FF | 0x350..=0x35F | 0xBC0..=0xBFF | 0xFC0..=0xFFF
+        )
+    }
+
+    /// Configures a locked catch-all NAPOT PMP entry (`pmpaddr0 = 0xFFFF_FFFF`, `pmpcfg0 = 0x9F`)
+    /// matching typical ROM bootloader handoff so firmware calling `enable_pmp()` does not hit
+    /// QEMU 5.0.1's sub-page TOR TLB fetch fault.
+    fn init_catchall_pmp(&mut self) -> Result<(), String> {
+        const SCRATCH_ADDR: u64 = 0xFFFF_0000;
+        let code: [u32; 4] = [
+            0xFFF0_0293, // addi t0, zero, -1
+            0x3B02_9073, // csrw pmpaddr0, t0
+            0x09F0_0293, // addi t0, zero, 0x9f (L=1, A=NAPOT, X=1, W=1, R=1)
+            0x3A02_9073, // csrw pmpcfg0, t0
+        ];
+        let mut bytes = Vec::with_capacity(code.len() * 4);
+        for w in code {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        self.uc
+            .mem_map(SCRATCH_ADDR, UC_PAGE_SIZE, Prot::READ | Prot::EXEC)
+            .map_err(|e| format!("RISCV32 map PMP scratch page: {e:?}"))?;
+        let res = self.uc.mem_write(SCRATCH_ADDR, &bytes).and_then(|()| {
+            let data = self.uc.get_data_mut();
+            data.insns_executed = 0;
+            data.base_insns = 0;
+            data.budget = 16;
+            data.stop_requested = false;
+            data.hit_wfi = false;
+            data.reenter_for_wfi = false;
+            data.last_error = None;
+            self.uc
+                .emu_start(SCRATCH_ADDR, SCRATCH_ADDR + bytes.len() as u64, 0, 4)
+        });
+        let _ = self.uc.mem_unmap(SCRATCH_ADDR, UC_PAGE_SIZE);
+        let data = self.uc.get_data_mut();
+        data.block_cache.clear();
+        data.insns_executed = 0;
+        data.base_insns = 0;
+        data.stop_requested = false;
+        data.last_error = None;
+        res.map_err(|e| format!("RISCV32 init catch-all PMP failed: {e:?}"))
     }
 
     /// Reads a RISC-V CSR such as `MTVEC`, `MEPC`, `MCAUSE`, or `MSTATUS`.
@@ -140,6 +248,7 @@ impl UnicornRiscv32 {
 impl CpuBackend for UnicornRiscv32 {
     fn reset(&mut self, address_space: &AddressSpace, entry_addr: u64) -> Result<(), String> {
         self.active_irqs.clear();
+        self.aux_csrs.clear();
         map_address_space_memory(&mut self.uc, address_space)?;
         ensure_mmio_hooks(&mut self.uc, address_space)?;
 
@@ -154,6 +263,11 @@ impl CpuBackend for UnicornRiscv32 {
         self.uc
             .reg_write(RegisterRISCV::MSTATUS, MSTATUS_MPP_MACHINE)
             .map_err(|e| format!("RISCV32 reg_write MSTATUS: {e:?}"))?;
+        self.init_catchall_pmp()?;
+        let _ = self.uc.reg_write(RegisterRISCV::X5, 0);
+        self.uc
+            .reg_write(RegisterRISCV::PC, entry_addr)
+            .map_err(|e| format!("RISCV32 reg_write PC: {e:?}"))?;
         self.uc
             .reg_write(RegisterRISCV::MTVEC, 0)
             .map_err(|e| format!("RISCV32 reg_write MTVEC: {e:?}"))?;
@@ -181,7 +295,7 @@ impl CpuBackend for UnicornRiscv32 {
 
         let mut total_executed = 0u64;
         let mut emu_res = Ok(());
-        for _ in 0..8 {
+        for _ in 0..64 {
             let start_pc = self.pc();
             let remaining = max_insns.saturating_sub(total_executed).max(1);
             {
@@ -201,6 +315,15 @@ impl CpuBackend for UnicornRiscv32 {
             total_executed = total_executed.saturating_add(self.uc.get_data().insns_executed);
             if self.uc.get_data().reenter_for_wfi {
                 continue;
+            }
+            if matches!(emu_res, Err(uc_error::EXCEPTION))
+                && self.uc.get_data().last_error.is_none()
+                && self.try_emulate_aux_csr(start_pc)
+            {
+                emu_res = Ok(());
+                if total_executed < max_insns && !self.uc.get_data().stop_requested {
+                    continue;
+                }
             }
             break;
         }
@@ -240,13 +363,17 @@ impl CpuBackend for UnicornRiscv32 {
                 insns_executed: executed,
                 stop_reason: StopReason::BudgetReached,
             }),
-            Err(err) => Ok(StepOutcome {
-                insns_executed: executed,
-                stop_reason: StopReason::Fault(format!(
-                    "unicorn RISCV32 error: {err:?} at pc=0x{:08x}",
-                    self.pc()
-                )),
-            }),
+            Err(err) => {
+                let mcause = self.uc.reg_read(RegisterRISCV::MCAUSE).unwrap_or(0);
+                let mepc = self.uc.reg_read(RegisterRISCV::MEPC).unwrap_or(0);
+                Ok(StepOutcome {
+                    insns_executed: executed,
+                    stop_reason: StopReason::Fault(format!(
+                        "unicorn RISCV32 error: {err:?} at pc=0x{:08x} mcause=0x{mcause:08x} mepc=0x{mepc:08x}",
+                        self.pc()
+                    )),
+                })
+            }
         }
     }
 
@@ -528,5 +655,48 @@ mod tests {
         let _ = machine2.step_quantum(16).unwrap();
         assert_eq!(machine2.read_reg(11).unwrap(), 42); // a1 written by trap handler
         assert_eq!(machine2.read_reg(10).unwrap(), 12); // returned cleanly via mret
+    }
+
+    #[test]
+    fn rv32_emulates_aux_debug_csrs_and_catches_pmp_handoff() {
+        let base = 0x4038_0000u64;
+        let mut iram = MemorySegment::new("iram", base, 0x1000, true, true);
+        // addi t0, x0, 0x123; jal x0, +4; csrw 0x7a0, t0; jal x0, +4; csrr a0, 0x7a0; wfi
+        let prog: &[u32] = &[
+            0x1230_0293,
+            0x0040_006F,
+            0x7A02_9073,
+            0x0040_006F,
+            0x7A00_2573,
+            0x1050_0073,
+        ];
+        for (i, &w) in prog.iter().enumerate() {
+            iram.data[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut space = AddressSpace::new();
+        space.add_segment(iram);
+
+        let cpu = UnicornRiscv32::new(Riscv32Profile::Rv32Imc).unwrap();
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("cpu", 160_000_000);
+        let mut machine = SimMachine::new(
+            Box::new(cpu),
+            space,
+            Box::new(OneShotIntc(None)),
+            clocks,
+            "cpu",
+            base,
+        );
+        machine.reset().unwrap();
+        let report = machine.step_quantum(16).unwrap();
+        assert_eq!(report.stop_reason, StopReason::Wfi);
+        assert_eq!(
+            machine.read_reg(10).unwrap(),
+            0x123,
+            "t0=0x{:x} pc=0x{:x} insns={}",
+            machine.read_reg(5).unwrap(),
+            machine.pc(),
+            report.insns_executed
+        );
     }
 }

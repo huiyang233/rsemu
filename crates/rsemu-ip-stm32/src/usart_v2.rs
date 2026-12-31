@@ -42,6 +42,7 @@ pub struct Stm32UsartV2 {
     last_rx: Option<u8>,
     tx_done_ps: SimTimePs,
     tx_event: Option<EventToken>,
+    tx_busy: bool,
     tc_latched: bool,
     txe_latched: bool,
 }
@@ -68,6 +69,7 @@ impl Stm32UsartV2 {
             last_rx: None,
             tx_done_ps: 0,
             tx_event: None,
+            tx_busy: false,
             tc_latched: true,
             txe_latched: true,
         }
@@ -81,7 +83,8 @@ impl Stm32UsartV2 {
     }
 
     fn isr_word(&mut self, ctx: &SimContext<'_>) -> u32 {
-        if ctx.now_ps() >= self.tx_done_ps {
+        if self.tx_busy && ctx.now_ps() >= self.tx_done_ps {
+            self.tx_busy = false;
             self.txe_latched = true;
             self.tc_latched = true;
         }
@@ -186,6 +189,7 @@ impl MmioPeripheral for Stm32UsartV2 {
                 let frame_ps = self.frame_time_ps(ctx);
                 let start = ctx.now_ps().max(self.tx_done_ps);
                 self.tx_done_ps = start.saturating_add(frame_ps);
+                self.tx_busy = true;
                 self.txe_latched = false;
                 self.tc_latched = false;
                 if self.tx_irq_enabled() {
@@ -203,6 +207,7 @@ impl MmioPeripheral for Stm32UsartV2 {
     fn on_event(&mut self, tag: u32, ctx: &mut SimContext<'_>) {
         if tag == TAG_TX_DONE {
             self.tx_event = None;
+            self.tx_busy = false;
             self.txe_latched = true;
             self.tc_latched = true;
             if self.tx_irq_enabled()
@@ -223,6 +228,7 @@ impl MmioPeripheral for Stm32UsartV2 {
         self.last_rx = None;
         self.tx_done_ps = 0;
         self.tx_event = None;
+        self.tx_busy = false;
         self.tc_latched = true;
         self.txe_latched = true;
         if let Some(dev) = self.device.as_mut() {

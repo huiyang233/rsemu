@@ -288,3 +288,175 @@ fn spi_and_i2c_master_transactions() {
     }
     assert_eq!(*bytes.lock().unwrap(), vec![0x42]);
 }
+
+#[test]
+fn plic_clic_pcr_lptimer_rom_and_rtccali() {
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("cpu", 40_000_000);
+    let mut sched = EventScheduler::new();
+    let mut stop = false;
+
+    // PLIC_MX
+    let plic_state = crate::Esp32PlicState::shared();
+    let mut plic_intc = crate::Esp32PlicController::new(plic_state.clone());
+    let mut mtx = crate::Esp32IntMtxMmio::new("INT_MATRIX", plic_state.clone());
+    let mut plic = crate::Esp32PlicMxMmio::new("PLIC_MX", plic_state);
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut plic_intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        mtx.write(40 * 4, AccessWidth::Word, 4, &mut ctx);
+        plic.write(0x00, AccessWidth::Word, 1 << 4, &mut ctx);
+        plic.write(0x10 + 4 * 4, AccessWidth::Word, 5, &mut ctx);
+        plic.write(0x90, AccessWidth::Word, 3, &mut ctx);
+    }
+    plic_intc.raise_irq(40);
+    assert_eq!(plic_intc.next_pending().map(|p| p.number), Some(4));
+
+    // CLIC
+    let clic_state = crate::Esp32ClicState::shared();
+    let mut clic_intc = crate::Esp32ClicController::new(clic_state.clone());
+    let mut cmtx = crate::Esp32ClicIntMtxMmio::new("INT_MATRIX", clic_state.clone());
+    let mut clic = crate::Esp32ClicMmio::new("CLIC", clic_state);
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut clic_intc,
+            PeriphId(1),
+            &mut stop,
+            None,
+        );
+        cmtx.write(12 * 4, AccessWidth::Word, 20, &mut ctx);
+        clic.write(0x1000 + 20 * 4 + 1, AccessWidth::Byte, 1, &mut ctx); // IE
+        clic.write(0x1000 + 20 * 4 + 3, AccessWidth::Byte, 0xA0, &mut ctx); // CTL
+    }
+    clic_intc.raise_irq(12);
+    assert_eq!(clic_intc.next_pending().map(|p| p.number), Some(20));
+
+    // PCR + LP_TIMER + TIMG RTCCALICFG
+    let mut null_intc = NullInterruptController;
+    let mut pcr = crate::Esp32Pcr::new("PCR", 0x110, 40);
+    let mut lpt = crate::Esp32LpTimer::new("LP_TIMER", 136_000);
+    let mut timg = Esp32C3Timg::new("TIMG0", "apb", None);
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(10),
+            &mut clocks,
+            &mut sched,
+            &mut null_intc,
+            PeriphId(2),
+            &mut stop,
+            None,
+        );
+        assert_eq!(
+            (pcr.read(0x110, AccessWidth::Word, &mut ctx) >> 24) & 0x7F,
+            40
+        );
+        pcr.write(0x110, AccessWidth::Word, (40 << 24) | (1 << 16), &mut ctx); // SPLL
+        assert_eq!(ctx.clock_hz("cpu"), 160_000_000);
+
+        lpt.write(0x10, AccessWidth::Word, 1 << 31, &mut ctx); // UPDATE
+        assert_eq!(lpt.read(0x14, AccessWidth::Word, &mut ctx), 1_360);
+
+        timg.write(0x68, AccessWidth::Word, (1 << 31) | (100 << 16), &mut ctx);
+        assert_ne!(timg.read(0x68, AccessWidth::Word, &mut ctx) & (1 << 15), 0);
+        assert!(timg.read(0x6C, AccessWidth::Word, &mut ctx) > 0);
+    }
+
+    assert_eq!(crate::encode_rom_stub("ret_zero").unwrap().len(), 4);
+    assert_eq!(crate::encode_rom_stub("ret_one").unwrap().len(), 4);
+    assert_eq!(crate::encode_rom_stub("delay_us").unwrap().len(), 16);
+    for kind in [
+        "udivmoddi4",
+        "udivdi3",
+        "umoddi3",
+        "udivsi3",
+        "umodsi3",
+        "divsi3",
+        "modsi3",
+        "memset",
+        "memcpy",
+        "memmove",
+        "memcmp",
+    ] {
+        assert!(!crate::encode_rom_stub(kind).unwrap().is_empty());
+    }
+
+    // I2C_ANA_MST: CAL_DONE=1, BUSY=0
+    let mut ana = crate::Esp32I2cAnaMst::new("I2C_ANA_MST");
+    let mut ctx = SimContext::new(
+        0,
+        &mut clocks,
+        &mut sched,
+        &mut null_intc,
+        PeriphId(3),
+        &mut stop,
+        None,
+    );
+    assert_ne!(ana.read(0x18, AccessWidth::Word, &mut ctx) & (1 << 24), 0);
+    ana.write(0x00, AccessWidth::Word, 1 << 25, &mut ctx);
+    assert_eq!(ana.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 25), 0);
+
+    // SPI2 CMD.UPDATE (bit 23) self-clears immediately
+    let mut spi = Esp32C3Spi::new("SPI2", "apb", None, None);
+    spi.write(0x00, AccessWidth::Word, 1 << 23, &mut ctx);
+    assert_eq!(spi.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 23), 0);
+
+    // UART CLKDIV_FRAG (bits 23:20) must not inflate integer divider
+    clocks.set_hz("apb", 40_000_000);
+    let mut uart = Esp32C3Uart::new("UART0", "apb", None, None);
+    let mut uctx = SimContext::new(
+        0,
+        &mut clocks,
+        &mut sched,
+        &mut null_intc,
+        PeriphId(4),
+        &mut stop,
+        None,
+    );
+    uart.write(0x14, AccessWidth::Word, (3 << 20) | 347, &mut uctx); // 115200 @ 40MHz
+    uart.write(0x00, AccessWidth::Word, b'X' as u32, &mut uctx);
+    let mut uctx_later = SimContext::new(
+        ms_to_ps(1),
+        &mut clocks,
+        &mut sched,
+        &mut null_intc,
+        PeriphId(4),
+        &mut stop,
+        None,
+    );
+    assert_ne!(
+        uart.read(0x04, AccessWidth::Word, &mut uctx_later) & (1 << 14),
+        0
+    );
+
+    // I2C0 SR.RESP_REC (bit 0): 1 on ACK, 0 on NACK
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let mut i2c = Esp32C3I2c::new("I2C0", None, Some(Box::new(RecordI2c { bytes })));
+    let mut ictx = SimContext::new(
+        0,
+        &mut clocks,
+        &mut sched,
+        &mut null_intc,
+        PeriphId(5),
+        &mut stop,
+        None,
+    );
+    i2c.write(0x1C, AccessWidth::Word, 0x3C << 1, &mut ictx);
+    i2c.write(0x58, AccessWidth::Word, 6 << 11, &mut ictx);
+    i2c.write(0x5C, AccessWidth::Word, (1 << 11) | 1, &mut ictx);
+    i2c.write(0x60, AccessWidth::Word, 2 << 11, &mut ictx);
+    i2c.write(0x04, AccessWidth::Word, 1 << 5, &mut ictx);
+    assert_eq!(i2c.read(0x08, AccessWidth::Word, &mut ictx) & 1, 1);
+    i2c.write(0x1C, AccessWidth::Word, 0x55 << 1, &mut ictx);
+    i2c.write(0x04, AccessWidth::Word, 1 << 5, &mut ictx);
+    assert_eq!(i2c.read(0x08, AccessWidth::Word, &mut ictx) & 1, 0);
+}

@@ -41,6 +41,7 @@ pub struct ArmNvicState {
     aircr: u32,
     scr: u32,
     ccr: u32,
+    demcr: u32,
     shpr: [u8; 12],
     pendsv_pending: bool,
     systick_pending: bool,
@@ -76,6 +77,7 @@ impl ArmNvicState {
             aircr: 0xFA05_0000,
             scr: 0,
             ccr: 0x200,
+            demcr: 0,
             shpr: [0; 12],
             pendsv_pending: false,
             systick_pending: false,
@@ -98,6 +100,9 @@ impl ArmNvicState {
     }
 
     /// Computes the current SysTick down-counter value lazily from `now_ps` and clock rate.
+    ///
+    /// Clamps at `0` once `elapsed_ticks >= cur` so software polling `(g_ticks, SYST_CVR)`
+    /// cannot observe a pre-wrapped reload value before `on_event()` fires Exception 15.
     fn current_systick_val(&self, now_ps: SimTimePs, clk_hz: u64) -> u32 {
         if (self.stk_ctrl & 1) == 0 || clk_hz == 0 {
             return self.stk_anchor_val;
@@ -107,14 +112,8 @@ impl ArmNvicState {
         if elapsed_ticks == 0 {
             return self.stk_anchor_val;
         }
-        let period = u64::from((self.stk_load & 0x00FF_FFFF).saturating_add(1)).max(1);
         let cur = u64::from(self.stk_anchor_val);
-        if elapsed_ticks <= cur {
-            (cur - elapsed_ticks) as u32
-        } else {
-            let after_zero = (elapsed_ticks - cur - 1) % period;
-            (period - 1 - after_zero) as u32
-        }
+        cur.saturating_sub(elapsed_ticks) as u32
     }
 
     fn systick_clock_hz(&self, ctx: &SimContext<'_>) -> u64 {
@@ -142,7 +141,7 @@ impl ArmNvicState {
         let ticks_to_fire = if self.stk_reload_pending || self.stk_anchor_val == 0 {
             period
         } else {
-            u64::from(self.stk_anchor_val)
+            u64::from(self.stk_anchor_val).saturating_add(1)
         };
         let delay_ps = cycles_to_ps(ticks_to_fire, clk_hz).max(1);
         let tok = ctx.schedule_for_after(periph_id, delay_ps, SYSTICK_TAG_TICK);
@@ -346,10 +345,19 @@ impl MmioPeripheral for SysTickMmio {
         match reg {
             0x00 => {
                 let clk_hz = s.systick_clock_hz(ctx);
-                s.stk_anchor_val = s.current_systick_val(ctx.now_ps(), clk_hz);
+                let was_enabled = (s.stk_ctrl & 1) != 0;
+                if was_enabled {
+                    s.stk_anchor_val = s.current_systick_val(ctx.now_ps(), clk_hz);
+                }
                 s.stk_anchor_ps = ctx.now_ps();
                 let next = merge_write(s.stk_ctrl, offset, width, value);
                 s.stk_ctrl = next & 0x7;
+                let now_enabled = (s.stk_ctrl & 1) != 0;
+                if !was_enabled && now_enabled && (s.stk_reload_pending || s.stk_anchor_val == 0) {
+                    // ARMv7-M B3.3.1: enabling after CVR clear loads RVR on the first tick.
+                    s.stk_anchor_val = s.stk_load & 0x00FF_FFFF;
+                    s.stk_reload_pending = false;
+                }
                 s.reschedule_systick(ctx, periph_id);
             }
             0x04 => {
@@ -478,7 +486,82 @@ impl MmioPeripheral for NvicMmio {
     }
 }
 
-/// SCB MMIO view (`0xE000_ED00`, size `0x90`).
+/// `DWT` (Data Watchpoint and Trace) MMIO view (`0xE000_1000`, size `0x100`).
+///
+/// Reference: ARMv7-M DDI0403E Section C1.8. Returns exact CPU cycle count at `CYCCNT` (`0x04`).
+pub struct DwtMmio {
+    ctrl: u32,
+    cyccnt_offset: u32,
+    anchor_ps: SimTimePs,
+}
+
+impl Default for DwtMmio {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DwtMmio {
+    /// Creates a new DWT peripheral view.
+    pub fn new() -> Self {
+        Self {
+            ctrl: 0,
+            cyccnt_offset: 0,
+            anchor_ps: 0,
+        }
+    }
+
+    fn current_cyccnt(&self, ctx: &SimContext<'_>) -> u32 {
+        if (self.ctrl & 1) == 0 {
+            return self.cyccnt_offset;
+        }
+        let cpu_hz = ctx.clock_hz("cpu").max(1);
+        let elapsed_ps = ctx.now_ps().saturating_sub(self.anchor_ps);
+        self.cyccnt_offset
+            .wrapping_add(ps_to_cycles(elapsed_ps, cpu_hz) as u32)
+    }
+}
+
+impl MmioPeripheral for DwtMmio {
+    fn name(&self) -> &str {
+        "DWT"
+    }
+
+    fn read(&mut self, offset: u64, width: AccessWidth, ctx: &mut SimContext<'_>) -> u32 {
+        let reg = offset & !3;
+        let word = match reg {
+            0x00 => self.ctrl,
+            0x04 => self.current_cyccnt(ctx),
+            _ => 0,
+        };
+        extract_read(word, offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: AccessWidth, value: u32, ctx: &mut SimContext<'_>) {
+        let reg = offset & !3;
+        match reg {
+            0x00 => {
+                let cur = self.current_cyccnt(ctx);
+                self.cyccnt_offset = cur;
+                self.anchor_ps = ctx.now_ps();
+                self.ctrl = merge_write(self.ctrl, offset, width, value);
+            }
+            0x04 => {
+                self.cyccnt_offset = merge_write(self.cyccnt_offset, offset, width, value);
+                self.anchor_ps = ctx.now_ps();
+            }
+            _ => {}
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ctrl = 0;
+        self.cyccnt_offset = 0;
+        self.anchor_ps = 0;
+    }
+}
+
+/// SCB MMIO view (`0xE000_ED00`, size `0x100`, including `DEMCR` at `0xFC`).
 pub struct ScbMmio {
     state: Arc<Mutex<ArmNvicState>>,
 }
@@ -516,6 +599,7 @@ impl MmioPeripheral for ScbMmio {
             0x0C => s.aircr,
             0x10 => s.scr,
             0x14 => s.ccr,
+            0xFC => s.demcr,
             0x18..=0x20 => {
                 let base = (reg - 0x18) as usize;
                 u32::from_le_bytes([
@@ -563,6 +647,7 @@ impl MmioPeripheral for ScbMmio {
             }
             0x10 => s.scr = merge_write(s.scr, offset, width, value),
             0x14 => s.ccr = merge_write(s.ccr, offset, width, value),
+            0xFC => s.demcr = merge_write(s.demcr, offset, width, value),
             0x18..=0x20 => {
                 let base = (reg - 0x18) as usize;
                 let cur = u32::from_le_bytes([

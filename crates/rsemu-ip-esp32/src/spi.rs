@@ -10,6 +10,7 @@ use rsemu_core::{
 
 use crate::{extract_read, merge_write};
 
+const CMD_UPDATE: u32 = 1 << 23;
 const CMD_USR: u32 = 1 << 24;
 const INT_TRANS_DONE: u32 = 1 << 12;
 const TAG_DONE: u32 = 1;
@@ -130,7 +131,8 @@ impl MmioPeripheral for Esp32C3Spi {
         let w = merge_write(0, offset, width, value);
         match reg {
             0x00 => {
-                self.cmd = w;
+                // TRM: CMD.UPDATE (bit 23) synchronizes APB->SPI registers and self-clears immediately.
+                self.cmd = w & !CMD_UPDATE;
                 if (w & CMD_USR) != 0 {
                     self.start_usr_transfer(ctx);
                 }

@@ -53,6 +53,7 @@ fn parse_elf32(bytes: &[u8]) -> Result<FirmwareImage, String> {
         return Err("only little-endian ELF is supported".to_string());
     }
 
+    let entry_point = read_u32(bytes, 24)? as u64;
     let program_header_offset = read_u32(bytes, 28)? as usize;
     let program_header_entry_size = read_u16(bytes, 42)? as usize;
     let program_header_count = read_u16(bytes, 44)? as usize;
@@ -79,7 +80,7 @@ fn parse_elf32(bytes: &[u8]) -> Result<FirmwareImage, String> {
         let file_size = read_u32(bytes, base + 16)? as usize;
         let memory_size = read_u32(bytes, base + 20)? as usize;
 
-        if file_size == 0 && memory_size == 0 {
+        if file_size == 0 {
             continue;
         }
         if file_offset + file_size > bytes.len() {
@@ -87,9 +88,7 @@ fn parse_elf32(bytes: &[u8]) -> Result<FirmwareImage, String> {
         }
 
         let mut data = vec![0u8; memory_size.max(file_size)];
-        if file_size > 0 {
-            data[..file_size].copy_from_slice(&bytes[file_offset..file_offset + file_size]);
-        }
+        data[..file_size].copy_from_slice(&bytes[file_offset..file_offset + file_size]);
         segments.push(FirmwareSegment {
             load_address: physical_address,
             bytes: data,
@@ -100,7 +99,7 @@ fn parse_elf32(bytes: &[u8]) -> Result<FirmwareImage, String> {
         return Err("ELF file has no PT_LOAD segment".to_string());
     }
 
-    Ok(FirmwareImage::from_segments(segments))
+    Ok(FirmwareImage::from_segments(segments).with_entry_point(entry_point))
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, String> {

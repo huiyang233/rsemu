@@ -27,6 +27,7 @@ pub struct Esp32C3I2c {
     int_ena: u32,
     comd: [u32; 8],
     addressed: bool,
+    last_ack: bool,
 }
 
 impl Esp32C3I2c {
@@ -47,6 +48,7 @@ impl Esp32C3I2c {
             int_ena: 0,
             comd: [0; 8],
             addressed: false,
+            last_ack: true,
         }
     }
 
@@ -71,12 +73,14 @@ impl Esp32C3I2c {
                                 .slave
                                 .as_mut()
                                 .is_some_and(|s| s.address(b >> 1, (b & 1) != 0));
+                            self.last_ack = ack;
                             if !ack {
                                 self.int_raw |= INT_NACK;
                             }
                             self.addressed = true;
                         } else if let Some(s) = self.slave.as_mut() {
                             s.write_byte(b);
+                            self.last_ack = true;
                         }
                     }
                 }
@@ -127,7 +131,7 @@ impl MmioPeripheral for Esp32C3I2c {
             0x08 => {
                 let rx_cnt = (self.rx_fifo.len().min(31)) as u32;
                 let tx_cnt = (self.tx_fifo.len().min(31)) as u32;
-                (rx_cnt << 8) | (tx_cnt << 18)
+                u32::from(self.last_ack) | (rx_cnt << 8) | (tx_cnt << 18)
             }
             0x1C => u32::from(self.rx_fifo.pop_front().unwrap_or(0)),
             0x20 => self.int_raw,
@@ -186,6 +190,7 @@ impl MmioPeripheral for Esp32C3I2c {
         self.int_ena = 0;
         self.comd = [0; 8];
         self.addressed = false;
+        self.last_ack = true;
         if let Some(slave) = self.slave.as_mut() {
             slave.reset();
         }
