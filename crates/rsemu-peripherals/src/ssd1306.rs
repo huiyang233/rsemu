@@ -149,7 +149,9 @@ impl Ssd1306Core {
             }
             0x21 => {
                 self.col_start = a0.min(self.col_end);
-                self.col_end = a1.min(self.width.saturating_sub(1) as u8).max(self.col_start);
+                self.col_end = a1
+                    .min(self.width.saturating_sub(1) as u8)
+                    .max(self.col_start);
                 self.col = self.col_start;
             }
             0x22 => {
@@ -261,6 +263,14 @@ impl Ssd1306I2c {
 
     pub fn latest_frame(&mut self) -> Option<Vec<u32>> {
         self.core.latest_frame()
+    }
+
+    pub fn data_bytes_written(&self) -> u32 {
+        self.core.data_bytes_written
+    }
+
+    pub fn nonzero_bytes(&self) -> usize {
+        self.core.gddram.iter().filter(|&&b| b != 0).count()
     }
 }
 

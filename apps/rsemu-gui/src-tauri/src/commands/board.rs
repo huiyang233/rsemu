@@ -46,20 +46,32 @@ fn board_info_from_target(id: &str, name: &str, target: &TargetSpec) -> BoardInf
     for p in &target.peripherals {
         let n = p.name.to_ascii_uppercase();
         if n.starts_with("SPI") {
-            spi.push(BusPeripheralInfo { name: p.name.clone(), base: p.base_address });
+            spi.push(BusPeripheralInfo {
+                name: p.name.clone(),
+                base: p.base_address,
+            });
         } else if n.starts_with("I2C") {
-            i2c.push(BusPeripheralInfo { name: p.name.clone(), base: p.base_address });
+            i2c.push(BusPeripheralInfo {
+                name: p.name.clone(),
+                base: p.base_address,
+            });
         } else if n.starts_with("USART") || n.starts_with("UART") {
-            usart.push(BusPeripheralInfo { name: p.name.clone(), base: p.base_address });
+            usart.push(BusPeripheralInfo {
+                name: p.name.clone(),
+                base: p.base_address,
+            });
         } else if n.starts_with("GPIO") {
             // GPIOA → "A", GPIOB → "B", ...
-            if let Some(letter) = p.name.chars().nth(4) {
-                if letter.is_ascii_alphabetic() {
-                    gpio_ports.push(letter.to_string());
-                }
+            if let Some(letter) = p.name.chars().nth(4)
+                && letter.is_ascii_alphabetic()
+            {
+                gpio_ports.push(letter.to_string());
             }
         } else if n == "FSMC" {
-            fsmc.push(BusPeripheralInfo { name: p.name.clone(), base: p.base_address });
+            fsmc.push(BusPeripheralInfo {
+                name: p.name.clone(),
+                base: p.base_address,
+            });
         }
     }
 

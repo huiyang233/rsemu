@@ -1,10 +1,10 @@
 use base64::Engine;
+use rsemu_core::TargetSpec;
 use rsemu_core::cpu::armv7em::CortexM4;
 use rsemu_core::cpu::armv7m::CortexM3;
-use rsemu_core::TargetSpec;
 use std::sync::Arc;
-use tauri::Emitter;
 use std::time::{Duration, Instant};
+use tauri::Emitter;
 
 struct WallClockSystickDriver {
     last: Instant,
@@ -23,7 +23,7 @@ impl WallClockSystickDriver {
         &mut self,
         machine: &mut Machine<C>,
         core_clock_hz: u32,
-        systick_reload_divider: u32,
+        _systick_reload_divider: u32,
     ) {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last);
@@ -78,8 +78,7 @@ struct WallClockStepPacer {
 
 impl WallClockStepPacer {
     fn new(core_clock_hz: u32, systick_reload_divider: u32) -> Self {
-        let steps_per_sec = (core_clock_hz.max(1) as f64)
-            / (systick_reload_divider.max(1) as f64);
+        let steps_per_sec = (core_clock_hz.max(1) as f64) / (systick_reload_divider.max(1) as f64);
         Self {
             start: Instant::now(),
             steps: 0,
@@ -110,8 +109,8 @@ fn normalize_ssd1306_size(width: u16, height: u16) -> (u16, u16) {
 }
 
 use rsemu_core::{
-    adc_regs_addrs, BusContext, CpuCore, CpuType, FirmwareLoader, GpioPin, I2cBus, Machine,
-    RccClockModel, SpiBus, StepBatchController, gpio_idr_addr,
+    BusContext, CpuCore, CpuType, FirmwareLoader, GpioPin, I2cBus, Machine, RccClockModel, SpiBus,
+    StepBatchController, adc_regs_addrs, gpio_idr_addr,
 };
 use rsemu_peripherals::display::St7789;
 use rsemu_peripherals::led::Led;
@@ -165,7 +164,12 @@ struct EventProcessStats {
 
 // ── Public entry point ───────────────────────────────────────────────────────
 
-pub fn run_emulator(target: TargetSpec, config: SimConfig, app: AppHandle, control_rx: Receiver<ControlMsg>) {
+pub fn run_emulator(
+    target: TargetSpec,
+    config: SimConfig,
+    app: AppHandle,
+    control_rx: Receiver<ControlMsg>,
+) {
     eprintln!("[EMU] Starting emulator for board: {}", config.board);
     eprintln!("[EMU] Firmware: {}", config.firmware_path);
     eprintln!("[EMU] Peripherals: {} items", config.peripherals.len());
@@ -173,7 +177,11 @@ pub fn run_emulator(target: TargetSpec, config: SimConfig, app: AppHandle, contr
         eprintln!("[EMU]   [{}] {:?}", i, p);
     }
 
-    eprintln!("[EMU] Target loaded: {} ({} peripherals)", target.name, target.peripherals.len());
+    eprintln!(
+        "[EMU] Target loaded: {} ({} peripherals)",
+        target.name,
+        target.peripherals.len()
+    );
 
     let peripherals = target.peripherals.clone();
     let cpu_init_result = match target.cpu_type {
@@ -186,7 +194,15 @@ pub fn run_emulator(target: TargetSpec, config: SimConfig, app: AppHandle, contr
     };
     if let Err(e) = cpu_init_result {
         eprintln!("[EMU] ERROR initializing CPU: {e}");
-        app.emit("sim-status", SimStatusPayload { steps: 0, running: false, error: Some(e) }).ok();
+        app.emit(
+            "sim-status",
+            SimStatusPayload {
+                steps: 0,
+                running: false,
+                error: Some(e),
+            },
+        )
+        .ok();
     }
 }
 
@@ -214,29 +230,61 @@ fn run_machine<C: CpuCore>(
         Ok(fw) => {
             eprintln!("[EMU] Firmware loaded: {} segments", fw.segments().len());
             for (i, seg) in fw.segments().iter().enumerate() {
-                eprintln!("[EMU]   Segment {}: 0x{:08x} ({} bytes)", i, seg.load_address, seg.bytes.len());
+                eprintln!(
+                    "[EMU]   Segment {}: 0x{:08x} ({} bytes)",
+                    i,
+                    seg.load_address,
+                    seg.bytes.len()
+                );
             }
             fw
         }
         Err(e) => {
             eprintln!("[EMU] ERROR loading firmware: {}", e);
-            app.emit("sim-status", SimStatusPayload { steps: 0, running: false, error: Some(e.clone()) }).ok();
+            app.emit(
+                "sim-status",
+                SimStatusPayload {
+                    steps: 0,
+                    running: false,
+                    error: Some(e.clone()),
+                },
+            )
+            .ok();
             return;
         }
     };
     if let Err(e) = machine.load_firmware(&fw) {
         eprintln!("[EMU] ERROR loading firmware into memory: {}", e);
-        app.emit("sim-status", SimStatusPayload { steps: 0, running: false, error: Some(e.clone()) }).ok();
+        app.emit(
+            "sim-status",
+            SimStatusPayload {
+                steps: 0,
+                running: false,
+                error: Some(e.clone()),
+            },
+        )
+        .ok();
         return;
     }
     eprintln!("[EMU] Firmware loaded into machine memory");
 
     if let Err(e) = machine.reset_cpu() {
         eprintln!("[EMU] ERROR resetting CPU: {}", e);
-        app.emit("sim-status", SimStatusPayload { steps: 0, running: false, error: Some(e.clone()) }).ok();
+        app.emit(
+            "sim-status",
+            SimStatusPayload {
+                steps: 0,
+                running: false,
+                error: Some(e.clone()),
+            },
+        )
+        .ok();
         return;
     }
-    eprintln!("[EMU] CPU reset complete. Initial PC: 0x{:08x}", machine.cpu().program_counter());
+    eprintln!(
+        "[EMU] CPU reset complete. Initial PC: 0x{:08x}",
+        machine.cpu().program_counter()
+    );
 
     // ── Build BusContext ───────────────────────────────────────────────────
     let mut bus_ctx = BusContext::new();
@@ -245,17 +293,38 @@ fn run_machine<C: CpuCore>(
     eprintln!("[EMU] Initializing peripherals...");
     for (idx, pc) in config.peripherals.iter().enumerate() {
         match pc {
-            PeripheralConfig::St7789Spi { width, height, spi_base, cs, dc, res } => {
-                eprintln!("[EMU]   [{}] ST7789(SPI) {}x{} base 0x{:08x}", idx, width, height, spi_base);
-                eprintln!("[EMU]        CS: P{}{}, DC: P{}{}", cs.port, cs.pin, dc.port, dc.pin);
+            PeripheralConfig::St7789Spi {
+                width,
+                height,
+                spi_base,
+                cs,
+                dc,
+                res,
+            } => {
+                eprintln!(
+                    "[EMU]   [{}] ST7789(SPI) {}x{} base 0x{:08x}",
+                    idx, width, height, spi_base
+                );
+                eprintln!(
+                    "[EMU]        CS: P{}{}, DC: P{}{}",
+                    cs.port, cs.pin, dc.port, dc.pin
+                );
                 let device = St7789::new(
-                    *width, *height, *spi_base,
-                    cs.clone(), dc.clone(), res.clone(),
-                    String::new(), false, true,
+                    *width,
+                    *height,
+                    *spi_base,
+                    cs.clone(),
+                    dc.clone(),
+                    res.clone(),
+                    String::new(),
+                    false,
+                    true,
                 );
                 let cs_port = cs.port.chars().next().unwrap_or('A').to_ascii_uppercase();
                 let dc_port = dc.port.chars().next().unwrap_or('A').to_ascii_uppercase();
-                let spi_peripheral = target.peripherals.iter()
+                let spi_peripheral = target
+                    .peripherals
+                    .iter()
                     .find(|p| p.base_address == *spi_base)
                     .map(|p| p.name.to_ascii_uppercase())
                     .unwrap_or_else(|| format!("SPI{}", spi_base & 0xFFFF));
@@ -265,41 +334,73 @@ fn run_machine<C: CpuCore>(
                 let dc_pin = Some(GpioPin::new(dc_port, dc.pin));
                 bus_ctx.register_spi(spi_peripheral, spi_bus, cs_pin, dc_pin);
             }
-            PeripheralConfig::St7789Fsmc { width, height, fsmc_base } => {
-                eprintln!("[EMU]   [{}] ST7789(FSMC) {}x{} base 0x{:08x}", idx, width, height, fsmc_base);
+            PeripheralConfig::St7789Fsmc {
+                width,
+                height,
+                fsmc_base,
+            } => {
+                eprintln!(
+                    "[EMU]   [{}] ST7789(FSMC) {}x{} base 0x{:08x}",
+                    idx, width, height, fsmc_base
+                );
                 let device = St7789::new(
-                    *width, *height, *fsmc_base,
-                    PinMapping { port: "A".into(), pin: 0 },
-                    PinMapping { port: "A".into(), pin: 0 },
+                    *width,
+                    *height,
+                    *fsmc_base,
+                    PinMapping {
+                        port: "A".into(),
+                        pin: 0,
+                    },
+                    PinMapping {
+                        port: "A".into(),
+                        pin: 0,
+                    },
                     None,
-                    String::new(), false, true,
+                    String::new(),
+                    false,
+                    true,
                 );
                 let fsmc_bus = rsemu_core::FsmcBus::new(Box::new(device));
                 bus_ctx.register_fsmc(*fsmc_base, 0x0100_0000, fsmc_bus);
             }
-            PeripheralConfig::Led { id, pin, active_low } => {
-                let led_id = id.clone().unwrap_or_else(|| format!("{}{}", pin.port.to_ascii_uppercase(), pin.pin));
-                eprintln!("[EMU]   [{}] LED {} on P{}{} (active_low={})", idx, led_id, pin.port, pin.pin, active_low);
+            PeripheralConfig::Led {
+                id,
+                pin,
+                active_low,
+            } => {
+                let led_id = id
+                    .clone()
+                    .unwrap_or_else(|| format!("{}{}", pin.port.to_ascii_uppercase(), pin.pin));
+                eprintln!(
+                    "[EMU]   [{}] LED {} on P{}{} (active_low={})",
+                    idx, led_id, pin.port, pin.pin, active_low
+                );
                 let port = pin.port.chars().next().unwrap_or('A').to_ascii_uppercase();
                 let app_clone = app.clone();
-                let led = Led::new(led_id, pin.clone(), *active_low)
-                    .with_callback(Box::new(move |led_id, on| {
-                        app_clone.emit("led-changed", LedChangedPayload {
-                            id: led_id.to_string(),
-                            on,
-                        }).ok();
-                    }));
-                bus_ctx.register_gpio(
-                    GpioPin::new(port, pin.pin),
-                    Box::new(led),
-                );
+                let led = Led::new(led_id, pin.clone(), *active_low).with_callback(Box::new(
+                    move |led_id, on| {
+                        app_clone
+                            .emit(
+                                "led-changed",
+                                LedChangedPayload {
+                                    id: led_id.to_string(),
+                                    on,
+                                },
+                            )
+                            .ok();
+                    },
+                ));
+                bus_ctx.register_gpio(GpioPin::new(port, pin.pin), Box::new(led));
             }
             PeripheralConfig::Uart { usart, .. } => {
                 eprintln!("[EMU]   [{}] UART {}", idx, usart);
                 uart_peripherals.push(usart.clone());
             }
             PeripheralConfig::Button { id, pin } => {
-                eprintln!("[EMU]   [{}] Button {} on P{}{}", idx, id, pin.port, pin.pin);
+                eprintln!(
+                    "[EMU]   [{}] Button {} on P{}{}",
+                    idx, id, pin.port, pin.pin
+                );
             }
             PeripheralConfig::Ssd1306I2c {
                 width,
@@ -318,29 +419,45 @@ fn run_machine<C: CpuCore>(
                 bus_ctx.register_i2c(i2c_peripheral, i2c_bus);
             }
             PeripheralConfig::Custom { type_name, params } => {
-                eprintln!("[EMU]   [{}] Custom peripheral '{}' ({} params) — skipped, no handler",
-                    idx, type_name, params.len());
+                eprintln!(
+                    "[EMU]   [{}] Custom peripheral '{}' ({} params) — skipped, no handler",
+                    idx,
+                    type_name,
+                    params.len()
+                );
             }
-            PeripheralConfig::Potentiometer { id, pin, adc, orientation } => {
+            PeripheralConfig::Potentiometer {
+                id,
+                pin,
+                adc,
+                orientation,
+            } => {
                 eprintln!(
                     "[EMU]   [{}] Potentiometer '{}' on P{}{} → {} ({} layout)",
                     idx, id, pin.port, pin.pin, adc, orientation
                 );
             }
-            PeripheralConfig::Joystick { id, pin_x, pin_y, adc_x, adc_y } => {
+            PeripheralConfig::Joystick {
+                id,
+                pin_x,
+                pin_y,
+                adc_x,
+                adc_y,
+            } => {
                 eprintln!(
                     "[EMU]   [{}] Joystick '{}': X=P{}{}/{}  Y=P{}{}/{}",
-                    idx, id,
-                    pin_x.port, pin_x.pin, adc_x,
-                    pin_y.port, pin_y.pin, adc_y
+                    idx, id, pin_x.port, pin_x.pin, adc_x, pin_y.port, pin_y.pin, adc_y
                 );
             }
         }
     }
 
     let has_display = bus_ctx.has_bus_devices();
-    eprintln!("[EMU] Peripherals initialized: has_display={}, {} UARTs",
-        has_display, uart_peripherals.len());
+    eprintln!(
+        "[EMU] Peripherals initialized: has_display={}, {} UARTs",
+        has_display,
+        uart_peripherals.len()
+    );
 
     // Wire up IRQ callback: bus devices push to shared queue, main loop flushes
     {
@@ -364,14 +481,28 @@ fn run_machine<C: CpuCore>(
     machine.set_systick_reload_scaling(false);
     let mut wallclock_systick = WallClockSystickDriver::new();
     let mut wallclock_timers = WallClockTimerDriver::new();
-    let mut step_pacer = Some(WallClockStepPacer::new(core_clock_hz, systick_reload_divider));
+    let mut step_pacer = Some(WallClockStepPacer::new(
+        core_clock_hz,
+        systick_reload_divider,
+    ));
     let mut step_batch = StepBatchController::new(1_000);
     let mut can_disable_pacer_for_display = has_display;
     let mut clocks = RccClockModel::new(core_clock_hz, hsi_hz, has_pllcfgr);
-    eprintln!("[EMU] Realtime+UnlockedRender: core={}Hz, systick_div={}", core_clock_hz, systick_reload_divider);
+    eprintln!(
+        "[EMU] Realtime+UnlockedRender: core={}Hz, systick_div={}",
+        core_clock_hz, systick_reload_divider
+    );
     eprintln!("[EMU] CPU realtime step pacing enabled");
 
-    app.emit("sim-status", SimStatusPayload { steps: 0, running: true, error: None }).ok();
+    app.emit(
+        "sim-status",
+        SimStatusPayload {
+            steps: 0,
+            running: true,
+            error: None,
+        },
+    )
+    .ok();
     eprintln!("[EMU] === Starting main loop ===");
 
     let mut steps = 0u64;
@@ -420,7 +551,15 @@ fn run_machine<C: CpuCore>(
             match control_rx.try_recv() {
                 Ok(ControlMsg::Stop) | Err(TryRecvError::Disconnected) => {
                     flush_uart_batch(&app, &mut uart_batch);
-                    app.emit("sim-status", SimStatusPayload { steps, running: false, error: None }).ok();
+                    app.emit(
+                        "sim-status",
+                        SimStatusPayload {
+                            steps,
+                            running: false,
+                            error: None,
+                        },
+                    )
+                    .ok();
                     return;
                 }
                 Ok(ControlMsg::InjectGpio { port, pin, high }) => {
@@ -432,7 +571,11 @@ fn run_machine<C: CpuCore>(
                                 let b2 = machine.read8(addr + 2).unwrap_or(0);
                                 let b3 = machine.read8(addr + 3).unwrap_or(0);
                                 let mut idr = u32::from_le_bytes([b0, b1, b2, b3]);
-                                if high { idr |= 1u32 << pin; } else { idr &= !(1u32 << pin); }
+                                if high {
+                                    idr |= 1u32 << pin;
+                                } else {
+                                    idr &= !(1u32 << pin);
+                                }
                                 let bytes = idr.to_le_bytes();
                                 let _ = machine.write8(addr, bytes[0]);
                                 let _ = machine.write8(addr + 1, bytes[1]);
@@ -448,11 +591,16 @@ fn run_machine<C: CpuCore>(
                         let _ = machine.usart_push_rx_byte(&peripheral, byte);
                     }
                 }
-                Ok(ControlMsg::InjectAdc { peripheral: _, channel, value }) => {
+                Ok(ControlMsg::InjectAdc {
+                    peripheral: _,
+                    channel,
+                    value,
+                }) => {
                     // Store the value under ALL ADC peripherals so the lookup
                     // works regardless of which ADC the firmware actually uses
                     // (the frontend might say ADC1 but the firmware uses ADC2).
-                    for p in target_peripherals.iter()
+                    for p in target_peripherals
+                        .iter()
                         .filter(|p| p.name.to_ascii_uppercase().starts_with("ADC"))
                     {
                         adc_injected.insert((p.name.to_ascii_uppercase(), channel), value);
@@ -473,11 +621,7 @@ fn run_machine<C: CpuCore>(
                 if let Some(pacer) = step_pacer.as_mut() {
                     pacer.on_steps(ran);
                 }
-                wallclock_systick.tick(
-                    &mut machine,
-                    clocks.core_clock_hz,
-                    systick_reload_divider,
-                );
+                wallclock_systick.tick(&mut machine, clocks.core_clock_hz, systick_reload_divider);
                 wallclock_timers.tick(&mut machine, clocks.core_clock_hz);
                 machine.flush_pending_irqs();
 
@@ -522,9 +666,13 @@ fn run_machine<C: CpuCore>(
 
                 // Periodic logging
                 if step_trace_enabled && steps - last_log_steps >= log_interval {
-                    eprintln!("[EMU] Steps: {}, PC: 0x{:08x}, Serial: {} bytes, MMIO: {} events",
-                        steps, machine.cpu().program_counter(),
-                        machine.serial_output().len(), machine.mmio_writes().len());
+                    eprintln!(
+                        "[EMU] Steps: {}, PC: 0x{:08x}, Serial: {} bytes, MMIO: {} events",
+                        steps,
+                        machine.cpu().program_counter(),
+                        machine.serial_output().len(),
+                        machine.mmio_writes().len()
+                    );
                     last_log_steps = steps;
                 }
 
@@ -563,7 +711,15 @@ fn run_machine<C: CpuCore>(
             }
             Err(e) => {
                 eprintln!("[EMU] ERROR in step_cpu: {}", e);
-                app.emit("sim-status", SimStatusPayload { steps, running: false, error: Some(e.clone()) }).ok();
+                app.emit(
+                    "sim-status",
+                    SimStatusPayload {
+                        steps,
+                        running: false,
+                        error: Some(e.clone()),
+                    },
+                )
+                .ok();
                 return;
             }
         }
@@ -578,14 +734,19 @@ fn flush_uart_batch(app: &AppHandle, batch: &mut Vec<(Arc<str>, u8)>) {
     let mut by_peripheral: std::collections::HashMap<String, Vec<u8>> =
         std::collections::HashMap::new();
     for (peripheral, byte) in batch.drain(..) {
-        by_peripheral.entry(peripheral.to_string()).or_default().push(byte);
+        by_peripheral
+            .entry(peripheral.to_string())
+            .or_default()
+            .push(byte);
     }
     for (peripheral, bytes) in by_peripheral {
-        app.emit("uart-output", UartOutputPayload { peripheral, bytes }).ok();
+        app.emit("uart-output", UartOutputPayload { peripheral, bytes })
+            .ok();
     }
 }
 
 /// Dispatch events through BusContext.
+#[allow(clippy::too_many_arguments)]
 fn process_events<C: CpuCore>(
     machine: &mut Machine<C>,
     serial_cursor: &mut usize,
@@ -609,7 +770,9 @@ fn process_events<C: CpuCore>(
     stats.serial_events = serial.len().saturating_sub(*serial_cursor);
     for event in &serial[*serial_cursor..] {
         let is_tracked = uart_peripherals.is_empty()
-            || uart_peripherals.iter().any(|u| u.eq_ignore_ascii_case(&event.peripheral));
+            || uart_peripherals
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(&event.peripheral));
         if is_tracked {
             uart_batch.push((event.peripheral.clone(), event.byte));
         }
@@ -648,7 +811,8 @@ fn process_events<C: CpuCore>(
         // and set STRT + EOC in SR so the polling loop completes.
         if event.register.eq_ignore_ascii_case("CR2")
             && event.peripheral.to_ascii_uppercase().starts_with("ADC")
-            && (event.value & (1u32 << 30)) != 0 // SWSTART bit
+            && (event.value & (1u32 << 30)) != 0
+        // SWSTART bit
         {
             // Defer: store the peripheral name for processing after the MMIO loop
             adc_swstart_sr_addrs.push(event.peripheral.to_ascii_uppercase());
@@ -672,7 +836,7 @@ fn process_events<C: CpuCore>(
                 let b3 = machine.read8(cr2_addr + 3).unwrap_or(0);
                 let cr2 = u32::from_le_bytes([b0, b1, b2, b3]) & !(1u32 << 30);
                 let bytes = cr2.to_le_bytes();
-                let _ = machine.write8(cr2_addr,     bytes[0]);
+                let _ = machine.write8(cr2_addr, bytes[0]);
                 let _ = machine.write8(cr2_addr + 1, bytes[1]);
                 let _ = machine.write8(cr2_addr + 2, bytes[2]);
                 let _ = machine.write8(cr2_addr + 3, bytes[3]);
@@ -694,7 +858,7 @@ fn process_events<C: CpuCore>(
 
             // Write the value to DR
             let dr_bytes = injected_val.to_le_bytes();
-            let _ = machine.write8(dr_addr,     dr_bytes[0]);
+            let _ = machine.write8(dr_addr, dr_bytes[0]);
             let _ = machine.write8(dr_addr + 1, dr_bytes[1]);
             let _ = machine.write8(dr_addr + 2, dr_bytes[2]);
             let _ = machine.write8(dr_addr + 3, dr_bytes[3]);
@@ -708,7 +872,7 @@ fn process_events<C: CpuCore>(
                 | (1u32 << 4) // STRT
                 | (1u32 << 1); // EOC
             let bytes = sr.to_le_bytes();
-            let _ = machine.write8(sr_addr,     bytes[0]);
+            let _ = machine.write8(sr_addr, bytes[0]);
             let _ = machine.write8(sr_addr + 1, bytes[1]);
             let _ = machine.write8(sr_addr + 2, bytes[2]);
             let _ = machine.write8(sr_addr + 3, bytes[3]);
@@ -727,11 +891,15 @@ fn process_events<C: CpuCore>(
                 stats.frame_encode_ns = stats
                     .frame_encode_ns
                     .saturating_add(frame_encode_begin.elapsed().as_nanos());
-                app.emit("display-frame", DisplayFramePayload {
-                    width: frame.width,
-                    height: frame.height,
-                    data,
-                }).ok();
+                app.emit(
+                    "display-frame",
+                    DisplayFramePayload {
+                        width: frame.width,
+                        height: frame.height,
+                        data,
+                    },
+                )
+                .ok();
             }
         }
     }
@@ -746,10 +914,7 @@ fn process_events<C: CpuCore>(
 fn encode_rgba_frame_base64(frame: &[u32]) -> String {
     if cfg!(target_endian = "little") {
         let raw = unsafe {
-            std::slice::from_raw_parts(
-                frame.as_ptr() as *const u8,
-                std::mem::size_of_val(frame),
-            )
+            std::slice::from_raw_parts(frame.as_ptr() as *const u8, std::mem::size_of_val(frame))
         };
         return base64::engine::general_purpose::STANDARD.encode(raw);
     }

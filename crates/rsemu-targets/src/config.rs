@@ -56,10 +56,8 @@ impl TargetConfig {
 
         // Apply rcc_patches
         for patch in &self.rcc_patches {
-            let or_val = u64::from(
-                parse_hex(&patch.or_value)
-                    .map_err(|e| format!("rcc_patches: invalid or_value '{}': {e}", patch.or_value))?,
-            );
+            let or_val = parse_hex(&patch.or_value)
+                .map_err(|e| format!("rcc_patches: invalid or_value '{}': {e}", patch.or_value))?;
             for p in peripherals.iter_mut() {
                 if p.name == "RCC" {
                     for r in p.registers.iter_mut() {
@@ -93,8 +91,12 @@ impl TargetConfig {
             CpuTypeConfig::CortexM4 => CpuType::CortexM4,
         };
 
-        let vector_table_base = parse_hex(&self.vector_table_base)
-            .map_err(|e| format!("invalid vector_table_base '{}': {e}", self.vector_table_base))?;
+        let vector_table_base = parse_hex(&self.vector_table_base).map_err(|e| {
+            format!(
+                "invalid vector_table_base '{}': {e}",
+                self.vector_table_base
+            )
+        })?;
 
         Ok(TargetSpec {
             name: self.name.clone(),
@@ -112,6 +114,9 @@ impl TargetConfig {
 }
 
 fn parse_hex(s: &str) -> Result<u64, String> {
-    u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16)
-        .map_err(|e| format!("invalid hex '{}': {e}", s))
+    u64::from_str_radix(
+        s.trim().trim_start_matches("0x").trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hex '{}': {e}", s))
 }

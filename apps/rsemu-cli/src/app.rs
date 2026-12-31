@@ -3,8 +3,8 @@ use minifb::{Key, Scale, Window, WindowOptions};
 use rsemu_core::cpu::armv7em::CortexM4;
 use rsemu_core::cpu::armv7m::CortexM3;
 use rsemu_core::{
-    BusContext, CpuCore, CpuType, FirmwareLoader, GpioPin, Machine, RccClockModel,
-    SpiBus, StepBatchController, TargetSpec, adc_sr_dr_addrs, gpio_port_letter,
+    BusContext, CpuCore, CpuType, FirmwareLoader, GpioPin, Machine, RccClockModel, SpiBus,
+    StepBatchController, TargetSpec, adc_sr_dr_addrs, gpio_port_letter,
 };
 use rsemu_peripherals::display::St7789;
 use rsemu_peripherals::led::Led;
@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
@@ -76,7 +76,8 @@ struct UartTerminalBinding {
 }
 
 fn load_board_config(path: &str) -> Result<BoardConfig, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("read board config failed ({path}): {e}"))?;
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("read board config failed ({path}): {e}"))?;
     toml::from_str(&raw).map_err(|e| format!("parse board config failed ({path}): {e}"))
 }
 
@@ -85,7 +86,9 @@ fn find_project_root(start: &Path) -> PathBuf {
     let mut dir = if start.is_absolute() {
         start.to_path_buf()
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(start)
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(start)
     };
     dir = dir.canonicalize().unwrap_or(dir);
     loop {
@@ -106,7 +109,9 @@ fn resolve_path(board_path: &str, maybe_rel: Option<&str>) -> Option<String> {
     if value_path.is_absolute() {
         return Some(value.to_string());
     }
-    let board_dir = Path::new(board_path).parent().unwrap_or_else(|| Path::new("."));
+    let board_dir = Path::new(board_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
     let abs: PathBuf = board_dir.join(value_path);
     Some(abs.to_string_lossy().into_owned())
 }
@@ -143,7 +148,8 @@ fn run_with_cpu<C: CpuCore>(
 
     if firmware_path.is_some() {
         let base_emu_cycles_per_step = u64::from(target.systick_reload_divider).max(1);
-        let emu_cycles_per_step = (base_emu_cycles_per_step * (u64::from(cycle_scale))).max(1) as u32;
+        let emu_cycles_per_step =
+            (base_emu_cycles_per_step * (u64::from(cycle_scale))).max(1) as u32;
 
         info!(
             "clock.core = {} Hz, emu_step = {} cycles (scale x{})",
@@ -187,25 +193,26 @@ fn run_with_cpu<C: CpuCore>(
                     );
                     let cs_port = cs.port.chars().next().unwrap_or('A').to_ascii_uppercase();
                     let dc_port = dc.port.chars().next().unwrap_or('A').to_ascii_uppercase();
-                    let spi_peripheral = target.peripherals.iter()
+                    let spi_peripheral = target
+                        .peripherals
+                        .iter()
                         .find(|p| p.base_address == *spi_base)
                         .map(|p| p.name.to_ascii_uppercase())
                         .unwrap_or_else(|| format!("SPI{}", spi_base & 0xFFFF));
-                    info!("bus.register ST7789 → {} (CS=P{}{}, DC=P{}{})",
-                        spi_peripheral, cs_port, cs.pin, dc_port, dc.pin);
+                    info!(
+                        "bus.register ST7789 → {} (CS=P{}{}, DC=P{}{})",
+                        spi_peripheral, cs_port, cs.pin, dc_port, dc.pin
+                    );
                     let spi_bus = SpiBus::new(Box::new(device));
                     let cs_pin = Some(GpioPin::new(cs_port, cs.pin));
                     let dc_pin = Some(GpioPin::new(dc_port, dc.pin));
                     bus_ctx.register_spi(spi_peripheral, spi_bus, cs_pin, dc_pin);
                     if st7789_window_size.is_none() {
-                        st7789_window_size = Some((usize::from(panel_width), usize::from(panel_height)));
+                        st7789_window_size =
+                            Some((usize::from(panel_width), usize::from(panel_height)));
                     }
                 }
-                PeripheralConfig::Uart {
-                    usart,
-                    tx,
-                    rx,
-                } => {
+                PeripheralConfig::Uart { usart, tx, rx } => {
                     if let (Some(tx), Some(rx)) = (tx, rx) {
                         uart_bindings.push(UartTerminalBinding {
                             usart: usart.clone(),
@@ -224,10 +231,7 @@ fn run_with_cpu<C: CpuCore>(
                         .unwrap_or_else(|| format!("{}{}", pin.port.to_ascii_uppercase(), pin.pin));
                     let port = pin.port.chars().next().unwrap_or('A').to_ascii_uppercase();
                     let led = Led::new(led_id.clone(), pin.clone(), *active_low);
-                    bus_ctx.register_gpio(
-                        GpioPin::new(port, pin.pin),
-                        Box::new(led),
-                    );
+                    bus_ctx.register_gpio(GpioPin::new(port, pin.pin), Box::new(led));
                     info!("bus.register LED {} → P{}{}", led_id, port, pin.pin);
                 }
                 _ => {}
@@ -261,9 +265,14 @@ fn run_with_cpu<C: CpuCore>(
         let mut serial_lines: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut pacer = RealtimePacer::new(target.core_clock_hz, emu_cycles_per_step);
         pacer.set_enabled(!args.fast_mode);
-        let mut clocks = RccClockModel::new(target.core_clock_hz, target.hsi_hz, target.has_pllcfgr);
+        let mut clocks =
+            RccClockModel::new(target.core_clock_hz, target.hsi_hz, target.has_pllcfgr);
         let mut step_batch = StepBatchController::new(1000);
-        let heartbeat_interval = if args.fast_mode { 250_000u64 } else { 50_000u64 };
+        let heartbeat_interval = if args.fast_mode {
+            250_000u64
+        } else {
+            50_000u64
+        };
         let mut next_heartbeat_step = heartbeat_interval;
         let stream_interval_steps: u64 = if args.fast_mode { 4096 } else { 64 };
         let mut steps_since_stream = 0u64;
@@ -328,7 +337,8 @@ fn run_with_cpu<C: CpuCore>(
                             steps,
                             machine.cpu().program_counter()
                         );
-                        next_heartbeat_step = next_heartbeat_step.saturating_add(heartbeat_interval);
+                        next_heartbeat_step =
+                            next_heartbeat_step.saturating_add(heartbeat_interval);
                     }
                 }
                 Err(err) => {
@@ -379,6 +389,7 @@ fn run_with_cpu<C: CpuCore>(
 }
 
 /// Dispatch events through BusContext.
+#[allow(clippy::too_many_arguments)]
 fn stream_new_events<C: CpuCore>(
     machine: &mut Machine<C>,
     serial_cursor: &mut usize,
@@ -398,7 +409,9 @@ fn stream_new_events<C: CpuCore>(
     let serial_events = machine.serial_output();
     for event in &serial_events[*serial_cursor..] {
         if let Some(filters) = active_uart_filters
-            && !filters.iter().any(|x| x.eq_ignore_ascii_case(&event.peripheral))
+            && !filters
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&event.peripheral))
         {
             continue;
         }
@@ -409,7 +422,9 @@ fn stream_new_events<C: CpuCore>(
                 }
             }
         } else {
-            let line = serial_lines.entry(event.peripheral.to_string()).or_default();
+            let line = serial_lines
+                .entry(event.peripheral.to_string())
+                .or_default();
             line.push(event.byte);
             if event.byte == b'\n' {
                 let text = String::from_utf8_lossy(line);
@@ -446,10 +461,9 @@ fn stream_new_events<C: CpuCore>(
         if event.register.eq_ignore_ascii_case("CR2")
             && event.peripheral.to_ascii_uppercase().starts_with("ADC")
             && (event.value & (1u32 << 30)) != 0
+            && let Ok((sr_addr, _)) = adc_sr_dr_addrs(&event.peripheral, target_peripherals)
         {
-            if let Ok((sr_addr, _)) = adc_sr_dr_addrs(&event.peripheral, target_peripherals) {
-                adc_swstart_sr_addrs.push(sr_addr);
-            }
+            adc_swstart_sr_addrs.push(sr_addr);
         }
     }
     let _ = bus_ctx; // suppress unused warning if no devices
@@ -465,7 +479,7 @@ fn stream_new_events<C: CpuCore>(
             | (1u32 << 4)  // STRT
             | (1u32 << 1); // EOC
         let bytes = sr.to_le_bytes();
-        let _ = machine.write8(sr_addr,     bytes[0]);
+        let _ = machine.write8(sr_addr, bytes[0]);
         let _ = machine.write8(sr_addr + 1, bytes[1]);
         let _ = machine.write8(sr_addr + 2, bytes[2]);
         let _ = machine.write8(sr_addr + 3, bytes[3]);
@@ -651,11 +665,8 @@ impl UartTerminalConsole {
         let Some(rx) = self.stdin_rx.as_ref() else {
             return out;
         };
-        loop {
-            match rx.try_recv() {
-                Ok(byte) => out.push(byte),
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-            }
+        while let Ok(byte) = rx.try_recv() {
+            out.push(byte);
         }
         out
     }
@@ -736,8 +747,9 @@ impl RealtimePacer {
         }
         self.step_count = self.step_count.saturating_add(n as u64);
         if let Some(nanos_per_step) = self.nanos_per_step {
-            self.expected_elapsed_nanos =
-                self.expected_elapsed_nanos.saturating_add(nanos_per_step * n as u128);
+            self.expected_elapsed_nanos = self
+                .expected_elapsed_nanos
+                .saturating_add(nanos_per_step * n as u128);
         }
         if self.step_count % self.checkpoint_interval >= n as u64 {
             return 0;

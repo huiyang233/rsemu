@@ -1,9 +1,7 @@
-use rsemu_core::{
-    AccessWidth, FrameUpdate, GpioListener, ParallelDevice, SpiSlave,
-};
-use tracing::info;
-use std::fs;
 use crate::PinMapping;
+use rsemu_core::{AccessWidth, FrameUpdate, GpioListener, ParallelDevice, SpiSlave};
+use std::fs;
+use tracing::info;
 
 // ---------------------------------------------------------------------------
 // St7789Core — single source of truth for all display state
@@ -136,17 +134,20 @@ impl St7789Core {
             if self.preview_enabled {
                 let rgb = rgb565_to_rgb888(pixel);
                 // Store as u32 whose little-endian bytes are [R, G, B, A] for JS ImageData
-                self.preview_rgba[idx] =
-                    u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16) | 0xFF00_0000;
+                self.preview_rgba[idx] = u32::from(rgb[0])
+                    | (u32::from(rgb[1]) << 8)
+                    | (u32::from(rgb[2]) << 16)
+                    | 0xFF00_0000;
             }
         }
 
         self.ramwr_pixels_written = self.ramwr_pixels_written.saturating_add(1);
 
-        if self.preview_enabled && self.ramwr_pixels_written.is_multiple_of(1024) {
-            if self.latest_frame_rgba.is_none() {
-                self.latest_frame_rgba = Some(self.preview_rgba.clone());
-            }
+        if self.preview_enabled
+            && self.ramwr_pixels_written.is_multiple_of(1024)
+            && self.latest_frame_rgba.is_none()
+        {
+            self.latest_frame_rgba = Some(self.preview_rgba.clone());
         }
 
         if self.cursor_x < self.window_x1 {
@@ -170,15 +171,12 @@ impl St7789Core {
         }
         if self.dump_frames {
             let path = format!("{}/frame_{:04}.bin", self.output_dir, self.frame_id);
-            let _ = fs::write(
-                path,
-                unsafe {
-                    std::slice::from_raw_parts(
-                        self.framebuffer.as_ptr() as *const u8,
-                        self.framebuffer.len() * 2,
-                    )
-                },
-            );
+            let _ = fs::write(path, unsafe {
+                std::slice::from_raw_parts(
+                    self.framebuffer.as_ptr() as *const u8,
+                    self.framebuffer.len() * 2,
+                )
+            });
         }
         self.frame_id = self.frame_id.wrapping_add(1);
     }
@@ -234,6 +232,14 @@ impl St7789 {
     pub fn height(&self) -> u16 {
         self.core.height
     }
+
+    pub fn pixels_written(&self) -> u32 {
+        self.core.ramwr_pixels_written
+    }
+
+    pub fn nonzero_pixels(&self) -> usize {
+        self.core.framebuffer.iter().filter(|&&p| p != 0).count()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -275,10 +281,28 @@ impl SpiSlave for St7789 {
 
     fn gpio_pin_changed(&mut self, port: char, pin: u8, high: bool) {
         let pu = port.to_ascii_uppercase();
-        if pu == self.cs.port.chars().next().unwrap_or('\0').to_ascii_uppercase() && pin == self.cs.pin {
+        if pu
+            == self
+                .cs
+                .port
+                .chars()
+                .next()
+                .unwrap_or('\0')
+                .to_ascii_uppercase()
+            && pin == self.cs.pin
+        {
             self.core.cs_active = !high; // CS is active-low: pin LOW = selected
         }
-        if pu == self.dc.port.chars().next().unwrap_or('\0').to_ascii_uppercase() && pin == self.dc.pin {
+        if pu
+            == self
+                .dc
+                .port
+                .chars()
+                .next()
+                .unwrap_or('\0')
+                .to_ascii_uppercase()
+            && pin == self.dc.pin
+        {
             self.core.dc = high; // DC is active-high: pin HIGH = data mode
         }
     }
@@ -291,10 +315,28 @@ impl SpiSlave for St7789 {
 impl GpioListener for St7789 {
     fn pin_changed(&mut self, port: char, pin: u8, high: bool) {
         let pu = port.to_ascii_uppercase();
-        if pu == self.cs.port.chars().next().unwrap_or('\0').to_ascii_uppercase() && pin == self.cs.pin {
+        if pu
+            == self
+                .cs
+                .port
+                .chars()
+                .next()
+                .unwrap_or('\0')
+                .to_ascii_uppercase()
+            && pin == self.cs.pin
+        {
             self.core.cs_active = !high; // CS is active-low: pin LOW = selected
         }
-        if pu == self.dc.port.chars().next().unwrap_or('\0').to_ascii_uppercase() && pin == self.dc.pin {
+        if pu
+            == self
+                .dc
+                .port
+                .chars()
+                .next()
+                .unwrap_or('\0')
+                .to_ascii_uppercase()
+            && pin == self.dc.pin
+        {
             self.core.dc = high; // DC is active-high: pin HIGH = data mode
         }
     }

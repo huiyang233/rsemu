@@ -36,6 +36,7 @@ impl Led {
     }
 
     /// Attach a callback invoked when the LED state changes: `callback(id, on)`.
+    #[allow(clippy::type_complexity)]
     pub fn with_callback(mut self, cb: Box<dyn FnMut(&str, bool) + Send>) -> Self {
         self.on_change = Some(cb);
         self
