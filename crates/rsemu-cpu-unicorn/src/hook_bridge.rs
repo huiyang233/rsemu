@@ -3,9 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 
-use rsemu_core::{AccessWidth, AddressSpace, DispatchEnv, DmaMemory, RunContext};
+use rsemu_core::{
+    AccessWidth, AddressSpace, DispatchEnv, DmaMemory, RunContext, cycles_to_ps, ps_to_cycles,
+};
 use unicorn_engine::Unicorn;
-use unicorn_engine::unicorn_const::{HookType, Prot, uc_error};
+use unicorn_engine::unicorn_const::{HookType, MemType, Prot, uc_error};
 
 pub const UC_PAGE_SIZE: u64 = 0x1000;
 
@@ -27,6 +29,7 @@ pub struct UcBridge {
     pub hooks_installed_ranges: Vec<(u64, u64)>,
     pub suppress_rw_hooks: bool,
     pub insns_executed: u64,
+    pub base_insns: u64,
     pub budget: u64,
     pub hit_wfi: bool,
     pub reenter_for_wfi: bool,
@@ -276,33 +279,65 @@ fn install_mmio_range_hooks(
         HookType::MEM_WRITE | HookType::MEM_WRITE_UNMAPPED,
         start,
         end,
-        |uc, _mem_type, addr, size, value| {
+        |uc, mem_type, addr, size, value| {
             if uc.get_data().suppress_rw_hooks {
+                return true;
+            }
+            // On an unmapped MMIO page, map it and let Unicorn retry as `MemType::WRITE`
+            // so the peripheral write side effect executes exactly once.
+            if mem_type == MemType::WRITE_UNMAPPED {
+                let page = page_base(addr);
+                if let Err(err) = map_range_pages(uc, page, UC_PAGE_SIZE, Prot::READ | Prot::WRITE)
+                {
+                    uc.get_data_mut().last_error = Some(err);
+                    let _ = uc.emu_stop();
+                    return false;
+                }
                 return true;
             }
             let handle = uc.get_handle() as *mut c_void;
             let width = AccessWidth::from_bytes(size);
+            let live_insns = uc
+                .get_data()
+                .base_insns
+                .saturating_add(uc.get_data().insns_executed);
             let mut stop_now = false;
+            let mut next_event_ps = None;
+            let mut cpu_hz = 1u64;
             // SAFETY: Hook only executes inside `emu_start` guarded by `RunCtxGuard`.
             let res = unsafe {
                 with_run_ctx(uc.get_data(), |ctx| {
+                    cpu_hz = ctx.cpu_hz.max(1);
+                    let live_now_ps = ctx.now_ps.saturating_add(cycles_to_ps(live_insns, cpu_hz));
                     let mut dma_view = UcDmaView { handle };
                     let mut env = DispatchEnv {
-                        now_ps: ctx.now_ps,
+                        now_ps: live_now_ps,
                         clocks: ctx.clocks,
                         scheduler: ctx.scheduler,
                         intc: ctx.intc,
                         stop_requested: &mut stop_now,
                         dma_override: Some(&mut dma_view),
                     };
-                    ctx.address_space.write(addr, width, value as u32, &mut env)
+                    let wres = ctx.address_space.write(addr, width, value as u32, &mut env);
+                    next_event_ps = ctx.scheduler.next_fire_time().map(|t| (t, ctx.now_ps));
+                    wres
                 })
             };
             match res {
                 Some(Ok(())) => {
+                    let data = uc.get_data_mut();
+                    if let Some((ev_ps, start_ps)) = next_event_ps {
+                        let target_total = ps_to_cycles(ev_ps.saturating_sub(start_ps), cpu_hz)
+                            .max(live_insns.saturating_add(1));
+                        let target_budget = target_total.saturating_sub(data.base_insns).max(1);
+                        data.budget = data.budget.min(target_budget);
+                    }
                     if stop_now {
-                        uc.get_data_mut().stop_requested = true;
-                        let _ = uc.emu_stop();
+                        // Do NOT call `emu_stop()` inside the memory hook: let the current
+                        // store instruction retire so PC advances cleanly, then stop at the
+                        // next basic-block entry.
+                        data.stop_requested = true;
+                        data.budget = data.insns_executed;
                     }
                     true
                 }
@@ -321,38 +356,52 @@ fn install_mmio_range_hooks(
         HookType::MEM_READ | HookType::MEM_READ_UNMAPPED,
         start,
         end,
-        |uc, _mem_type, addr, size, _value| {
+        |uc, mem_type, addr, size, _value| {
             if uc.get_data().suppress_rw_hooks {
+                return true;
+            }
+            // On an unmapped MMIO page, map it and let Unicorn retry as `MemType::READ`
+            // so the peripheral read side effect executes exactly once.
+            if mem_type == MemType::READ_UNMAPPED {
+                let page = page_base(addr);
+                if let Err(err) = map_range_pages(uc, page, UC_PAGE_SIZE, Prot::READ | Prot::WRITE)
+                {
+                    uc.get_data_mut().last_error = Some(err);
+                    let _ = uc.emu_stop();
+                    return false;
+                }
                 return true;
             }
             let handle = uc.get_handle() as *mut c_void;
             let width = AccessWidth::from_bytes(size);
+            let live_insns = uc
+                .get_data()
+                .base_insns
+                .saturating_add(uc.get_data().insns_executed);
             let mut stop_now = false;
+            let mut next_event_ps = None;
+            let mut cpu_hz = 1u64;
             // SAFETY: Hook only executes inside `emu_start` guarded by `RunCtxGuard`.
             let res = unsafe {
                 with_run_ctx(uc.get_data(), |ctx| {
+                    cpu_hz = ctx.cpu_hz.max(1);
+                    let live_now_ps = ctx.now_ps.saturating_add(cycles_to_ps(live_insns, cpu_hz));
                     let mut dma_view = UcDmaView { handle };
                     let mut env = DispatchEnv {
-                        now_ps: ctx.now_ps,
+                        now_ps: live_now_ps,
                         clocks: ctx.clocks,
                         scheduler: ctx.scheduler,
                         intc: ctx.intc,
                         stop_requested: &mut stop_now,
                         dma_override: Some(&mut dma_view),
                     };
-                    ctx.address_space.read(addr, width, &mut env)
+                    let rres = ctx.address_space.read(addr, width, &mut env);
+                    next_event_ps = ctx.scheduler.next_fire_time().map(|t| (t, ctx.now_ps));
+                    rres
                 })
             };
             match res {
                 Some(Ok(val)) => {
-                    let page = page_base(addr);
-                    if let Err(err) =
-                        map_range_pages(uc, page, UC_PAGE_SIZE, Prot::READ | Prot::WRITE)
-                    {
-                        uc.get_data_mut().last_error = Some(err);
-                        let _ = uc.emu_stop();
-                        return false;
-                    }
                     let bytes = val.to_le_bytes();
                     let n = size.min(4);
                     uc.get_data_mut().suppress_rw_hooks = true;
@@ -364,9 +413,16 @@ fn install_mmio_range_hooks(
                         let _ = uc.emu_stop();
                         return false;
                     }
+                    let data = uc.get_data_mut();
+                    if let Some((ev_ps, start_ps)) = next_event_ps {
+                        let target_total = ps_to_cycles(ev_ps.saturating_sub(start_ps), cpu_hz)
+                            .max(live_insns.saturating_add(1));
+                        let target_budget = target_total.saturating_sub(data.base_insns).max(1);
+                        data.budget = data.budget.min(target_budget);
+                    }
                     if stop_now {
-                        uc.get_data_mut().stop_requested = true;
-                        let _ = uc.emu_stop();
+                        data.stop_requested = true;
+                        data.budget = data.insns_executed;
                     }
                     true
                 }

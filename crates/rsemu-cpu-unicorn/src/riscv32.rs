@@ -59,7 +59,8 @@ impl UnicornRiscv32 {
             })?;
 
         uc.add_block_hook(1, 0, |uc, addr, size| {
-            if uc.get_data().insns_executed >= uc.get_data().budget {
+            if uc.get_data().stop_requested || uc.get_data().insns_executed >= uc.get_data().budget
+            {
                 let _ = uc.emu_stop();
                 return;
             }
@@ -186,6 +187,7 @@ impl CpuBackend for UnicornRiscv32 {
             {
                 let data = self.uc.get_data_mut();
                 data.insns_executed = 0;
+                data.base_insns = total_executed;
                 data.budget = remaining;
                 data.hit_wfi = false;
                 data.reenter_for_wfi = false;

@@ -78,7 +78,8 @@ impl UnicornArmM {
         // Basic-block hook counts exact Thumb/Thumb-2 instructions once per block and caches it.
         // Budget is checked BEFORE adding the entering block so `insns_executed` never over-counts.
         uc.add_block_hook(1, 0, |uc, addr, size| {
-            if uc.get_data().insns_executed >= uc.get_data().budget {
+            if uc.get_data().stop_requested || uc.get_data().insns_executed >= uc.get_data().budget
+            {
                 let _ = uc.emu_stop();
                 return;
             }
@@ -179,14 +180,10 @@ impl UnicornArmM {
             return Ok(false);
         }
         let pc = self.read_u32_reg(RegisterARM::PC)?;
-        let lr = self.read_u32_reg(RegisterARM::LR)?;
-        let exc_return = if pc >= ARM_EXC_RETURN_BASE {
-            pc
-        } else if lr >= ARM_EXC_RETURN_BASE {
-            lr
-        } else {
+        if pc < ARM_EXC_RETURN_BASE {
             return Ok(false);
-        };
+        }
+        let exc_return = pc;
 
         let use_psp = (exc_return & 0x4) != 0;
         let sp = if use_psp {
@@ -327,6 +324,7 @@ impl CpuBackend for UnicornArmM {
             {
                 let data = self.uc.get_data_mut();
                 data.insns_executed = 0;
+                data.base_insns = total_executed;
                 data.budget = remaining;
                 data.hit_wfi = false;
                 data.reenter_for_wfi = false;
@@ -344,7 +342,7 @@ impl CpuBackend for UnicornArmM {
             break;
         }
 
-        let _ = self.handle_exc_return(ctx);
+        let exc_returned = self.handle_exc_return(ctx)?;
 
         let data = self.uc.get_data();
         let executed = total_executed;
@@ -352,6 +350,12 @@ impl CpuBackend for UnicornArmM {
             return Ok(StepOutcome {
                 insns_executed: executed,
                 stop_reason: StopReason::Fault(err),
+            });
+        }
+        if exc_returned {
+            return Ok(StepOutcome {
+                insns_executed: executed,
+                stop_reason: StopReason::BudgetReached,
             });
         }
         if data.hit_wfi {
@@ -603,5 +607,76 @@ mod tests {
         assert_eq!(report.stop_reason, StopReason::Wfi);
         assert_eq!(machine.read_reg(0).unwrap(), 3);
         assert_eq!(report.insns_executed, 3);
+    }
+
+    #[test]
+    fn arm_m_unmapped_mmio_write_and_read_execute_exactly_once() {
+        use rsemu_core::{MmioPeripheral, SimContext};
+        use std::sync::{Arc, Mutex};
+
+        struct CountingPeriph(Arc<Mutex<(u32, u32, u32)>>);
+        impl MmioPeripheral for CountingPeriph {
+            fn name(&self) -> &str {
+                "CNT"
+            }
+            fn read(
+                &mut self,
+                _offset: u64,
+                _width: AccessWidth,
+                _ctx: &mut SimContext<'_>,
+            ) -> u32 {
+                let mut g = self.0.lock().unwrap();
+                g.1 += 1;
+                g.2
+            }
+            fn write(
+                &mut self,
+                _offset: u64,
+                _width: AccessWidth,
+                value: u32,
+                _ctx: &mut SimContext<'_>,
+            ) {
+                let mut g = self.0.lock().unwrap();
+                g.0 += 1;
+                g.2 = value;
+            }
+        }
+
+        let counts = Arc::new(Mutex::new((0u32, 0u32, 0u32)));
+        let mut space = AddressSpace::new();
+        let mut flash = vec![0u8; 0x1000];
+        flash[0..4].copy_from_slice(&0x2000_1000u32.to_le_bytes());
+        flash[4..8].copy_from_slice(&0x0800_0009u32.to_le_bytes());
+        // ldr r1, =0x4000_1000; movs r0, #0x55; str r0, [r1]; ldr r2, [r1]; wfi; b .
+        flash[8..10].copy_from_slice(&0x4902u16.to_le_bytes()); // ldr r1, [pc, #8] -> 0x08000014
+        flash[10..12].copy_from_slice(&0x2055u16.to_le_bytes()); // movs r0, #0x55
+        flash[12..14].copy_from_slice(&0x6008u16.to_le_bytes()); // str r0, [r1, #0]
+        flash[14..16].copy_from_slice(&0x680Au16.to_le_bytes()); // ldr r2, [r1, #0]
+        flash[16..18].copy_from_slice(&0xBF30u16.to_le_bytes()); // wfi
+        flash[18..20].copy_from_slice(&0xE7FEu16.to_le_bytes()); // b .
+        flash[20..24].copy_from_slice(&0x4000_1000u32.to_le_bytes());
+
+        let mut seg = MemorySegment::new("flash", 0x0800_0000, 0x1000, false, true);
+        seg.data.copy_from_slice(&flash);
+        space.add_segment(seg);
+        space.add_segment(MemorySegment::new("sram", 0x2000_0000, 0x2000, true, false));
+        space.register_peripheral(0x4000_1000, 0x100, Box::new(CountingPeriph(counts.clone())));
+
+        let cpu = UnicornArmM::new(ArmMProfile::CortexM4).unwrap();
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("cpu", 16_000_000);
+        let mut machine = SimMachine::new(
+            Box::new(cpu),
+            space,
+            Box::new(NullInterruptController),
+            clocks,
+            "cpu",
+            0x0800_0000,
+        );
+        machine.reset().unwrap();
+        let report = machine.step_quantum(32).unwrap();
+        assert_eq!(report.stop_reason, StopReason::Wfi);
+        assert_eq!(machine.read_reg(2).unwrap(), 0x55);
+        assert_eq!(*counts.lock().unwrap(), (1, 1, 0x55));
     }
 }
