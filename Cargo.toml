@@ -8,6 +8,7 @@ members = [
     "crates/rsemu-soc",
     "crates/rsemu-svd",
     "crates/rsemu-peripherals",
+    "apps/rsemu-ui",
 ]
 exclude = ["stm32f1xx-hal", "stm32-emulator", "stm32f4xx-hal"]
 resolver = "2"
@@ -49,3 +50,6 @@ opt-level = 3
 
 [profile.dev.package.rsemu-peripherals]
 opt-level = 3
+
+[profile.dev.package.rsemu-ui]
+opt-level = 2

@@ -1,0 +1,11 @@
+[package]
+name = "rsemu-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rsemu-core.workspace = true
+rsemu-soc = { workspace = true, default-features = false }
+rsemu-peripherals = { workspace = true, default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "208e6941537a2c478a7bdecc501faa2fbac579c8" }
