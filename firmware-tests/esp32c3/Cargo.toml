@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "esp32c3-fw-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "esp32c3_fw"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = "s"
+debug = true
+lto = false
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

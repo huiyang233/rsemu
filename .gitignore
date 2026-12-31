@@ -42,3 +42,6 @@ yarn-error.log*
 apps/rsemu-gui/src-tauri/target/
 apps/rsemu-gui/dist/
 
+# Firmware test build outputs (reproducible via build.sh)
+firmware-tests/*/build/
+
