@@ -29,7 +29,7 @@ pub struct Stm32SpiV1 {
     slave: Option<Box<dyn SpiSlave>>,
     cr1: u32,
     cr2: u32,
-    rx_latch: Option<u8>,
+    rx_latch: Option<u16>,
     busy_until_ps: SimTimePs,
     event: Option<EventToken>,
 }
@@ -86,11 +86,15 @@ impl MmioPeripheral for Stm32SpiV1 {
 
     fn read(&mut self, offset: u64, width: AccessWidth, ctx: &mut SimContext<'_>) -> u32 {
         let reg = offset & !3;
+        let dff16 = (self.cr1 & (1 << 11)) != 0;
         let word = match reg {
             0x00 => self.cr1,
             0x04 => self.cr2,
             0x08 => self.status_word(ctx),
-            0x0C => u32::from(self.rx_latch.take().unwrap_or(0xFF)),
+            0x0C => {
+                let default_miso = if dff16 { 0xFFFF } else { 0xFF };
+                u32::from(self.rx_latch.take().unwrap_or(default_miso))
+            }
             _ => 0,
         };
         extract_read(word, offset, width)
@@ -102,9 +106,25 @@ impl MmioPeripheral for Stm32SpiV1 {
             0x00 => self.cr1 = merge_write(self.cr1, offset, width, value),
             0x04 => self.cr2 = merge_write(self.cr2, offset, width, value),
             0x0C => {
-                let mosi = (value & 0xFF) as u8;
-                let miso = self.slave.as_mut().map_or(0xFF, |s| s.transfer(mosi));
-                self.rx_latch = Some(miso);
+                let dff16 = (self.cr1 & (1 << 11)) != 0;
+                let lsbfirst = (self.cr1 & (1 << 7)) != 0;
+                let miso_word = if dff16 {
+                    let lo = (value & 0xFF) as u8;
+                    let hi = ((value >> 8) & 0xFF) as u8;
+                    if lsbfirst {
+                        let m0 = self.slave.as_mut().map_or(0xFF, |s| s.transfer(lo));
+                        let m1 = self.slave.as_mut().map_or(0xFF, |s| s.transfer(hi));
+                        u16::from(m0) | (u16::from(m1) << 8)
+                    } else {
+                        let m0 = self.slave.as_mut().map_or(0xFF, |s| s.transfer(hi));
+                        let m1 = self.slave.as_mut().map_or(0xFF, |s| s.transfer(lo));
+                        (u16::from(m0) << 8) | u16::from(m1)
+                    }
+                } else {
+                    let mosi = (value & 0xFF) as u8;
+                    u16::from(self.slave.as_mut().map_or(0xFF, |s| s.transfer(mosi)))
+                };
+                self.rx_latch = Some(miso_word);
                 let byte_ps = self.byte_time_ps(ctx);
                 let start = ctx.now_ps().max(self.busy_until_ps);
                 self.busy_until_ps = start.saturating_add(byte_ps);

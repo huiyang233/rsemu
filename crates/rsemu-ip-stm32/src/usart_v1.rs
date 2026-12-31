@@ -166,8 +166,15 @@ impl MmioPeripheral for Stm32UsartV1 {
             0x08 => self.brr = merge_write(self.brr, offset, width, value) & 0xFFFF,
             0x0C => {
                 self.cr1 = merge_write(self.cr1, offset, width, value);
+                let _ = self.status_word(ctx);
                 if (self.cr1 & CR1_RXNEIE) != 0
                     && self.last_rx != 0
+                    && let Some(irq) = self.irq
+                {
+                    ctx.raise_irq(irq);
+                }
+                if (((self.cr1 & CR1_TXEIE) != 0 && self.txe_latched)
+                    || ((self.cr1 & CR1_TCIE) != 0 && self.tc_latched))
                     && let Some(irq) = self.irq
                 {
                     ctx.raise_irq(irq);

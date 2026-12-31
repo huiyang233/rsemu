@@ -91,12 +91,20 @@ impl MmioPeripheral for Stm32SpiV2 {
             0x04 => self.cr2,
             0x08 => self.status_word(ctx),
             0x0C => {
+                let ds_bits = ((self.cr2 >> 8) & 0xF) + 1;
+                let lsbfirst = (self.cr1 & (1 << 7)) != 0;
                 if width == AccessWidth::Byte {
                     u32::from(self.rx_fifo.pop_front().unwrap_or(0xFF))
                 } else {
-                    let lo = u32::from(self.rx_fifo.pop_front().unwrap_or(0xFF));
-                    let hi = u32::from(self.rx_fifo.pop_front().unwrap_or(0xFF));
-                    lo | (hi << 8)
+                    let b0 = u32::from(self.rx_fifo.pop_front().unwrap_or(0xFF));
+                    let b1 = u32::from(self.rx_fifo.pop_front().unwrap_or(0xFF));
+                    if ds_bits > 8 && !lsbfirst {
+                        // 16-bit MSB-first frame: first received byte is the high byte.
+                        (b0 << 8) | b1
+                    } else {
+                        // 8-bit data packing or LSB-first frame: first received byte is the low byte.
+                        b0 | (b1 << 8)
+                    }
                 }
             }
             _ => 0,
@@ -114,12 +122,25 @@ impl MmioPeripheral for Stm32SpiV2 {
             0x00 => self.cr1 = merge_write(self.cr1, offset, width, value),
             0x04 => self.cr2 = merge_write(self.cr2, offset, width, value),
             0x0C => {
+                let ds_bits = ((self.cr2 >> 8) & 0xF) + 1;
+                let lsbfirst = (self.cr1 & (1 << 7)) != 0;
                 let n = if width == AccessWidth::Byte { 1 } else { 2 };
-                for i in 0..n {
-                    let mosi = ((value >> (i * 8)) & 0xFF) as u8;
-                    let miso = self.slave.as_mut().map_or(0xFF, |s| s.transfer(mosi));
-                    if self.rx_fifo.len() < 4 {
-                        self.rx_fifo.push_back(miso);
+                if n == 2 && ds_bits > 8 && !lsbfirst {
+                    let hi = ((value >> 8) & 0xFF) as u8;
+                    let lo = (value & 0xFF) as u8;
+                    for mosi in [hi, lo] {
+                        let miso = self.slave.as_mut().map_or(0xFF, |s| s.transfer(mosi));
+                        if self.rx_fifo.len() < 4 {
+                            self.rx_fifo.push_back(miso);
+                        }
+                    }
+                } else {
+                    for i in 0..n {
+                        let mosi = ((value >> (i * 8)) & 0xFF) as u8;
+                        let miso = self.slave.as_mut().map_or(0xFF, |s| s.transfer(mosi));
+                        if self.rx_fifo.len() < 4 {
+                            self.rx_fifo.push_back(miso);
+                        }
                     }
                 }
                 let transfer_ps = self.byte_time_ps(ctx, n as u64);

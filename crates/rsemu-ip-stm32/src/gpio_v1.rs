@@ -121,7 +121,8 @@ impl MmioPeripheral for Stm32GpioV1 {
                 let w = merge_write(0, offset, width, value);
                 let set_bits = w & 0xFFFF;
                 let reset_bits = (w >> 16) & 0xFFFF;
-                self.apply_odr_change((self.odr | set_bits) & !reset_bits);
+                // Per RM0008, if both BSy and BRy are set, set takes priority over reset.
+                self.apply_odr_change((self.odr & !reset_bits) | set_bits);
             }
             0x14 => {
                 let w = merge_write(0, offset, width, value);

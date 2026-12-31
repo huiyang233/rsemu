@@ -288,18 +288,7 @@ impl InterruptController for ArmNvicController {
     }
 
     fn has_wake_event(&self) -> bool {
-        let Ok(s) = self.state.lock() else {
-            return false;
-        };
-        if s.pendsv_pending || s.systick_pending {
-            return true;
-        }
-        for i in 0..IRQ_WORDS {
-            if (s.iser[i] & s.ispr[i]) != 0 {
-                return true;
-            }
-        }
-        false
+        self.next_pending().is_some()
     }
 
     fn reset(&mut self) {

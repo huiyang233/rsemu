@@ -269,6 +269,19 @@ fn spi_and_i2c_v1_v2_protocol_and_timing() {
         None,
     );
     assert_eq!(spi1.read(0x0C, AccessWidth::Byte, &mut ctx2), 0x5A);
+    // 16-bit DFF=1, LSBFIRST=0 (MSB first)
+    spi1.write(0x00, AccessWidth::Word, 1 << 11, &mut ctx2);
+    spi1.write(0x0C, AccessWidth::HalfWord, 0xCAFE, &mut ctx2);
+    let mut ctx2b = SimContext::new(
+        ms_to_ps(2),
+        &mut clocks,
+        &mut sched,
+        &mut intc,
+        PeriphId(0),
+        &mut stop,
+        None,
+    );
+    assert_eq!(spi1.read(0x0C, AccessWidth::HalfWord, &mut ctx2b), 0x3501);
 
     let mut spi2 = Stm32SpiV2::new("SPI2", "pclk1", Some(36), Some(Box::new(XorSpi(0x00))));
     {
@@ -296,6 +309,27 @@ fn spi_and_i2c_v1_v2_protocol_and_timing() {
     assert_ne!(spi2.read(0x08, AccessWidth::Word, &mut ctx3) & 1, 0); // RXNE
     assert_eq!(spi2.read(0x0C, AccessWidth::Byte, &mut ctx3), 0x12);
     assert_eq!(spi2.read(0x0C, AccessWidth::Byte, &mut ctx3), 0x34);
+    // 16-bit DS=15, LSBFIRST=0 sends MSB (0x12) then LSB (0x34).
+    let tx_log = Arc::new(Mutex::new(Vec::new()));
+    struct LogSpi(Arc<Mutex<Vec<u8>>>);
+    impl SpiSlave for LogSpi {
+        fn transfer(&mut self, mosi: u8) -> u8 {
+            self.0.lock().unwrap().push(mosi);
+            mosi ^ 0xFF
+        }
+        fn chip_select(&mut self, _active: bool) {}
+        fn reset(&mut self) {}
+    }
+    let mut spi2_16 = Stm32SpiV2::new(
+        "SPI2_16",
+        "pclk1",
+        None,
+        Some(Box::new(LogSpi(tx_log.clone()))),
+    );
+    spi2_16.write(0x04, AccessWidth::Word, 0x0F00, &mut ctx3);
+    spi2_16.write(0x0C, AccessWidth::HalfWord, 0x1234, &mut ctx3);
+    assert_eq!(*tx_log.lock().unwrap(), vec![0x12, 0x34]);
+    assert_eq!(spi2_16.read(0x0C, AccessWidth::HalfWord, &mut ctx3), 0xEDCB);
 
     // I2C v1 & v2
     let bytes1 = Arc::new(Mutex::new(Vec::new()));

@@ -147,8 +147,15 @@ impl MmioPeripheral for Stm32UsartV2 {
         match reg {
             0x00 => {
                 self.cr1 = merge_write(self.cr1, offset, width, value);
+                let _ = self.isr_word(ctx);
                 if (self.cr1 & CR1_RXNEIE) != 0
                     && self.last_rx.is_some()
+                    && let Some(irq) = self.irq
+                {
+                    ctx.raise_irq(irq);
+                }
+                if (((self.cr1 & CR1_TXEIE) != 0 && self.txe_latched)
+                    || ((self.cr1 & CR1_TCIE) != 0 && self.tc_latched))
                     && let Some(irq) = self.irq
                 {
                     ctx.raise_irq(irq);
