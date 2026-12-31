@@ -32,6 +32,7 @@ pub struct StepOutcome {
 /// Runtime context supplied to `CpuBackend::run_budget`.
 pub struct RunContext<'a> {
     pub now_ps: SimTimePs,
+    pub cpu_hz: u64,
     pub address_space: &'a mut AddressSpace,
     pub clocks: &'a mut ClockTree,
     pub scheduler: &'a mut EventScheduler,

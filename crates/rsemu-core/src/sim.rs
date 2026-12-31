@@ -187,6 +187,7 @@ impl SimMachine {
         let outcome = {
             let mut run_ctx = RunContext {
                 now_ps: self.clock.now_ps(),
+                cpu_hz,
                 address_space: &mut self.address_space,
                 clocks: &mut self.clocks,
                 scheduler: &mut self.scheduler,
@@ -238,13 +239,15 @@ impl SimMachine {
         Ok(last_reason)
     }
 
-    /// Runs up to `max_insns` instructions total (or until halt/fault).
-    pub fn run_insns(&mut self, max_insns: u64) -> Result<u64, String> {
+    /// Runs up to `max_insns` instructions total (or until halt/fault), returning `(insns, stop_reason)`.
+    pub fn run_insns_with_reason(&mut self, max_insns: u64) -> Result<(u64, StopReason), String> {
         let start = self.total_insns;
         let target = start.saturating_add(max_insns);
+        let mut last_reason = StopReason::BudgetReached;
         while self.total_insns < target {
             let remaining = target - self.total_insns;
             let report = self.step_quantum(remaining)?;
+            last_reason = report.stop_reason.clone();
             if matches!(
                 report.stop_reason,
                 StopReason::Halted | StopReason::Fault(_)
@@ -258,7 +261,12 @@ impl SimMachine {
                 break;
             }
         }
-        Ok(self.total_insns - start)
+        Ok((self.total_insns - start, last_reason))
+    }
+
+    /// Runs up to `max_insns` instructions total (or until halt/fault).
+    pub fn run_insns(&mut self, max_insns: u64) -> Result<u64, String> {
+        self.run_insns_with_reason(max_insns).map(|(n, _)| n)
     }
 
     /// Dispatches all scheduler events due at or before the current virtual timestamp.
@@ -292,9 +300,11 @@ impl SimMachine {
         if !self.cpu.can_accept_exception(pending.priority) {
             return Ok(0);
         }
+        let cpu_hz = self.clocks.hz(&self.cpu_clock_domain).max(1);
         let entered = {
             let mut run_ctx = RunContext {
                 now_ps: self.clock.now_ps(),
+                cpu_hz,
                 address_space: &mut self.address_space,
                 clocks: &mut self.clocks,
                 scheduler: &mut self.scheduler,

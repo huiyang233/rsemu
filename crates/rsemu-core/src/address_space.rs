@@ -328,6 +328,13 @@ impl AddressSpace {
             return Ok(val);
         }
 
+        if let Some((target_byte_addr, bit)) = self.resolve_bitband(resolved) {
+            let word_addr = target_byte_addr & !3;
+            let byte_shift = ((target_byte_addr & 3) * 8) as u32;
+            let word = self.read(word_addr, AccessWidth::Word, env)?;
+            return Ok((word >> (byte_shift + u32::from(bit))) & 1);
+        }
+
         if let Some(idx) = self.find_peripheral_idx(resolved) {
             let base = self.peripherals[idx].base;
             let Some(mut periph) = self.peripherals[idx].periph.take() else {
@@ -663,6 +670,19 @@ mod tests {
                 .read(0x5000_0000, AccessWidth::Word, &mut env)
                 .unwrap(),
             0x8
+        );
+        // Read bit 3 (set) and bit 2 (clear) via bit-band alias
+        assert_eq!(
+            space
+                .read(0x5200_0000 + 3 * 4, AccessWidth::Word, &mut env)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            space
+                .read(0x5200_0000 + 2 * 4, AccessWidth::Word, &mut env)
+                .unwrap(),
+            0
         );
 
         // Trigger DMA copy from 0x2000 to 0x2004
