@@ -20,9 +20,6 @@ pub mod tim;
 pub mod usart_v1;
 pub mod usart_v2;
 
-#[cfg(test)]
-mod tests;
-
 pub use adc::{AdcInputHandle, Stm32Adc};
 pub use dma::{Stm32DmaV1, Stm32DmaV2};
 pub use exti::{ExtiHandle, Stm32Exti};

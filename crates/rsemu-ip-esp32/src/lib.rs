@@ -16,9 +16,6 @@ pub mod systimer;
 pub mod timg;
 pub mod uart;
 
-#[cfg(test)]
-mod tests;
-
 pub use clic::{Esp32ClicController, Esp32ClicIntMtxMmio, Esp32ClicMmio, Esp32ClicState};
 pub use efuse::Esp32C3Efuse;
 pub use gpio::{Esp32C3Gpio, Esp32GpioInputHandle};

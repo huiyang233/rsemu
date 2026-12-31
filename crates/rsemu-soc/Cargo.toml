@@ -9,7 +9,7 @@ default = ["unicorn"]
 unicorn = ["dep:rsemu-cpu-unicorn"]
 
 [dependencies]
-rsemu-core = { workspace = true, default-features = false }
+rsemu-core.workspace = true
 rsemu-cpu-interp.workspace = true
 rsemu-cpu-unicorn = { workspace = true, optional = true }
 rsemu-ip-stm32.workspace = true

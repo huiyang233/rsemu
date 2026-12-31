@@ -19,8 +19,8 @@
   - 树莓派 3/4/5 等运行 Linux 的 MPU 单板机（需 MMU、EL0-EL3、GIC、64-bit ARM 等全系统建模）不在 `rsemu` 定位内。
 
 ### 1.2 当前阶段边界
-- **当前优先打牢底层 5 层核心引擎与 IP 层**，暂不新增 CLI 与 GUI 功能。
-- 允许为适配底层接口变更做最小同步修改，**严禁破坏 workspace 编译**或擅自删除既有公共能力。
+- **当前优先打牢底层 5 层核心引擎、IP 层与 WASM 兼容性**；旧版 CLI/GUI 已移除，后续将基于新架构重写。
+- 任何改动均须保持 workspace 与 `wasm32-unknown-unknown` 编译通过。
 
 ---
 
@@ -47,15 +47,18 @@ Layer 2: 中断与时钟子系统 (rsemu-core 内定义 Trait，各架构/厂商
          InterruptController (ARM NVIC+SysTick / RISC-V PLIC+CLINT / ESP Interrupt Matrix)
          ClockTree (动态 PLL / 分频 / 多时钟域换算)
 
-Layer 1: 可插拔 CPU 执行后端 (rsemu-cpu-unicorn)
-         实现 CpuBackend trait，封装 Unicorn ARM Cortex-M 与 RISC-V RV32 后端
+Layer 1: 可插拔 CPU 执行后端
+         ├── rsemu-cpu-interp:  纯 Rust、零 unsafe、原生支持 WASM 的 ARM Cortex-M 与 RV32IMAC 解释器
+         └── rsemu-cpu-unicorn: 可选的 Unicorn/QEMU TCG 后端（仅原生平台启用）
+         ▲ 全部实现统一的 `CpuBackend` trait
 ```
 
 ### 2.1 目标 Crate 依赖铁律
 | Crate | 职责 | 严禁出现的内容 |
 | --- | --- | --- |
-| `rsemu-core` | 时间引擎、事件调度、`AddressSpace`、核心 Trait（`CpuBackend`、`MmioPeripheral`、`InterruptController`、`ClockTree`、`SpiSlave` 等） | **任何厂商名、芯片型号、固定 MMIO 物理地址（如 `0x40023800`）、硬编码地址分段（如 `< 0x4000_0000`）** |
-| `rsemu-cpu-unicorn` | Unicorn ARM Cortex-M / RISC-V 后端 | 任何片上外设寄存器逻辑、厂商特定时钟/复位 hack |
+| `rsemu-core` | 零 C 依赖、原生 WASM 的微内核：时间引擎、事件调度、`AddressSpace`、核心 Trait（`CpuBackend`、`MmioPeripheral`、`InterruptController`、`ClockTree`、`SpiSlave` 等） | **任何厂商名、芯片型号、固定 MMIO 物理地址（如 `0x40023800`）、硬编码地址分段（如 `< 0x4000_0000`）、C/Unicorn 依赖** |
+| `rsemu-cpu-interp` | 纯 Rust、零 `unsafe`、WASM 兼容的 ARM Cortex-M 与 RV32IMAC 解释器 | 任何片上外设寄存器逻辑、厂商特定时钟/复位 hack |
+| `rsemu-cpu-unicorn` | 可选的 Unicorn ARM Cortex-M / RISC-V 后端（仅原生平台） | 任何片上外设寄存器逻辑、厂商特定时钟/复位 hack |
 | `rsemu-ip-stm32` | STM32 通用 IP 模块（按 IP 版本命名，不按单颗芯片复制粘贴） | 板级外设渲染逻辑、GUI/CLI 依赖、硬编码单一芯片实例地址 |
 | `rsemu-ip-esp32` | ESP32 RISC-V 通用 IP 模块 | 同上 |
 | `rsemu-svd` | CMSIS SVD 解析器（含寄存器、字段、中断号） | 外设行为模拟、特定芯片补丁逻辑 |
@@ -100,6 +103,7 @@ Layer 1: 可插拔 CPU 执行后端 (rsemu-cpu-unicorn)
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
+  - `cargo check --target wasm32-unknown-unknown -p rsemu-soc --no-default-features`
 
 ### 4.2 错误处理
 - 库代码统一返回 `Result<T, E>` 并使用 `.map_err(...)` 附带清晰上下文（延续项目约定 `Result<T, String>` 或模块专用错误类型）。
@@ -123,6 +127,16 @@ Layer 1: 可插拔 CPU 执行后端 (rsemu-cpu-unicorn)
 - **拒绝上帝文件**：单个 `.rs` 文件建议不超过 **600 行**（现有超长文件重构时按职责拆分）。
 - 所有公共 Trait、公共结构体、枚举及关键函数必须编写简洁的 Rustdoc 注释（`///`）。
 - 注释写“为什么这样做 / 对应哪条硬件规则”，不写复述代码的废话。
+
+### 4.6 测试组织规范（扁平优先）
+1. **默认首选：crate 根目录 `tests/<topic>.rs`**
+   - 凡是只依赖 crate 对外 `pub` API 的测试（指令集、外设寄存器、中断/定时器、SoC 装配、双引擎一致性对比等），**一律扁平放到对应 crate 根目录 `tests/` 下，按主题拆文件**（如 `tests/arm_m.rs`、`tests/riscv32.rs`、`tests/peripherals.rs`、`tests/builder.rs`）。
+   - 支持 `cargo test --test <topic>` 精准运行，无需新建嵌套子目录或手写 `mod tests;`。
+2. **白盒测试（仅当必须访问私有函数/私有字段时）**
+   - ≤ ~50 行：直接内联在源码文件底部 `#[cfg(test)] mod tests { ... }`。
+   - > ~50 行：目录模块在同目录拆 `tests.rs`（`#[cfg(test)] mod tests;`）；单文件模块在同级拆 `<name>_tests.rs` 并用 `#[cfg(test)] #[path = "<name>_tests.rs"] mod tests;` 挂载。**禁止仅为放测试而新建单文件子目录。**
+3. **真实固件端到端测试**
+   - 统一存放于仓库根目录 `firmware-tests/` 下，不混入 crate `src/`。
 
 ---
 
