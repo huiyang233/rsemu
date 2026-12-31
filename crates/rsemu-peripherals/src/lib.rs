@@ -54,10 +54,7 @@ pub enum PeripheralConfig {
         rx: Option<PinMapping>,
     },
     #[serde(rename = "button")]
-    Button {
-        id: String,
-        pin: PinMapping,
-    },
+    Button { id: String, pin: PinMapping },
     #[serde(rename = "potentiometer")]
     Potentiometer {
         id: String,

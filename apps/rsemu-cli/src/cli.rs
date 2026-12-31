@@ -58,6 +58,5 @@ impl CliArgs {
 }
 
 fn help_text() -> String {
-    "usage: rsemu-cli [--board board.toml] [--max-steps N] [--no-gui] [--fast]"
-        .to_string()
+    "usage: rsemu-cli [--board board.toml] [--max-steps N] [--no-gui] [--fast]".to_string()
 }

@@ -1,4 +1,4 @@
-use std::sync::{mpsc, Mutex};
+use std::sync::{Mutex, mpsc};
 use tauri::{AppHandle, State};
 
 use crate::emulator::run_emulator;
@@ -58,7 +58,8 @@ pub fn inject_gpio(
 ) -> Result<(), String> {
     let guard = state.lock().map_err(|e| e.to_string())?;
     if let Some(tx) = &guard.control_tx {
-        tx.send(ControlMsg::InjectGpio { port, pin, high }).map_err(|e| e.to_string())?;
+        tx.send(ControlMsg::InjectGpio { port, pin, high })
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -71,7 +72,8 @@ pub fn send_uart(
 ) -> Result<(), String> {
     let guard = state.lock().map_err(|e| e.to_string())?;
     if let Some(tx) = &guard.control_tx {
-        tx.send(ControlMsg::SendUart { peripheral, bytes }).map_err(|e| e.to_string())?;
+        tx.send(ControlMsg::SendUart { peripheral, bytes })
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -85,8 +87,12 @@ pub fn inject_adc(
 ) -> Result<(), String> {
     let guard = state.lock().map_err(|e| e.to_string())?;
     if let Some(tx) = &guard.control_tx {
-        tx.send(ControlMsg::InjectAdc { peripheral, channel, value })
-            .map_err(|e| e.to_string())?;
+        tx.send(ControlMsg::InjectAdc {
+            peripheral,
+            channel,
+            value,
+        })
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

@@ -112,7 +112,8 @@ pub fn read_project_file(path: String) -> Result<String, String> {
 pub fn write_project_file(path: String, content: String) -> Result<(), String> {
     let p = Path::new(&path);
     if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to prepare project directory: {e}"))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to prepare project directory: {e}"))?;
     }
     fs::write(p, content).map_err(|e| format!("failed to write project file: {e}"))
 }
