@@ -337,13 +337,14 @@ impl<C: CpuCore> Machine<C> {
                 .find(|r| r.name.eq_ignore_ascii_case("ODR"))
                 .map(|r| r.address)
                 .unwrap_or(0);
-            if peripheral.name.starts_with("USART") || peripheral.name.starts_with("UART") {
-                if usart_sr_addr != 0 && usart_dr_addr != 0 {
-                    usart_peripheral_map.insert(
-                        peripheral.name.to_ascii_uppercase(),
-                        (usart_sr_addr, usart_dr_addr),
-                    );
-                }
+            if (peripheral.name.starts_with("USART") || peripheral.name.starts_with("UART"))
+                && usart_sr_addr != 0
+                && usart_dr_addr != 0
+            {
+                usart_peripheral_map.insert(
+                    peripheral.name.to_ascii_uppercase(),
+                    (usart_sr_addr, usart_dr_addr),
+                );
             }
 
             for register in &peripheral.registers {
@@ -458,7 +459,8 @@ impl<C: CpuCore> Machine<C> {
             systick: &mut self.systick,
             nvic_any_enabled: &mut self.nvic_any_enabled,
         };
-        self.cpu.reset(&mut bus, vector_table_base, &self.target.memory_map)
+        self.cpu
+            .reset(&mut bus, vector_table_base, &self.target.memory_map)
     }
 
     pub fn read_mmio(&self, addr: u64) -> u8 {
@@ -837,7 +839,9 @@ impl<C: CpuCore> Machine<C> {
             }
 
             let dier = read_mmio_u32(&self.mmio, regs.dier);
-            if (dier & 0x1) != 0 && let Some(irq) = irq {
+            if (dier & 0x1) != 0
+                && let Some(irq) = irq
+            {
                 nvic_pending_write(&mut self.mmio, irq, true);
             }
         }
@@ -985,17 +989,16 @@ impl SystemBus for MachineBus<'_> {
             if let Some(reg) = meta.systick {
                 return Ok(self.systick.read8(reg, meta.byte_offset));
             }
-            if &*meta.peripheral == "RCC" {
-                if &*meta.register == "CR"
+            if &*meta.peripheral == "RCC"
+                && (&*meta.register == "CR"
                     || &*meta.register == "CSR"
-                    || &*meta.register == "BDCR"
-                {
-                    let base_addr = addr & !3;
-                    let raw = read_mmio_u32(self.mmio, base_addr);
-                    let patched = apply_rcc_ready_flags(base_addr, raw, raw);
-                    let byte = ((patched >> ((meta.byte_offset as u32) * 8)) & 0xFF) as u8;
-                    return Ok(byte);
-                }
+                    || &*meta.register == "BDCR")
+            {
+                let base_addr = addr & !3;
+                let raw = read_mmio_u32(self.mmio, base_addr);
+                let patched = apply_rcc_ready_flags(base_addr, raw, raw);
+                let byte = ((patched >> ((meta.byte_offset as u32) * 8)) & 0xFF) as u8;
+                return Ok(byte);
             }
             if is_usart_status(meta) {
                 let has_rx = self
@@ -1052,7 +1055,10 @@ impl SystemBus for MachineBus<'_> {
     fn write_block(&mut self, addr: u64, buf: &[u8]) -> Result<(), String> {
         if addr < 0x4000_0000 {
             for block in self.memory.iter_mut() {
-                if block.writable() && block.contains(addr) && block.contains(addr + buf.len() as u64 - 1) {
+                if block.writable()
+                    && block.contains(addr)
+                    && block.contains(addr + buf.len() as u64 - 1)
+                {
                     let offset = (addr - block.base()) as usize;
                     block.data_mut()[offset..offset + buf.len()].copy_from_slice(buf);
                     return Ok(());
@@ -1146,8 +1152,8 @@ impl SystemBus for MachineBus<'_> {
         // For word-aligned MMIO, try atomic word write first.
         // Splitting into 2× write8 causes side effects (serial output,
         // SPI data-written flag, etc.) to fire twice per logical write.
-        if addr & 3 == 0 {
-            if write_special_mmio_word(
+        if addr & 3 == 0
+            && write_special_mmio_word(
                 self.mmio,
                 self.serial_output,
                 self.mmio_writes,
@@ -1155,12 +1161,12 @@ impl SystemBus for MachineBus<'_> {
                 self.systick,
                 addr,
                 value as u32,
-            ) {
-                if is_nvic_enable_addr(addr) {
-                    *self.nvic_any_enabled = nvic_any_enabled(self.mmio);
-                }
-                return Ok(());
+            )
+        {
+            if is_nvic_enable_addr(addr) {
+                *self.nvic_any_enabled = nvic_any_enabled(self.mmio);
             }
+            return Ok(());
         }
         // Fallback to 2x write8 for non-special or non-aligned MMIO
         self.write8(addr, (value & 0xFF) as u8)?;
@@ -1189,14 +1195,13 @@ impl SystemBus for MachineBus<'_> {
             if let Some(reg) = meta.systick {
                 return Ok(self.systick.read32(reg));
             }
-            if &*meta.peripheral == "RCC" {
-                if &*meta.register == "CR"
+            if &*meta.peripheral == "RCC"
+                && (&*meta.register == "CR"
                     || &*meta.register == "CSR"
-                    || &*meta.register == "BDCR"
-                {
-                    let raw = read_mmio_u32(self.mmio, addr);
-                    return Ok(apply_rcc_ready_flags(addr, raw, raw));
-                }
+                    || &*meta.register == "BDCR")
+            {
+                let raw = read_mmio_u32(self.mmio, addr);
+                return Ok(apply_rcc_ready_flags(addr, raw, raw));
             }
             if is_usart_status(meta) {
                 let has_rx = self
@@ -1508,15 +1513,15 @@ fn write_special_mmio(
     value: u8,
 ) -> bool {
     // SysTick byte writes need byte-level precision (different reg per byte_offset).
-    if let Some(meta) = register_meta.get(&addr) {
-        if let Some(reg) = meta.systick {
-            systick.write8(reg, meta.byte_offset, value);
-            mmio_write_byte(mmio, addr, value);
-            if let Some(event) = decode_mmio_write(register_meta, addr, 1, value as u32) {
-                mmio_writes.push(event);
-            }
-            return true;
+    if let Some(meta) = register_meta.get(&addr)
+        && let Some(reg) = meta.systick
+    {
+        systick.write8(reg, meta.byte_offset, value);
+        mmio_write_byte(mmio, addr, value);
+        if let Some(event) = decode_mmio_write(register_meta, addr, 1, value as u32) {
+            mmio_writes.push(event);
         }
+        return true;
     }
 
     // For everything else, merge the byte into the containing word and delegate.
@@ -1564,15 +1569,15 @@ fn write_special_mmio_word(
             return true;
         }
 
-        if let Some(reg) = meta.systick {
-            if meta.byte_offset == 0 {
-                systick.write32(reg, value);
-                write_mmio_u32(mmio, addr, value);
-                if let Some(event) = decode_mmio_write(register_meta, addr, 4, value) {
-                    mmio_writes.push(event);
-                }
-                return true;
+        if let Some(reg) = meta.systick
+            && meta.byte_offset == 0
+        {
+            systick.write32(reg, value);
+            write_mmio_u32(mmio, addr, value);
+            if let Some(event) = decode_mmio_write(register_meta, addr, 4, value) {
+                mmio_writes.push(event);
             }
+            return true;
         }
 
         if meta.byte_offset == 0 {
@@ -1711,8 +1716,7 @@ fn is_pwr_csr(meta: &RegisterMeta) -> bool {
 
 fn classify_meta_flags(peripheral: &str, register: &str) -> u16 {
     let mut flags = 0u16;
-    let is_uart_like =
-        peripheral.starts_with("USART") || peripheral.starts_with("UART");
+    let is_uart_like = peripheral.starts_with("USART") || peripheral.starts_with("UART");
     if is_uart_like && register.eq_ignore_ascii_case("SR") {
         flags |= META_USART_STATUS;
     }
@@ -1813,18 +1817,50 @@ fn spi_mark_data_consumed(mmio: &mut HashMap<u64, u32>, sr_addr: u64) {
 
 fn apply_rcc_ready_flags(addr: u64, _old_val: u32, mut new_val: u32) -> u32 {
     // Aggressively set RDY bits for common RCC/PWR registers to bypass HAL init loops.
-    
-    if addr & !3 == 0x40023800 { // RCC_CR
-        if (new_val & (1 << 0)) != 0 { new_val |= 1 << 1; } else { new_val &= !(1 << 1); }   // HSIRDY
-        if (new_val & (1 << 16)) != 0 { new_val |= 1 << 17; } else { new_val &= !(1 << 17); } // HSERDY
-        if (new_val & (1 << 24)) != 0 { new_val |= 1 << 25; } else { new_val &= !(1 << 25); } // PLLRDY
-        if (new_val & (1 << 26)) != 0 { new_val |= 1 << 27; } else { new_val &= !(1 << 27); } // PLLI2SRDY
-        if (new_val & (1 << 28)) != 0 { new_val |= 1 << 29; } else { new_val &= !(1 << 29); } // PLLSAIRDY
-    } else if addr & !3 == 0x40023874 { // RCC_CSR
-        if (new_val & (1 << 0)) != 0 { new_val |= 1 << 1; } else { new_val &= !(1 << 1); }   // LSIRDY
-    } else if addr & !3 == 0x40023870 { // RCC_BDCR
-        if (new_val & (1 << 0)) != 0 { new_val |= 1 << 1; } else { new_val &= !(1 << 1); }   // LSERDY
-    } else if addr & !3 == 0x40007004 { // PWR_CSR
+
+    if addr & !3 == 0x40023800 {
+        // RCC_CR
+        if (new_val & (1 << 0)) != 0 {
+            new_val |= 1 << 1;
+        } else {
+            new_val &= !(1 << 1);
+        } // HSIRDY
+        if (new_val & (1 << 16)) != 0 {
+            new_val |= 1 << 17;
+        } else {
+            new_val &= !(1 << 17);
+        } // HSERDY
+        if (new_val & (1 << 24)) != 0 {
+            new_val |= 1 << 25;
+        } else {
+            new_val &= !(1 << 25);
+        } // PLLRDY
+        if (new_val & (1 << 26)) != 0 {
+            new_val |= 1 << 27;
+        } else {
+            new_val &= !(1 << 27);
+        } // PLLI2SRDY
+        if (new_val & (1 << 28)) != 0 {
+            new_val |= 1 << 29;
+        } else {
+            new_val &= !(1 << 29);
+        } // PLLSAIRDY
+    } else if addr & !3 == 0x40023874 {
+        // RCC_CSR
+        if (new_val & (1 << 0)) != 0 {
+            new_val |= 1 << 1;
+        } else {
+            new_val &= !(1 << 1);
+        } // LSIRDY
+    } else if addr & !3 == 0x40023870 {
+        // RCC_BDCR
+        if (new_val & (1 << 0)) != 0 {
+            new_val |= 1 << 1;
+        } else {
+            new_val &= !(1 << 1);
+        } // LSERDY
+    } else if addr & !3 == 0x40007004 {
+        // PWR_CSR
         new_val |= 1 << 14; // VOSRDY
     }
 

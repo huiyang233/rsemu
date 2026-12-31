@@ -110,10 +110,18 @@ impl RccClockModel {
         let pll_ready = (self.cr >> 25) & 1 == 1;
         let sysclk = match self.cfgr & 0x3 {
             0b00 => {
-                if hsi_ready { self.hsi_hz } else { self.hse_hz }
+                if hsi_ready {
+                    self.hsi_hz
+                } else {
+                    self.hse_hz
+                }
             }
             0b01 => {
-                if hse_ready { self.hse_hz } else { self.hsi_hz }
+                if hse_ready {
+                    self.hse_hz
+                } else {
+                    self.hsi_hz
+                }
             }
             0b10 => {
                 if pll_ready {

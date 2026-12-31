@@ -1,3 +1,4 @@
+use crate::MmioWriteEvent;
 use crate::bus::access::AccessWidth;
 use crate::bus::fsmc_bus::FsmcBus;
 use crate::bus::gpio::{GpioNotifier, GpioPin};
@@ -5,10 +6,7 @@ use crate::bus::i2c_bus::I2cBus;
 use crate::bus::spi_bus::SpiBus;
 use crate::bus::traits::{FrameUpdate, GpioListener};
 use crate::execution::gpio_port_letter;
-use crate::MmioWriteEvent;
-use crate::{
-    META_GPIO_ANY, META_I2C_CR1, META_I2C_DR, META_SPI_DATA,
-};
+use crate::{META_GPIO_ANY, META_I2C_CR1, META_I2C_DR, META_SPI_DATA};
 
 /// Statistics returned by dispatch_mmio().
 #[derive(Debug, Clone, Copy, Default)]
@@ -88,7 +86,11 @@ impl BusContext {
 
     /// Register an FSMC bus with a base address and range size.
     pub fn register_fsmc(&mut self, base_addr: u64, size: u64, bus: FsmcBus) {
-        self.fsmc_buses.push(FsmcBinding { base_addr, size, bus });
+        self.fsmc_buses.push(FsmcBinding {
+            base_addr,
+            size,
+            bus,
+        });
     }
 
     /// Set a global IRQ callback factory on all registered SPI, I2C, and FSMC buses.
@@ -149,7 +151,8 @@ impl BusContext {
         // ── GPIO writes (flag-based, with single-char fallback) ──────
         let is_gpio = flags & META_GPIO_ANY != 0
             || (event.peripheral.len() == 1
-                && event.peripheral
+                && event
+                    .peripheral
                     .chars()
                     .next()
                     .unwrap_or('\0')
@@ -161,7 +164,7 @@ impl BusContext {
         }
 
         // ── FSMC memory-mapped writes ──────────────────────────────────
-        let addr = event.addr as u64;
+        let addr = event.addr;
         for binding in &mut self.fsmc_buses {
             if addr >= binding.base_addr && addr < binding.base_addr + binding.size {
                 let offset = (addr - binding.base_addr) as u32;
@@ -205,17 +208,17 @@ impl BusContext {
     /// Bridge GPIO ODR changes to SPI device CS/DC pins.
     fn bridge_gpio_to_spi_odr(&mut self, port: char, val16: u16) {
         for binding in &mut self.spi_buses {
-            if let Some(ref cs) = binding.cs_pin {
-                if cs.port == port {
-                    let high = (val16 >> cs.pin) & 1 != 0;
-                    binding.bus.on_cs_change(!high); // CS is active-low
-                }
+            if let Some(ref cs) = binding.cs_pin
+                && cs.port == port
+            {
+                let high = (val16 >> cs.pin) & 1 != 0;
+                binding.bus.on_cs_change(!high); // CS is active-low
             }
-            if let Some(ref dc) = binding.dc_pin {
-                if dc.port == port {
-                    let high = (val16 >> dc.pin) & 1 != 0;
-                    binding.bus.on_gpio_pin_changed(port, dc.pin, high);
-                }
+            if let Some(ref dc) = binding.dc_pin
+                && dc.port == port
+            {
+                let high = (val16 >> dc.pin) & 1 != 0;
+                binding.bus.on_gpio_pin_changed(port, dc.pin, high);
             }
         }
     }
@@ -223,21 +226,29 @@ impl BusContext {
     /// Bridge GPIO BSRR changes to SPI device CS/DC pins.
     fn bridge_gpio_to_spi_bsrr(&mut self, port: char, set_mask: u16, rst_mask: u16) {
         for binding in &mut self.spi_buses {
-            if let Some(ref cs) = binding.cs_pin {
-                if cs.port == port {
-                    let cs_set = (set_mask >> cs.pin) & 1 != 0;
-                    let cs_rst = (rst_mask >> cs.pin) & 1 != 0;
-                    // CS active-low: set bit → pin HIGH → not selected; reset → pin LOW → selected
-                    if cs_set { binding.bus.on_cs_change(false); }
-                    if cs_rst { binding.bus.on_cs_change(true); }
+            if let Some(ref cs) = binding.cs_pin
+                && cs.port == port
+            {
+                let cs_set = (set_mask >> cs.pin) & 1 != 0;
+                let cs_rst = (rst_mask >> cs.pin) & 1 != 0;
+                // CS active-low: set bit → pin HIGH → not selected; reset → pin LOW → selected
+                if cs_set {
+                    binding.bus.on_cs_change(false);
+                }
+                if cs_rst {
+                    binding.bus.on_cs_change(true);
                 }
             }
-            if let Some(ref dc) = binding.dc_pin {
-                if dc.port == port {
-                    let dc_set = (set_mask >> dc.pin) & 1 != 0;
-                    let dc_rst = (rst_mask >> dc.pin) & 1 != 0;
-                    if dc_set { binding.bus.on_gpio_pin_changed(port, dc.pin, true); }
-                    if dc_rst { binding.bus.on_gpio_pin_changed(port, dc.pin, false); }
+            if let Some(ref dc) = binding.dc_pin
+                && dc.port == port
+            {
+                let dc_set = (set_mask >> dc.pin) & 1 != 0;
+                let dc_rst = (rst_mask >> dc.pin) & 1 != 0;
+                if dc_set {
+                    binding.bus.on_gpio_pin_changed(port, dc.pin, true);
+                }
+                if dc_rst {
+                    binding.bus.on_gpio_pin_changed(port, dc.pin, false);
                 }
             }
         }
@@ -267,6 +278,12 @@ impl BusContext {
     /// Check if any SPI, I2C, or FSMC buses are registered (used for display activity detection).
     pub fn has_bus_devices(&self) -> bool {
         !self.spi_buses.is_empty() || !self.i2c_buses.is_empty() || !self.fsmc_buses.is_empty()
+    }
+}
+
+impl Default for BusContext {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

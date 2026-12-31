@@ -22,12 +22,7 @@ impl UartBus {
     }
 
     /// Set IRQ numbers and shared callback.
-    pub fn set_irq(
-        &mut self,
-        tx_irq: u8,
-        rx_irq: u8,
-        callback: crate::bus::irq::IrqCallback,
-    ) {
+    pub fn set_irq(&mut self, tx_irq: u8, rx_irq: u8, callback: crate::bus::irq::IrqCallback) {
         self.tx_irq = Some(tx_irq);
         self.rx_irq = Some(rx_irq);
         self.irq_callback = Some(callback);

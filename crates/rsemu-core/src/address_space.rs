@@ -1,0 +1,677 @@
+//! Declarative, vendor-agnostic address space routing for RAM/ROM, aliases, bit-bands, and MMIO.
+
+use std::ops::Range;
+
+use crate::bus::AccessWidth;
+use crate::intc::InterruptController;
+use crate::mmio::{DmaMemory, FallbackMmioBank, MmioPeripheral, SimContext};
+use crate::scheduler::{EventScheduler, PeriphId};
+use crate::target::PeripheralSpec;
+use crate::time::{ClockTree, SimTimePs};
+
+/// Backing storage descriptor for a contiguous RAM or ROM/Flash region.
+#[derive(Debug, Clone)]
+pub struct MemorySegment {
+    /// Human-readable name (e.g., `"flash"`, `"sram"`, `"iram"`).
+    pub name: String,
+    /// Starting physical address.
+    pub base: u64,
+    /// Whether CPU and DMA writes are permitted.
+    pub writable: bool,
+    /// Whether CPU instruction fetches are permitted.
+    pub executable: bool,
+    /// Byte storage backing this segment.
+    pub data: Vec<u8>,
+}
+
+impl MemorySegment {
+    /// Creates a zero-initialized memory segment of `size` bytes.
+    pub fn new(
+        name: impl Into<String>,
+        base: u64,
+        size: usize,
+        writable: bool,
+        executable: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            base,
+            writable,
+            executable,
+            data: vec![0u8; size],
+        }
+    }
+
+    /// Inclusive start address.
+    #[inline]
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Length in bytes.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Returns `true` if segment length is zero.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Exclusive end address.
+    #[inline]
+    pub fn end(&self) -> u64 {
+        self.base.saturating_add(self.data.len() as u64)
+    }
+
+    /// Returns `true` if `addr` falls within `[base, end)`.
+    #[inline]
+    pub fn contains(&self, addr: u64) -> bool {
+        addr >= self.base && addr < self.end()
+    }
+}
+
+/// Address alias mapping `[alias_start, alias_start + size)` to `[target_start, ...)`.
+#[derive(Debug, Clone)]
+pub struct AliasRegion {
+    pub alias_start: u64,
+    pub size: u64,
+    pub target_start: u64,
+}
+
+impl AliasRegion {
+    /// Translates `addr` if it falls inside this alias window.
+    #[inline]
+    pub fn translate(&self, addr: u64) -> Option<u64> {
+        let end = self.alias_start.saturating_add(self.size);
+        if (self.alias_start..end).contains(&addr) {
+            Some(self.target_start.saturating_add(addr - self.alias_start))
+        } else {
+            None
+        }
+    }
+}
+
+/// Optional peripheral bit-band alias region declared by SoC configuration.
+#[derive(Debug, Clone)]
+pub struct BitBandRegion {
+    pub alias_start: u64,
+    pub alias_end: u64,
+    pub target_base: u64,
+}
+
+impl BitBandRegion {
+    /// Resolves a bit-band alias write into `(target_word_addr, bit_index)`.
+    #[inline]
+    pub fn resolve(&self, addr: u64) -> Option<(u64, u8)> {
+        if !(self.alias_start..self.alias_end).contains(&addr) {
+            return None;
+        }
+        let bit_word_offset = addr - self.alias_start;
+        let byte_offset = bit_word_offset / 32;
+        let bit = ((bit_word_offset % 32) / 4) as u8;
+        Some((self.target_base.saturating_add(byte_offset), bit))
+    }
+}
+
+struct PeripheralSlot {
+    base: u64,
+    size: u64,
+    periph: Option<Box<dyn MmioPeripheral>>,
+}
+
+impl PeripheralSlot {
+    #[inline]
+    fn contains(&self, addr: u64) -> bool {
+        addr >= self.base && addr < self.base.saturating_add(self.size)
+    }
+}
+
+/// Shared view over `AddressSpace`'s RAM/ROM segments implementing `DmaMemory`.
+struct RamRomDmaView<'a> {
+    segments: &'a mut [MemorySegment],
+}
+
+impl DmaMemory for RamRomDmaView<'_> {
+    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
+        let end = addr
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| format!("DMA read overflow at 0x{addr:08x}"))?;
+        let seg = self
+            .segments
+            .iter()
+            .find(|s| addr >= s.base() && end <= s.end())
+            .ok_or_else(|| format!("DMA read out of bounds: 0x{addr:08x}..0x{end:08x}"))?;
+        let off = (addr - seg.base()) as usize;
+        buf.copy_from_slice(&seg.data[off..off + buf.len()]);
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        let end = addr
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| format!("DMA write overflow at 0x{addr:08x}"))?;
+        let seg = self
+            .segments
+            .iter_mut()
+            .find(|s| addr >= s.base() && end <= s.end())
+            .ok_or_else(|| format!("DMA write out of bounds: 0x{addr:08x}..0x{end:08x}"))?;
+        if !seg.writable {
+            return Err(format!(
+                "DMA write to read-only region '{}' at 0x{addr:08x}",
+                seg.name
+            ));
+        }
+        let off = (addr - seg.base()) as usize;
+        seg.data[off..off + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+}
+
+/// Bundle of runtime references needed to route an MMIO access or scheduled event.
+pub struct DispatchEnv<'a> {
+    pub now_ps: SimTimePs,
+    pub clocks: &'a mut ClockTree,
+    pub scheduler: &'a mut EventScheduler,
+    pub intc: &'a mut dyn InterruptController,
+    pub stop_requested: &'a mut bool,
+    /// Optional host/CPU memory override for live DMA coherence during JIT execution.
+    pub dma_override: Option<&'a mut dyn DmaMemory>,
+}
+
+/// Vendor-agnostic physical address space router.
+pub struct AddressSpace {
+    segments: Vec<MemorySegment>,
+    aliases: Vec<AliasRegion>,
+    bitbands: Vec<BitBandRegion>,
+    peripherals: Vec<PeripheralSlot>,
+    fallback_ranges: Vec<Range<u64>>,
+    fallback_bank: FallbackMmioBank,
+}
+
+impl Default for AddressSpace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AddressSpace {
+    /// Creates an empty address space.
+    pub fn new() -> Self {
+        Self {
+            segments: Vec::new(),
+            aliases: Vec::new(),
+            bitbands: Vec::new(),
+            peripherals: Vec::new(),
+            fallback_ranges: Vec::new(),
+            fallback_bank: FallbackMmioBank::new(),
+        }
+    }
+
+    /// Registers a RAM or ROM/Flash memory segment.
+    pub fn add_segment(&mut self, segment: MemorySegment) {
+        self.segments.push(segment);
+    }
+
+    /// Returns all registered RAM/ROM segments.
+    pub fn segments(&self) -> &[MemorySegment] {
+        &self.segments
+    }
+
+    /// Registers an address alias window (e.g., boot flash alias or IROM/DROM mirror).
+    pub fn add_alias(&mut self, alias: AliasRegion) {
+        self.aliases.push(alias);
+    }
+
+    /// Returns all registered alias windows.
+    pub fn aliases(&self) -> &[AliasRegion] {
+        &self.aliases
+    }
+
+    /// Registers a peripheral bit-band alias region.
+    pub fn add_bitband(&mut self, bitband: BitBandRegion) {
+        self.bitbands.push(bitband);
+    }
+
+    /// Adds an MMIO address range backed by SVD reset defaults when no IP owns the address.
+    pub fn add_fallback_range(&mut self, range: Range<u64>) {
+        self.fallback_ranges.push(range);
+    }
+
+    /// Seeds unmodeled register reset values from parsed SVD peripheral specs.
+    pub fn seed_fallback_from_svd(&mut self, peripherals: &[PeripheralSpec]) {
+        self.fallback_bank.seed_from_svd(peripherals);
+    }
+
+    /// Registers an MMIO peripheral covering `[base, base + size)` and returns its `PeriphId`.
+    pub fn register_peripheral(
+        &mut self,
+        base: u64,
+        size: u64,
+        periph: Box<dyn MmioPeripheral>,
+    ) -> PeriphId {
+        let id = PeriphId(self.peripherals.len());
+        self.peripherals.push(PeripheralSlot {
+            base,
+            size,
+            periph: Some(periph),
+        });
+        id
+    }
+
+    /// Loads firmware bytes into the RAM/ROM segment covering `[addr, addr + data.len())`.
+    pub fn load_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        let end = addr
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| format!("load_bytes overflow at 0x{addr:08x}"))?;
+        let seg = self
+            .segments
+            .iter_mut()
+            .find(|s| addr >= s.base() && end <= s.end())
+            .ok_or_else(|| {
+                format!("firmware segment 0x{addr:08x}..0x{end:08x} does not fit any memory region")
+            })?;
+        let off = (addr - seg.base()) as usize;
+        seg.data[off..off + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+
+    /// Reads directly from a RAM/ROM segment (resolving aliases).
+    pub fn read_mem_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
+        let resolved = self.resolve_alias(addr);
+        let end = resolved
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| format!("read_mem_bytes overflow at 0x{resolved:08x}"))?;
+        let seg = self
+            .segments
+            .iter()
+            .find(|s| resolved >= s.base() && end <= s.end())
+            .ok_or_else(|| format!("unmapped memory read 0x{addr:08x}..0x{end:08x}"))?;
+        let off = (resolved - seg.base()) as usize;
+        buf.copy_from_slice(&seg.data[off..off + buf.len()]);
+        Ok(())
+    }
+
+    /// Writes directly into a writable RAM segment (resolving aliases).
+    pub fn write_mem_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        let resolved = self.resolve_alias(addr);
+        let end = resolved
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| format!("write_mem_bytes overflow at 0x{resolved:08x}"))?;
+        let seg = self
+            .segments
+            .iter_mut()
+            .find(|s| resolved >= s.base() && end <= s.end())
+            .ok_or_else(|| format!("unmapped memory write 0x{addr:08x}..0x{end:08x}"))?;
+        if !seg.writable {
+            return Err(format!(
+                "write to read-only segment '{}' at 0x{resolved:08x}",
+                seg.name
+            ));
+        }
+        let off = (resolved - seg.base()) as usize;
+        seg.data[off..off + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+
+    /// Reads a value of `width` from RAM/ROM, alias, registered peripheral, or fallback bank.
+    pub fn read(
+        &mut self,
+        addr: u64,
+        width: AccessWidth,
+        env: &mut DispatchEnv<'_>,
+    ) -> Result<u32, String> {
+        let resolved = self.resolve_alias(addr);
+        if let Some(val) = self.read_ram_rom(resolved, width) {
+            return Ok(val);
+        }
+
+        if let Some(idx) = self.find_peripheral_idx(resolved) {
+            let base = self.peripherals[idx].base;
+            let Some(mut periph) = self.peripherals[idx].periph.take() else {
+                return Err(format!("re-entrant MMIO read at 0x{addr:08x}"));
+            };
+            let offset = resolved - base;
+            let val = {
+                let mut local_dma = RamRomDmaView {
+                    segments: &mut self.segments,
+                };
+                let dma_ref: &mut dyn DmaMemory = match env.dma_override.as_deref_mut() {
+                    Some(override_mem) => override_mem,
+                    None => &mut local_dma,
+                };
+                let mut ctx = SimContext::new(
+                    env.now_ps,
+                    env.clocks,
+                    env.scheduler,
+                    env.intc,
+                    PeriphId(idx),
+                    env.stop_requested,
+                    Some(dma_ref),
+                );
+                periph.read(offset, width, &mut ctx)
+            };
+            self.peripherals[idx].periph = Some(periph);
+            return Ok(val & width.mask());
+        }
+
+        if self.in_fallback_range(resolved) {
+            return Ok(self.fallback_bank.read(resolved, width));
+        }
+
+        Err(format!("read from unmapped address 0x{addr:08x}"))
+    }
+
+    /// Writes a value of `width` to RAM/ROM, bit-band alias, registered peripheral, or fallback bank.
+    pub fn write(
+        &mut self,
+        addr: u64,
+        width: AccessWidth,
+        value: u32,
+        env: &mut DispatchEnv<'_>,
+    ) -> Result<(), String> {
+        let resolved = self.resolve_alias(addr);
+        if self.write_ram_rom(resolved, width, value)? {
+            return Ok(());
+        }
+
+        if let Some((target_byte_addr, bit)) = self.resolve_bitband(resolved) {
+            let word_addr = target_byte_addr & !3;
+            let byte_shift = ((target_byte_addr & 3) * 8) as u32;
+            let bit_mask = 1u32 << (byte_shift + u32::from(bit));
+            let cur = self.read(word_addr, AccessWidth::Word, env)?;
+            let next = if value & 1 != 0 {
+                cur | bit_mask
+            } else {
+                cur & !bit_mask
+            };
+            return self.write(word_addr, AccessWidth::Word, next, env);
+        }
+
+        if let Some(idx) = self.find_peripheral_idx(resolved) {
+            let base = self.peripherals[idx].base;
+            let Some(mut periph) = self.peripherals[idx].periph.take() else {
+                return Err(format!("re-entrant MMIO write at 0x{addr:08x}"));
+            };
+            let offset = resolved - base;
+            {
+                let mut local_dma = RamRomDmaView {
+                    segments: &mut self.segments,
+                };
+                let dma_ref: &mut dyn DmaMemory = match env.dma_override.as_deref_mut() {
+                    Some(override_mem) => override_mem,
+                    None => &mut local_dma,
+                };
+                let mut ctx = SimContext::new(
+                    env.now_ps,
+                    env.clocks,
+                    env.scheduler,
+                    env.intc,
+                    PeriphId(idx),
+                    env.stop_requested,
+                    Some(dma_ref),
+                );
+                periph.write(offset, width, value & width.mask(), &mut ctx);
+            }
+            self.peripherals[idx].periph = Some(periph);
+            return Ok(());
+        }
+
+        if self.in_fallback_range(resolved) {
+            self.fallback_bank.write(resolved, width, value);
+            return Ok(());
+        }
+
+        Err(format!("write to unmapped address 0x{addr:08x}"))
+    }
+
+    /// Dispatches a due scheduler event to its target peripheral.
+    pub fn dispatch_event(&mut self, target: PeriphId, tag: u32, env: &mut DispatchEnv<'_>) {
+        let Some(slot) = self.peripherals.get_mut(target.0) else {
+            return;
+        };
+        let Some(mut periph) = slot.periph.take() else {
+            return;
+        };
+        {
+            let mut local_dma = RamRomDmaView {
+                segments: &mut self.segments,
+            };
+            let dma_ref: &mut dyn DmaMemory = match env.dma_override.as_deref_mut() {
+                Some(override_mem) => override_mem,
+                None => &mut local_dma,
+            };
+            let mut ctx = SimContext::new(
+                env.now_ps,
+                env.clocks,
+                env.scheduler,
+                env.intc,
+                target,
+                env.stop_requested,
+                Some(dma_ref),
+            );
+            periph.on_event(tag, &mut ctx);
+        }
+        if let Some(slot) = self.peripherals.get_mut(target.0) {
+            slot.periph = Some(periph);
+        }
+    }
+
+    /// Resets all registered MMIO peripherals.
+    pub fn reset_peripherals(&mut self) {
+        for slot in &mut self.peripherals {
+            if let Some(p) = slot.periph.as_mut() {
+                p.reset();
+            }
+        }
+    }
+
+    /// Returns `true` if `addr` resolves to a mapped RAM/ROM segment.
+    pub fn is_ram_or_rom(&self, addr: u64) -> bool {
+        let resolved = self.resolve_alias(addr);
+        self.segments.iter().any(|s| s.contains(resolved))
+    }
+
+    /// Returns `true` if `addr` belongs to a peripheral slot, bit-band alias, or fallback range.
+    pub fn is_mmio(&self, addr: u64) -> bool {
+        let resolved = self.resolve_alias(addr);
+        self.resolve_bitband(resolved).is_some()
+            || self.find_peripheral_idx(resolved).is_some()
+            || self.in_fallback_range(resolved)
+    }
+
+    /// Returns the number of registered peripherals.
+    pub fn peripheral_count(&self) -> usize {
+        self.peripherals.len()
+    }
+
+    /// Returns all `(start, end_inclusive)` ranges requiring MMIO read/write hooks.
+    pub fn mmio_hook_ranges(&self) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for slot in &self.peripherals {
+            if slot.size > 0 {
+                ranges.push((slot.base, slot.base.saturating_add(slot.size - 1)));
+            }
+        }
+        for bb in &self.bitbands {
+            if bb.alias_end > bb.alias_start {
+                ranges.push((bb.alias_start, bb.alias_end - 1));
+            }
+        }
+        for r in &self.fallback_ranges {
+            if r.end > r.start {
+                ranges.push((r.start, r.end - 1));
+            }
+        }
+        if ranges.is_empty() {
+            return ranges;
+        }
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        let mut merged = vec![ranges[0]];
+        for &(start, end) in &ranges[1..] {
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(end);
+                } else {
+                    merged.push((start, end));
+                }
+            }
+        }
+        merged
+    }
+
+    fn resolve_alias(&self, addr: u64) -> u64 {
+        for alias in &self.aliases {
+            if let Some(target) = alias.translate(addr) {
+                return target;
+            }
+        }
+        addr
+    }
+
+    fn resolve_bitband(&self, addr: u64) -> Option<(u64, u8)> {
+        for bb in &self.bitbands {
+            if let Some(resolved) = bb.resolve(addr) {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    fn find_peripheral_idx(&self, addr: u64) -> Option<usize> {
+        self.peripherals.iter().position(|slot| slot.contains(addr))
+    }
+
+    fn in_fallback_range(&self, addr: u64) -> bool {
+        self.fallback_ranges.iter().any(|r| r.contains(&addr))
+    }
+
+    fn read_ram_rom(&self, addr: u64, width: AccessWidth) -> Option<u32> {
+        let len = width.byte_len();
+        let end = addr.checked_add(len as u64)?;
+        let seg = self
+            .segments
+            .iter()
+            .find(|s| addr >= s.base() && end <= s.end())?;
+        let off = (addr - seg.base()) as usize;
+        let mut val = 0u32;
+        for i in 0..len {
+            val |= u32::from(seg.data[off + i]) << (i * 8);
+        }
+        Some(val)
+    }
+
+    fn write_ram_rom(&mut self, addr: u64, width: AccessWidth, value: u32) -> Result<bool, String> {
+        let len = width.byte_len();
+        let Some(end) = addr.checked_add(len as u64) else {
+            return Ok(false);
+        };
+        let Some(seg) = self
+            .segments
+            .iter_mut()
+            .find(|s| addr >= s.base() && end <= s.end())
+        else {
+            return Ok(false);
+        };
+        if !seg.writable {
+            return Err(format!(
+                "write to read-only segment '{}' at 0x{addr:08x}",
+                seg.name
+            ));
+        }
+        let off = (addr - seg.base()) as usize;
+        for i in 0..len {
+            seg.data[off + i] = ((value >> (i * 8)) & 0xFF) as u8;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intc::NullInterruptController;
+    use crate::mmio::MmioPeripheral;
+
+    struct EchoReg(u32);
+    impl MmioPeripheral for EchoReg {
+        fn name(&self) -> &str {
+            "ECHO"
+        }
+        fn read(&mut self, _offset: u64, _width: AccessWidth, _ctx: &mut SimContext<'_>) -> u32 {
+            self.0
+        }
+        fn write(
+            &mut self,
+            _offset: u64,
+            _width: AccessWidth,
+            value: u32,
+            ctx: &mut SimContext<'_>,
+        ) {
+            self.0 = value;
+            if value == 0xDEAD {
+                let mut buf = [0u8; 4];
+                if ctx.dma_read(0x2000, &mut buf).is_ok() {
+                    let _ = ctx.dma_write(0x2004, &buf);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn routes_alias_bitband_and_dma() {
+        let mut space = AddressSpace::new();
+        space.add_segment(MemorySegment::new("ram", 0x2000, 0x1000, true, false));
+        space.add_alias(AliasRegion {
+            alias_start: 0x0000,
+            size: 0x1000,
+            target_start: 0x2000,
+        });
+        space.add_bitband(BitBandRegion {
+            alias_start: 0x5200_0000,
+            alias_end: 0x5400_0000,
+            target_base: 0x5000_0000,
+        });
+        space.register_peripheral(0x5000_0000, 0x100, Box::new(EchoReg(0)));
+        space.load_bytes(0x2000, &[0x11, 0x22, 0x33, 0x44]).unwrap();
+
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut env = DispatchEnv {
+            now_ps: 0,
+            clocks: &mut clocks,
+            scheduler: &mut sched,
+            intc: &mut intc,
+            stop_requested: &mut stop,
+            dma_override: None,
+        };
+
+        assert_eq!(
+            space.read(0x0000, AccessWidth::Word, &mut env).unwrap(),
+            0x4433_2211
+        );
+        // Set bit 3 of 0x5000_0000 via bit-band alias
+        space
+            .write(0x5200_0000 + 3 * 4, AccessWidth::Word, 1, &mut env)
+            .unwrap();
+        assert_eq!(
+            space
+                .read(0x5000_0000, AccessWidth::Word, &mut env)
+                .unwrap(),
+            0x8
+        );
+
+        // Trigger DMA copy from 0x2000 to 0x2004
+        space
+            .write(0x5000_0000, AccessWidth::Word, 0xDEAD, &mut env)
+            .unwrap();
+        assert_eq!(
+            space.read(0x2004, AccessWidth::Word, &mut env).unwrap(),
+            0x4433_2211
+        );
+    }
+}

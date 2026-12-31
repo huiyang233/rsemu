@@ -33,10 +33,17 @@ pub struct RegisterSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptSpec {
+    pub name: String,
+    pub value: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeripheralSpec {
     pub name: String,
     pub base_address: u64,
     pub registers: Vec<RegisterSpec>,
+    pub interrupts: Vec<InterruptSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

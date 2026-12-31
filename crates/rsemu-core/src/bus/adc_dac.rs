@@ -117,6 +117,12 @@ impl DacPeripheral {
     }
 }
 
+impl Default for DacPeripheral {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl std::fmt::Debug for DacPeripheral {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DacPeripheral")
@@ -181,8 +187,7 @@ impl SineAnalogSource {
 
 impl AnalogSource for SineAnalogSource {
     fn sample(&mut self, _channel: u8) -> u16 {
-        let value = self.offset as f64
-            + self.amplitude as f64 * (self.phase).sin();
+        let value = self.offset as f64 + self.amplitude as f64 * (self.phase).sin();
         self.phase += self.phase_step;
         if self.phase > 2.0 * std::f64::consts::PI {
             self.phase -= 2.0 * std::f64::consts::PI;

@@ -2,8 +2,8 @@ use crate::bus::SystemBus;
 use crate::cpu::{ArchitectureId, ArchitectureMemoryConfig, CpuArchitecture, CpuCore};
 use crate::target::{MemoryRegion, MemoryRegionKind};
 use std::collections::HashSet;
-use unicorn_engine::unicorn_const::{uc_error, Arch, HookType, Mode, Prot, RegisterARM};
 use unicorn_engine::Unicorn;
+use unicorn_engine::unicorn_const::{Arch, HookType, Mode, Prot, RegisterARM, uc_error};
 
 pub const FLASH_ALIAS_BASE: u64 = 0x0000_0000;
 pub const PERIPH_BB_BASE: u64 = 0x4000_0000;
@@ -71,8 +71,9 @@ impl Default for CortexM3 {
 
 impl CortexM3 {
     pub fn new() -> Result<Self, String> {
-        let mut uc = Unicorn::new_with_data(Arch::ARM, Mode::THUMB | Mode::MCLASS, UcData::default())
-            .map_err(|e| format!("failed to create unicorn ARMv7-M engine: {e:?}"))?;
+        let mut uc =
+            Unicorn::new_with_data(Arch::ARM, Mode::THUMB | Mode::MCLASS, UcData::default())
+                .map_err(|e| format!("failed to create unicorn ARMv7-M engine: {e:?}"))?;
         install_hooks(&mut uc).map_err(|e| format!("failed to install unicorn hooks: {e}"))?;
         Ok(Self {
             arch: ArmV7MArchitecture,
@@ -102,7 +103,9 @@ impl CortexM3 {
     }
 
     fn is_valid_stack_addr(&self, addr: u32) -> bool {
-        self.ram_regions.iter().any(|&(start, end)| (start..end).contains(&addr))
+        self.ram_regions
+            .iter()
+            .any(|&(start, end)| (start..end).contains(&addr))
     }
 
     fn exception_return(&mut self, bus: &mut dyn SystemBus) -> Result<bool, String> {
@@ -112,7 +115,11 @@ impl CortexM3 {
             self.registers[15]
         };
         let use_psp = (exc_return & 0x4) != 0;
-        let sp = if use_psp { self.psp } else { self.registers[13] };
+        let sp = if use_psp {
+            self.psp
+        } else {
+            self.registers[13]
+        };
         if !self.is_valid_stack_addr(sp) || !self.is_valid_stack_addr(sp.wrapping_add(28)) {
             return Ok(false);
         }
@@ -230,22 +237,70 @@ impl CortexM3 {
     }
 
     fn read_uc_state(&mut self) -> Result<(), String> {
-        self.registers[0] = self.uc.reg_read(RegisterARM::R0).map_err(|e| format!("uc reg_read r0 failed: {e:?}"))? as u32;
-        self.registers[1] = self.uc.reg_read(RegisterARM::R1).map_err(|e| format!("uc reg_read r1 failed: {e:?}"))? as u32;
-        self.registers[2] = self.uc.reg_read(RegisterARM::R2).map_err(|e| format!("uc reg_read r2 failed: {e:?}"))? as u32;
-        self.registers[3] = self.uc.reg_read(RegisterARM::R3).map_err(|e| format!("uc reg_read r3 failed: {e:?}"))? as u32;
-        self.registers[4] = self.uc.reg_read(RegisterARM::R4).map_err(|e| format!("uc reg_read r4 failed: {e:?}"))? as u32;
-        self.registers[5] = self.uc.reg_read(RegisterARM::R5).map_err(|e| format!("uc reg_read r5 failed: {e:?}"))? as u32;
-        self.registers[6] = self.uc.reg_read(RegisterARM::R6).map_err(|e| format!("uc reg_read r6 failed: {e:?}"))? as u32;
-        self.registers[7] = self.uc.reg_read(RegisterARM::R7).map_err(|e| format!("uc reg_read r7 failed: {e:?}"))? as u32;
-        self.registers[8] = self.uc.reg_read(RegisterARM::R8).map_err(|e| format!("uc reg_read r8 failed: {e:?}"))? as u32;
-        self.registers[9] = self.uc.reg_read(RegisterARM::R9).map_err(|e| format!("uc reg_read r9 failed: {e:?}"))? as u32;
-        self.registers[10] = self.uc.reg_read(RegisterARM::R10).map_err(|e| format!("uc reg_read r10 failed: {e:?}"))? as u32;
-        self.registers[11] = self.uc.reg_read(RegisterARM::R11).map_err(|e| format!("uc reg_read r11 failed: {e:?}"))? as u32;
-        self.registers[12] = self.uc.reg_read(RegisterARM::R12).map_err(|e| format!("uc reg_read r12 failed: {e:?}"))? as u32;
-        self.registers[13] = self.uc.reg_read(RegisterARM::SP).map_err(|e| format!("uc reg_read sp failed: {e:?}"))? as u32;
-        self.registers[14] = self.uc.reg_read(RegisterARM::LR).map_err(|e| format!("uc reg_read lr failed: {e:?}"))? as u32;
-        self.registers[15] = self.uc.reg_read(RegisterARM::PC).map_err(|e| format!("uc reg_read pc failed: {e:?}"))? as u32;
+        self.registers[0] =
+            self.uc
+                .reg_read(RegisterARM::R0)
+                .map_err(|e| format!("uc reg_read r0 failed: {e:?}"))? as u32;
+        self.registers[1] =
+            self.uc
+                .reg_read(RegisterARM::R1)
+                .map_err(|e| format!("uc reg_read r1 failed: {e:?}"))? as u32;
+        self.registers[2] =
+            self.uc
+                .reg_read(RegisterARM::R2)
+                .map_err(|e| format!("uc reg_read r2 failed: {e:?}"))? as u32;
+        self.registers[3] =
+            self.uc
+                .reg_read(RegisterARM::R3)
+                .map_err(|e| format!("uc reg_read r3 failed: {e:?}"))? as u32;
+        self.registers[4] =
+            self.uc
+                .reg_read(RegisterARM::R4)
+                .map_err(|e| format!("uc reg_read r4 failed: {e:?}"))? as u32;
+        self.registers[5] =
+            self.uc
+                .reg_read(RegisterARM::R5)
+                .map_err(|e| format!("uc reg_read r5 failed: {e:?}"))? as u32;
+        self.registers[6] =
+            self.uc
+                .reg_read(RegisterARM::R6)
+                .map_err(|e| format!("uc reg_read r6 failed: {e:?}"))? as u32;
+        self.registers[7] =
+            self.uc
+                .reg_read(RegisterARM::R7)
+                .map_err(|e| format!("uc reg_read r7 failed: {e:?}"))? as u32;
+        self.registers[8] =
+            self.uc
+                .reg_read(RegisterARM::R8)
+                .map_err(|e| format!("uc reg_read r8 failed: {e:?}"))? as u32;
+        self.registers[9] =
+            self.uc
+                .reg_read(RegisterARM::R9)
+                .map_err(|e| format!("uc reg_read r9 failed: {e:?}"))? as u32;
+        self.registers[10] =
+            self.uc
+                .reg_read(RegisterARM::R10)
+                .map_err(|e| format!("uc reg_read r10 failed: {e:?}"))? as u32;
+        self.registers[11] =
+            self.uc
+                .reg_read(RegisterARM::R11)
+                .map_err(|e| format!("uc reg_read r11 failed: {e:?}"))? as u32;
+        self.registers[12] =
+            self.uc
+                .reg_read(RegisterARM::R12)
+                .map_err(|e| format!("uc reg_read r12 failed: {e:?}"))? as u32;
+        self.registers[13] =
+            self.uc
+                .reg_read(RegisterARM::SP)
+                .map_err(|e| format!("uc reg_read sp failed: {e:?}"))? as u32;
+        self.registers[14] =
+            self.uc
+                .reg_read(RegisterARM::LR)
+                .map_err(|e| format!("uc reg_read lr failed: {e:?}"))? as u32;
+        self.registers[15] =
+            self.uc
+                .reg_read(RegisterARM::PC)
+                .map_err(|e| format!("uc reg_read pc failed: {e:?}"))? as u32;
         self.msp = self
             .uc
             .reg_read(RegisterARM::MSP)
@@ -254,22 +309,22 @@ impl CortexM3 {
             .uc
             .reg_read(RegisterARM::PSP)
             .map_err(|e| format!("uc reg_read psp failed: {e:?}"))? as u32;
-        self.control = self
-            .uc
-            .reg_read(RegisterARM::CONTROL)
-            .map_err(|e| format!("uc reg_read control failed: {e:?}"))? as u32;
-        self.primask = self
-            .uc
-            .reg_read(RegisterARM::PRIMASK)
-            .map_err(|e| format!("uc reg_read primask failed: {e:?}"))? as u32;
-        self.basepri = self
-            .uc
-            .reg_read(RegisterARM::BASEPRI)
-            .map_err(|e| format!("uc reg_read basepri failed: {e:?}"))? as u32;
-        self.faultmask = self
-            .uc
-            .reg_read(RegisterARM::FAULTMASK)
-            .map_err(|e| format!("uc reg_read faultmask failed: {e:?}"))? as u32;
+        self.control =
+            self.uc
+                .reg_read(RegisterARM::CONTROL)
+                .map_err(|e| format!("uc reg_read control failed: {e:?}"))? as u32;
+        self.primask =
+            self.uc
+                .reg_read(RegisterARM::PRIMASK)
+                .map_err(|e| format!("uc reg_read primask failed: {e:?}"))? as u32;
+        self.basepri =
+            self.uc
+                .reg_read(RegisterARM::BASEPRI)
+                .map_err(|e| format!("uc reg_read basepri failed: {e:?}"))? as u32;
+        self.faultmask =
+            self.uc
+                .reg_read(RegisterARM::FAULTMASK)
+                .map_err(|e| format!("uc reg_read faultmask failed: {e:?}"))? as u32;
 
         self.xpsr = self
             .uc
@@ -296,7 +351,7 @@ impl CpuCore for CortexM3 {
         }
 
         self.uc.get_data_mut().batch_budget = max_steps as u32;
-        
+
         let result = self.uc.emu_start(begin, 0, 0, max_steps);
 
         self.read_uc_state()?;
@@ -326,7 +381,12 @@ impl CpuCore for CortexM3 {
         Ok(ran.max(1))
     }
 
-    fn reset(&mut self, bus: &mut dyn SystemBus, vector_table_base: u64, memory_regions: &[MemoryRegion]) -> Result<(), String> {
+    fn reset(
+        &mut self,
+        bus: &mut dyn SystemBus,
+        vector_table_base: u64,
+        memory_regions: &[MemoryRegion],
+    ) -> Result<(), String> {
         let initial_sp = bus.read32(vector_table_base)?;
         let reset_handler = bus.read32(vector_table_base + 4)?;
         self.registers = [0; 16];
@@ -341,7 +401,8 @@ impl CpuCore for CortexM3 {
         self.faultmask = 0;
 
         // Extract RAM regions for stack validation
-        self.ram_regions = memory_regions.iter()
+        self.ram_regions = memory_regions
+            .iter()
             .filter(|r| matches!(r.kind, MemoryRegionKind::Ram))
             .map(|r| (r.range.start as u32, r.range.end as u32))
             .collect();
@@ -355,7 +416,8 @@ impl CpuCore for CortexM3 {
         self.uc.get_data_mut().last_error = None;
 
         // Map flash and RAM regions from target memory layout
-        let mappable: Vec<(u64, u64)> = memory_regions.iter()
+        let mappable: Vec<(u64, u64)> = memory_regions
+            .iter()
             .filter(|r| matches!(r.kind, MemoryRegionKind::Flash | MemoryRegionKind::Ram))
             .map(|r| (r.range.start, r.range.end))
             .collect();
@@ -376,7 +438,9 @@ impl CpuCore for CortexM3 {
             if let Err(err) = self.uc.mem_map(start, size, Prot::ALL)
                 && err != uc_error::MAP
             {
-                return Err(format!("unicorn mem_map 0x{start:08x}..0x{end:08x} failed: {err:?}"));
+                return Err(format!(
+                    "unicorn mem_map 0x{start:08x}..0x{end:08x} failed: {err:?}"
+                ));
             }
             let mut page = start;
             while page < end {
@@ -435,7 +499,8 @@ impl CpuCore for CortexM3 {
         }
 
         let next_sp = self.registers[13].wrapping_sub(32);
-        if !self.is_valid_stack_addr(next_sp) || !self.is_valid_stack_addr(next_sp.wrapping_add(28)) {
+        if !self.is_valid_stack_addr(next_sp) || !self.is_valid_stack_addr(next_sp.wrapping_add(28))
+        {
             return Ok(false);
         }
         bus.write32(next_sp as u64, self.registers[0])?;
@@ -483,7 +548,10 @@ fn get_uc_bus(data: &UcData) -> Option<*mut dyn SystemBus> {
         // and the pointer is only dereferenced inside unicorn hooks during `emu_start`,
         // which is guaranteed to return before the underlying `MachineBus` is dropped.
         Some(unsafe {
-            std::mem::transmute::<(usize, usize), *mut dyn SystemBus>((data.bus_data, data.bus_vtable))
+            std::mem::transmute::<(usize, usize), *mut dyn SystemBus>((
+                data.bus_data,
+                data.bus_vtable,
+            ))
         })
     }
 }
@@ -508,13 +576,18 @@ fn map_page_minimal(uc: &mut Unicorn<'_, UcData>, addr: u64) -> Result<(), Strin
 
 fn read_bus_bytes(bus: &mut dyn SystemBus, addr: u64, size: usize) -> Result<[u8; 8], String> {
     let mut buf = [0u8; 8];
-    for i in 0..size.min(8) {
-        buf[i] = bus.read8(addr + i as u64)?;
+    for (i, slot) in buf.iter_mut().enumerate().take(size.min(8)) {
+        *slot = bus.read8(addr + i as u64)?;
     }
     Ok(buf)
 }
 
-fn write_bus_value(bus: &mut dyn SystemBus, addr: u64, size: usize, value: i64) -> Result<(), String> {
+fn write_bus_value(
+    bus: &mut dyn SystemBus,
+    addr: u64,
+    size: usize,
+    value: i64,
+) -> Result<(), String> {
     match size {
         1 => bus.write8(addr, value as u8),
         2 => bus.write16(addr, value as u16),
@@ -530,56 +603,62 @@ fn write_bus_value(bus: &mut dyn SystemBus, addr: u64, size: usize, value: i64) 
 }
 
 fn install_hooks(uc: &mut Unicorn<'_, UcData>) -> Result<(), String> {
-    uc.add_mem_hook(HookType::MEM_UNMAPPED, 1, 0, |uc, _t, addr, _size, _value| {
-        let addr32 = addr as u32;
-        // EXC_RETURN is not real code memory; stop so the core can run software unstack logic.
-        if addr32 & 0xFFFF_FFE0 == 0xFFFF_FFE0 {
-            let lr = uc.reg_read(RegisterARM::LR).unwrap_or(addr) as u32;
-            let exc_return = if lr & 0xFFFF_FFE0 == 0xFFFF_FFE0 {
-                lr as u64
-            } else {
-                addr
+    uc.add_mem_hook(
+        HookType::MEM_UNMAPPED,
+        1,
+        0,
+        |uc, _t, addr, _size, _value| {
+            let addr32 = addr as u32;
+            // EXC_RETURN is not real code memory; stop so the core can run software unstack logic.
+            if addr32 & 0xFFFF_FFE0 == 0xFFFF_FFE0 {
+                let lr = uc.reg_read(RegisterARM::LR).unwrap_or(addr) as u32;
+                let exc_return = if lr & 0xFFFF_FFE0 == 0xFFFF_FFE0 {
+                    lr as u64
+                } else {
+                    addr
+                };
+                if let Err(err) = uc.reg_write(RegisterARM::PC, exc_return) {
+                    uc.get_data_mut().last_error = Some(format!(
+                        "uc reg_write pc for EXC_RETURN failed @0x{exc_return:08x}: {err:?}"
+                    ));
+                    return false;
+                }
+                if let Err(err) = uc.emu_stop() {
+                    uc.get_data_mut().last_error = Some(format!(
+                        "uc emu_stop for EXC_RETURN failed @0x{exc_return:08x}: {err:?}"
+                    ));
+                    return false;
+                }
+                return true;
+            }
+            if let Err(err) = map_page_minimal(uc, addr) {
+                uc.get_data_mut().last_error = Some(err);
+                return false;
+            }
+            let bus_ptr = match get_uc_bus(uc.get_data()) {
+                Some(p) => p,
+                None => return true,
             };
-            if let Err(err) = uc.reg_write(RegisterARM::PC, exc_return) {
+            let bus = unsafe { &mut *bus_ptr };
+            let page = page_base(addr);
+            let mut buf = vec![0u8; UC_PAGE_SIZE as usize];
+            for i in 0..UC_PAGE_SIZE {
+                buf[i as usize] = bus.read8(page + i).unwrap_or(0);
+            }
+            uc.get_data_mut().suppress_rw_hooks = true;
+            let write_res = uc.mem_write(page, &buf);
+            uc.get_data_mut().suppress_rw_hooks = false;
+            if let Err(err) = write_res {
                 uc.get_data_mut().last_error = Some(format!(
-                    "uc reg_write pc for EXC_RETURN failed @0x{exc_return:08x}: {err:?}"
+                    "unicorn mem_write in unmapped hook failed @0x{page:08x}: {err:?}"
                 ));
                 return false;
             }
-            if let Err(err) = uc.emu_stop() {
-                uc.get_data_mut().last_error =
-                    Some(format!("uc emu_stop for EXC_RETURN failed @0x{exc_return:08x}: {err:?}"));
-                return false;
-            }
-            return true;
-        }
-        if let Err(err) = map_page_minimal(uc, addr) {
-            uc.get_data_mut().last_error = Some(err);
-            return false;
-        }
-        let bus_ptr = match get_uc_bus(uc.get_data()) {
-            Some(p) => p,
-            None => return true,
-        };
-        let bus = unsafe { &mut *bus_ptr };
-        let page = page_base(addr);
-        let mut buf = vec![0u8; UC_PAGE_SIZE as usize];
-        for i in 0..UC_PAGE_SIZE {
-            buf[i as usize] = bus.read8(page + i).unwrap_or(0);
-        }
-        uc.get_data_mut().suppress_rw_hooks = true;
-        let write_res = uc.mem_write(page, &buf);
-        uc.get_data_mut().suppress_rw_hooks = false;
-        if let Err(err) = write_res {
-            uc.get_data_mut().last_error = Some(format!(
-                "unicorn mem_write in unmapped hook failed @0x{page:08x}: {err:?}"
-            ));
-            return false;
-        }
-        true
-    })
+            true
+        },
+    )
     .map_err(|e| format!("add mem_unmapped hook failed: {e:?}"))?;
-            
+
     uc.add_code_hook(1, 0, |uc, _addr, _size| {
         let budget = uc.get_data().batch_budget;
         if budget > 0 {
@@ -595,54 +674,65 @@ fn install_hooks(uc: &mut Unicorn<'_, UcData>) -> Result<(), String> {
 
     for &(start, end) in &mmio_ranges {
         // Use a combined hook for both mapped and unmapped writes
-        uc.add_mem_hook(HookType::MEM_WRITE | HookType::MEM_WRITE_UNMAPPED, start, end, |uc, _t, addr, size, value| {
-            if uc.get_data().suppress_rw_hooks {
-                return true;
-            }
-            let bus_ptr = match get_uc_bus(uc.get_data()) {
-                Some(p) => p,
-                None => return false,
-            };
-            let bus = unsafe { &mut *bus_ptr };
-            if let Err(err) = write_bus_value(bus, addr, size, value) {
-                uc.get_data_mut().last_error = Some(err);
-                return false;
-            }
-            true // We handled it
-        })
-        .map_err(|e| format!("add mmio write hook failed: {e:?}"))?;
-
-        uc.add_mem_hook(HookType::MEM_READ | HookType::MEM_READ_UNMAPPED, start, end, |uc, _t, addr, size, _value| {
-            if uc.get_data().suppress_rw_hooks {
-                return true;
-            }
-            let bus_ptr = match get_uc_bus(uc.get_data()) {
-                Some(p) => p,
-                None => return false,
-            };
-            let bus = unsafe { &mut *bus_ptr };
-            let bytes = match read_bus_bytes(bus, addr, size) {
-                Ok(v) => v,
-                Err(err) => {
+        uc.add_mem_hook(
+            HookType::MEM_WRITE | HookType::MEM_WRITE_UNMAPPED,
+            start,
+            end,
+            |uc, _t, addr, size, value| {
+                if uc.get_data().suppress_rw_hooks {
+                    return true;
+                }
+                let bus_ptr = match get_uc_bus(uc.get_data()) {
+                    Some(p) => p,
+                    None => return false,
+                };
+                let bus = unsafe { &mut *bus_ptr };
+                if let Err(err) = write_bus_value(bus, addr, size, value) {
                     uc.get_data_mut().last_error = Some(err);
                     return false;
                 }
-            };
+                true // We handled it
+            },
+        )
+        .map_err(|e| format!("add mmio write hook failed: {e:?}"))?;
 
-            if let Err(err) = map_page_minimal(uc, addr) {
-                uc.get_data_mut().last_error = Some(err);
-                return false;
-            }
-            uc.get_data_mut().suppress_rw_hooks = true;
-            if let Err(err) = uc.mem_write(addr, &bytes[..size.min(8)]) {
+        uc.add_mem_hook(
+            HookType::MEM_READ | HookType::MEM_READ_UNMAPPED,
+            start,
+            end,
+            |uc, _t, addr, size, _value| {
+                if uc.get_data().suppress_rw_hooks {
+                    return true;
+                }
+                let bus_ptr = match get_uc_bus(uc.get_data()) {
+                    Some(p) => p,
+                    None => return false,
+                };
+                let bus = unsafe { &mut *bus_ptr };
+                let bytes = match read_bus_bytes(bus, addr, size) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        uc.get_data_mut().last_error = Some(err);
+                        return false;
+                    }
+                };
+
+                if let Err(err) = map_page_minimal(uc, addr) {
+                    uc.get_data_mut().last_error = Some(err);
+                    return false;
+                }
+                uc.get_data_mut().suppress_rw_hooks = true;
+                if let Err(err) = uc.mem_write(addr, &bytes[..size.min(8)]) {
+                    uc.get_data_mut().suppress_rw_hooks = false;
+                    uc.get_data_mut().last_error = Some(format!(
+                        "unicorn mem_write in mmio read hook failed @0x{addr:08x}: {err:?}"
+                    ));
+                    return false;
+                }
                 uc.get_data_mut().suppress_rw_hooks = false;
-                uc.get_data_mut().last_error =
-                    Some(format!("unicorn mem_write in mmio read hook failed @0x{addr:08x}: {err:?}"));
-                return false;
-            }
-            uc.get_data_mut().suppress_rw_hooks = false;
-            true
-        })
+                true
+            },
+        )
         .map_err(|e| format!("add mmio read hook failed: {e:?}"))?;
     }
 

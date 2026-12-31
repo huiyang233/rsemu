@@ -82,6 +82,12 @@ impl GpioNotifier {
     }
 }
 
+impl Default for GpioNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl std::fmt::Debug for GpioNotifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpioNotifier")

@@ -23,7 +23,7 @@ pub struct DmaStreamConfig {
     pub direction: DmaDirection,
     pub peripheral_addr: u64,
     pub memory_addr: u64,
-    pub ndt: u16,              // Number of data items to transfer
+    pub ndt: u16, // Number of data items to transfer
     pub peripheral_width: DmaDataWidth,
     pub memory_width: DmaDataWidth,
     pub peripheral_increment: bool,
@@ -140,7 +140,8 @@ impl DmaController {
             stream.memory_addr_current = stream.memory_addr_current.wrapping_add(inc);
         }
         if stream.config.peripheral_increment {
-            stream.peripheral_addr_current = stream.peripheral_addr_current.wrapping_add(byte_count);
+            stream.peripheral_addr_current =
+                stream.peripheral_addr_current.wrapping_add(byte_count);
         }
 
         let transfer_complete = stream.remaining == 0;
@@ -185,6 +186,12 @@ impl DmaController {
 
     pub fn reset(&mut self) {
         self.streams.clear();
+    }
+}
+
+impl Default for DmaController {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

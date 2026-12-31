@@ -1,6 +1,6 @@
+use crate::Machine;
 use crate::cpu::CpuCore;
 use crate::target::PeripheralSpec;
-use crate::Machine;
 
 /// Adaptive CPU step batch controller with retry and auto-growth.
 ///
@@ -37,9 +37,8 @@ impl StepBatchController {
                     return Ok(ran);
                 }
                 Err(err) => {
-                    let retryable = err.contains(": MAP")
-                        || err.contains(" MAP")
-                        || err.contains("EXCEPTION");
+                    let retryable =
+                        err.contains(": MAP") || err.contains(" MAP") || err.contains("EXCEPTION");
                     if !retryable {
                         return Err(err);
                     }
@@ -59,7 +58,11 @@ impl StepBatchController {
     /// When `cap < self.current` the batch is limited to `cap` and the controller's
     /// internal batch-size / grow state is not updated, preserving it for the next
     /// uncapped call.
-    pub fn step_cpu_capped<C: CpuCore>(&mut self, machine: &mut Machine<C>, cap: usize) -> Result<u32, String> {
+    pub fn step_cpu_capped<C: CpuCore>(
+        &mut self,
+        machine: &mut Machine<C>,
+        cap: usize,
+    ) -> Result<u32, String> {
         if cap >= self.current {
             return self.step_cpu(machine);
         }
@@ -68,9 +71,8 @@ impl StepBatchController {
             match machine.step_cpu(batch) {
                 Ok(ran) => return Ok(ran),
                 Err(err) => {
-                    let retryable = err.contains(": MAP")
-                        || err.contains(" MAP")
-                        || err.contains("EXCEPTION");
+                    let retryable =
+                        err.contains(": MAP") || err.contains(" MAP") || err.contains("EXCEPTION");
                     if !retryable {
                         return Err(err);
                     }
@@ -87,28 +89,47 @@ impl StepBatchController {
 }
 
 fn normalize_batch(v: usize) -> usize {
-    if v >= 10_000 { 10_000 }
-    else if v >= 5_000 { 5_000 }
-    else if v >= 1_000 { 1_000 }
-    else if v >= 100 { 100 }
-    else if v >= 10 { 10 }
-    else { 1 }
+    if v >= 10_000 {
+        10_000
+    } else if v >= 5_000 {
+        5_000
+    } else if v >= 1_000 {
+        1_000
+    } else if v >= 100 {
+        100
+    } else if v >= 10 {
+        10
+    } else {
+        1
+    }
 }
 
 fn next_smaller_batch(v: usize) -> usize {
-    if v > 5_000 { 5_000 }
-    else if v > 1_000 { 1_000 }
-    else if v > 100 { 100 }
-    else if v > 10 { 10 }
-    else { 1 }
+    if v > 5_000 {
+        5_000
+    } else if v > 1_000 {
+        1_000
+    } else if v > 100 {
+        100
+    } else if v > 10 {
+        10
+    } else {
+        1
+    }
 }
 
 fn next_larger_batch(v: usize) -> usize {
-    if v < 10 { 10 }
-    else if v < 100 { 100 }
-    else if v < 1_000 { 1_000 }
-    else if v < 5_000 { 5_000 }
-    else { 10_000 }
+    if v < 10 {
+        10
+    } else if v < 100 {
+        100
+    } else if v < 1_000 {
+        1_000
+    } else if v < 5_000 {
+        5_000
+    } else {
+        10_000
+    }
 }
 
 /// Extract the port letter from a GPIO peripheral name (e.g. "GPIOA" → 'A').
@@ -169,7 +190,12 @@ pub fn adc_sr_dr_addrs(
     let adc = peripherals
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(peripheral_name))
-        .ok_or_else(|| format!("ADC peripheral '{}' not found in target spec", peripheral_name))?;
+        .ok_or_else(|| {
+            format!(
+                "ADC peripheral '{}' not found in target spec",
+                peripheral_name
+            )
+        })?;
 
     let sr = adc
         .registers
@@ -196,7 +222,12 @@ pub fn adc_regs_addrs(
     let adc = peripherals
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(peripheral_name))
-        .ok_or_else(|| format!("ADC peripheral '{}' not found in target spec", peripheral_name))?;
+        .ok_or_else(|| {
+            format!(
+                "ADC peripheral '{}' not found in target spec",
+                peripheral_name
+            )
+        })?;
 
     let sr = adc
         .registers
@@ -246,6 +277,7 @@ mod tests {
                     reset_value: 0,
                 },
             ],
+            interrupts: Vec::new(),
         }
     }
 
