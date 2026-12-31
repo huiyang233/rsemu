@@ -1,0 +1,195 @@
+//! ESP32-C3 Timer Group (`TIMG0` `0x6001_F000`, `TIMG1` `0x6002_0000`).
+//!
+//! Reference: ESP32-C3 TRM Chapter 11 (Timer Group).
+//! Includes Timer0 (prescaler, lazy 54-bit counter latch, alarm interrupt) and WDT registers
+//! guarded by write-protect key `0x50D8_3AA1`.
+
+use rsemu_core::{
+    AccessWidth, EventToken, MmioPeripheral, SimContext, SimTimePs, cycles_to_ps, ps_to_cycles,
+};
+
+use crate::{extract_read, merge_write};
+
+const WDT_WKEY: u32 = 0x50D8_3AA1;
+const TAG_ALARM: u32 = 1;
+
+/// ESP32-C3 Timer Group peripheral.
+pub struct Esp32C3Timg {
+    name: String,
+    clock_domain: String,
+    irq_source: Option<u32>,
+    t0_config: u32,
+    t0_anchor_val: u64,
+    t0_anchor_ps: SimTimePs,
+    t0_latched: u64,
+    t0_alarm: u64,
+    t0_load: u64,
+    t0_event: Option<EventToken>,
+    wdt_config: [u32; 6],
+    wdt_wprotect: u32,
+    int_ena: u32,
+    int_raw: u32,
+}
+
+impl Esp32C3Timg {
+    /// Creates a new Timer Group instance.
+    pub fn new(
+        name: impl Into<String>,
+        clock_domain: impl Into<String>,
+        irq_source: Option<u32>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            clock_domain: clock_domain.into(),
+            irq_source,
+            t0_config: 0,
+            t0_anchor_val: 0,
+            t0_anchor_ps: 0,
+            t0_latched: 0,
+            t0_alarm: 0,
+            t0_load: 0,
+            t0_event: None,
+            wdt_config: [0; 6],
+            wdt_wprotect: 0,
+            int_ena: 0,
+            int_raw: 0,
+        }
+    }
+
+    fn tick_hz(&self, ctx: &SimContext<'_>) -> u64 {
+        let base = ctx.clock_hz(&self.clock_domain).max(1);
+        let div = u64::from((self.t0_config >> 13) & 0xFFFF).max(1);
+        (base / div).max(1)
+    }
+
+    fn current_t0(&self, ctx: &SimContext<'_>) -> u64 {
+        if (self.t0_config & (1 << 31)) == 0 {
+            return self.t0_anchor_val;
+        }
+        let elapsed_ps = ctx.now_ps().saturating_sub(self.t0_anchor_ps);
+        let ticks = ps_to_cycles(elapsed_ps, self.tick_hz(ctx));
+        if (self.t0_config & (1 << 30)) != 0 {
+            self.t0_anchor_val.wrapping_add(ticks)
+        } else {
+            self.t0_anchor_val.wrapping_sub(ticks)
+        }
+    }
+
+    fn reschedule_alarm(&mut self, ctx: &mut SimContext<'_>) {
+        if let Some(tok) = self.t0_event.take() {
+            ctx.cancel_event(tok);
+        }
+        let enabled = (self.t0_config & (1 << 31)) != 0;
+        let alarm_en = (self.t0_config & (1 << 10)) != 0;
+        if !enabled || !alarm_en {
+            return;
+        }
+        let cur = self.current_t0(ctx);
+        let diff = if (self.t0_config & (1 << 30)) != 0 {
+            self.t0_alarm.saturating_sub(cur)
+        } else {
+            cur.saturating_sub(self.t0_alarm)
+        };
+        let delay_ps = cycles_to_ps(diff.max(1), self.tick_hz(ctx)).max(1);
+        self.t0_event = Some(ctx.schedule_after(delay_ps, TAG_ALARM));
+    }
+}
+
+impl MmioPeripheral for Esp32C3Timg {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn read(&mut self, offset: u64, width: AccessWidth, _ctx: &mut SimContext<'_>) -> u32 {
+        let reg = offset & !3;
+        let word = match reg {
+            0x00 => self.t0_config,
+            0x04 => self.t0_latched as u32,
+            0x08 => (self.t0_latched >> 32) as u32,
+            0x10 => self.t0_alarm as u32,
+            0x14 => (self.t0_alarm >> 32) as u32,
+            0x18 => self.t0_load as u32,
+            0x1C => (self.t0_load >> 32) as u32,
+            0x48..=0x5C => self.wdt_config[((reg - 0x48) / 4) as usize],
+            0x64 => self.wdt_wprotect,
+            0x70 => self.int_ena,
+            0x74 => self.int_raw,
+            0x78 => self.int_raw & self.int_ena,
+            _ => 0,
+        };
+        extract_read(word, offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: AccessWidth, value: u32, ctx: &mut SimContext<'_>) {
+        let reg = offset & !3;
+        let w = merge_write(0, offset, width, value);
+        match reg {
+            0x00 => {
+                self.t0_anchor_val = self.current_t0(ctx);
+                self.t0_anchor_ps = ctx.now_ps();
+                self.t0_config = merge_write(self.t0_config, offset, width, value);
+                self.reschedule_alarm(ctx);
+            }
+            0x0C => {
+                // T0UPDATE latches current counter value.
+                self.t0_latched = self.current_t0(ctx);
+            }
+            0x10 => {
+                self.t0_alarm = (self.t0_alarm & !0xFFFF_FFFF) | u64::from(w);
+                self.reschedule_alarm(ctx);
+            }
+            0x14 => {
+                self.t0_alarm = (self.t0_alarm & 0xFFFF_FFFF) | (u64::from(w) << 32);
+                self.reschedule_alarm(ctx);
+            }
+            0x18 => self.t0_load = (self.t0_load & !0xFFFF_FFFF) | u64::from(w),
+            0x1C => self.t0_load = (self.t0_load & 0xFFFF_FFFF) | (u64::from(w) << 32),
+            0x20 => {
+                self.t0_anchor_val = self.t0_load;
+                self.t0_anchor_ps = ctx.now_ps();
+                self.reschedule_alarm(ctx);
+            }
+            0x48..=0x5C => {
+                if self.wdt_wprotect == WDT_WKEY {
+                    self.wdt_config[((reg - 0x48) / 4) as usize] = w;
+                }
+            }
+            0x64 => self.wdt_wprotect = w,
+            0x70 => self.int_ena = merge_write(self.int_ena, offset, width, value),
+            0x7C => self.int_raw &= !w, // INT_CLR (W1C)
+            _ => {}
+        }
+    }
+
+    fn on_event(&mut self, tag: u32, ctx: &mut SimContext<'_>) {
+        if tag != TAG_ALARM {
+            return;
+        }
+        self.t0_event = None;
+        self.int_raw |= 1 << 0;
+        if (self.t0_config & (1 << 29)) != 0 {
+            self.t0_anchor_val = self.t0_load;
+            self.t0_anchor_ps = ctx.now_ps();
+        }
+        if (self.int_ena & (1 << 0)) != 0
+            && let Some(src) = self.irq_source
+        {
+            ctx.raise_irq(src);
+        }
+        self.reschedule_alarm(ctx);
+    }
+
+    fn reset(&mut self) {
+        self.t0_config = 0;
+        self.t0_anchor_val = 0;
+        self.t0_anchor_ps = 0;
+        self.t0_latched = 0;
+        self.t0_alarm = 0;
+        self.t0_load = 0;
+        self.t0_event = None;
+        self.wdt_config = [0; 6];
+        self.wdt_wprotect = 0;
+        self.int_ena = 0;
+        self.int_raw = 0;
+    }
+}
