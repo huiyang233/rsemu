@@ -146,8 +146,29 @@ impl MmioPeripheral for Esp32C3Systimer {
                     self.arm_target(idx, ctx);
                 }
             }
-            0x064 => self.int_ena = merge_write(self.int_ena, offset, width, value),
-            0x06C => self.int_raw &= !w, // INT_CLR (W1C)
+            0x064 => {
+                self.int_ena = merge_write(self.int_ena, offset, width, value);
+                for idx in 0..3 {
+                    if let Some(src) = self.irq_sources[idx] {
+                        if (self.int_raw & self.int_ena & (1u32 << idx)) != 0 {
+                            ctx.raise_irq(src);
+                        } else {
+                            ctx.lower_irq(src);
+                        }
+                    }
+                }
+            }
+            0x06C => {
+                // INT_CLR (W1C)
+                self.int_raw &= !w;
+                for idx in 0..3 {
+                    if let Some(src) = self.irq_sources[idx]
+                        && (self.int_raw & self.int_ena & (1u32 << idx)) == 0
+                    {
+                        ctx.lower_irq(src);
+                    }
+                }
+            }
             _ => {}
         }
     }

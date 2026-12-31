@@ -154,8 +154,25 @@ impl MmioPeripheral for Esp32C3I2c {
                     self.tx_fifo.push_back((value & 0xFF) as u8);
                 }
             }
-            0x24 => self.int_raw &= !w, // INT_CLR (W1C)
-            0x28 => self.int_ena = w,
+            0x24 => {
+                // INT_CLR (W1C)
+                self.int_raw &= !w;
+                if (self.int_raw & self.int_ena) == 0
+                    && let Some(src) = self.irq_source
+                {
+                    ctx.lower_irq(src);
+                }
+            }
+            0x28 => {
+                self.int_ena = w;
+                if let Some(src) = self.irq_source {
+                    if (self.int_raw & self.int_ena) != 0 {
+                        ctx.raise_irq(src);
+                    } else {
+                        ctx.lower_irq(src);
+                    }
+                }
+            }
             0x58..=0x74 => self.comd[((reg - 0x58) / 4) as usize] = w,
             _ => {}
         }

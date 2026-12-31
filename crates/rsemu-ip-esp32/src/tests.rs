@@ -70,14 +70,33 @@ fn int_matrix_routes_source_by_priority_and_threshold() {
             &mut stop,
             None,
         );
-        // Map source 37 (SYSTIMER0) to CPU line 5, enable line 5, prio 4, thresh 2
+        // Map source 37 (SYSTIMER0) to CPU line 5, enable line 5, prio 4 (0x128), thresh 2, PRI_31=11 (0x190)
         mmio.write(37 * 4, AccessWidth::Word, 5, &mut ctx);
         mmio.write(0x104, AccessWidth::Word, 1 << 5, &mut ctx);
-        mmio.write(0x114 + 4 * 4, AccessWidth::Word, 4, &mut ctx);
+        mmio.write(0x118 + 4 * 4, AccessWidth::Word, 4, &mut ctx);
+        mmio.write(0x190, AccessWidth::Word, 11, &mut ctx);
         mmio.write(0x194, AccessWidth::Word, 2, &mut ctx);
+        assert_eq!(mmio.read(0x128, AccessWidth::Word, &mut ctx), 4);
+        assert_eq!(mmio.read(0x190, AccessWidth::Word, &mut ctx), 11);
     }
     intc.raise_irq(37);
     assert_eq!(intc.next_pending().map(|p| p.number), Some(5));
+    assert!(intc.has_wake_event());
+    // Raising threshold above line 5 priority must mask pending & wake event.
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        mmio.write(0x194, AccessWidth::Word, 6, &mut ctx);
+    }
+    assert!(intc.next_pending().is_none());
+    assert!(!intc.has_wake_event());
 }
 
 #[test]

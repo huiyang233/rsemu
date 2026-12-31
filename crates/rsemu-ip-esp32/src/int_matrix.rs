@@ -162,9 +162,7 @@ impl InterruptController for Esp32C3IntController {
     }
 
     fn has_wake_event(&self) -> bool {
-        self.state
-            .lock()
-            .is_ok_and(|s| (s.cpu_int_enable & s.cpu_int_pending) != 0)
+        self.next_pending().is_some()
     }
 
     fn reset(&mut self) {
@@ -210,8 +208,8 @@ impl MmioPeripheral for Esp32C3IntMatrixMmio {
             0x104 => s.cpu_int_enable,
             0x108 => s.cpu_int_type,
             0x110 => s.cpu_int_pending & s.cpu_int_enable,
-            0x114..=0x190 => {
-                let idx = ((reg - 0x114) / 4) as usize + 1;
+            0x118..=0x190 => {
+                let idx = ((reg - 0x118) / 4) as usize + 1;
                 s.cpu_int_pri.get(idx).copied().map(u32::from).unwrap_or(0)
             }
             0x194 => u32::from(s.cpu_int_thresh),
@@ -238,8 +236,8 @@ impl MmioPeripheral for Esp32C3IntMatrixMmio {
                 }
                 0x108 => s.cpu_int_type = w,
                 0x10C => s.cpu_int_pending &= !w,
-                0x114..=0x190 => {
-                    let idx = ((reg - 0x114) / 4) as usize + 1;
+                0x118..=0x190 => {
+                    let idx = ((reg - 0x118) / 4) as usize + 1;
                     if let Some(slot) = s.cpu_int_pri.get_mut(idx) {
                         *slot = (w & 0xF) as u8;
                     }

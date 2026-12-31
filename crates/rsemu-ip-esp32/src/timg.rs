@@ -155,8 +155,25 @@ impl MmioPeripheral for Esp32C3Timg {
                 }
             }
             0x64 => self.wdt_wprotect = w,
-            0x70 => self.int_ena = merge_write(self.int_ena, offset, width, value),
-            0x7C => self.int_raw &= !w, // INT_CLR (W1C)
+            0x70 => {
+                self.int_ena = merge_write(self.int_ena, offset, width, value);
+                if let Some(src) = self.irq_source {
+                    if (self.int_raw & self.int_ena) != 0 {
+                        ctx.raise_irq(src);
+                    } else {
+                        ctx.lower_irq(src);
+                    }
+                }
+            }
+            0x7C => {
+                // INT_CLR (W1C)
+                self.int_raw &= !w;
+                if (self.int_raw & self.int_ena) == 0
+                    && let Some(src) = self.irq_source
+                {
+                    ctx.lower_irq(src);
+                }
+            }
             _ => {}
         }
     }

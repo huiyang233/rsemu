@@ -144,16 +144,23 @@ impl MmioPeripheral for Esp32C3Uart {
             }
             0x0C => {
                 self.int_ena = merge_write(self.int_ena, offset, width, value);
-                if (self.int_raw & self.int_ena) != 0
-                    && let Some(src) = self.irq_source
-                {
-                    ctx.raise_irq(src);
+                if let Some(src) = self.irq_source {
+                    if (self.int_raw & self.int_ena) != 0 {
+                        ctx.raise_irq(src);
+                    } else {
+                        ctx.lower_irq(src);
+                    }
                 }
             }
             0x10 => {
                 // INT_CLR (W1C)
                 let clr = merge_write(0, offset, width, value);
                 self.int_raw &= !clr;
+                if (self.int_raw & self.int_ena) == 0
+                    && let Some(src) = self.irq_source
+                {
+                    ctx.lower_irq(src);
+                }
             }
             0x14 => self.clkdiv = merge_write(self.clkdiv, offset, width, value),
             0x20 => self.conf0 = merge_write(self.conf0, offset, width, value),

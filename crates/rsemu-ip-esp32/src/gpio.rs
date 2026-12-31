@@ -133,7 +133,14 @@ impl MmioPeripheral for Esp32C3Gpio {
                     ctx.raise_irq(src);
                 }
             }
-            0x4C => self.status &= !w,
+            0x4C => {
+                self.status &= !w;
+                if self.status == 0
+                    && let Some(src) = self.irq_source
+                {
+                    ctx.lower_irq(src);
+                }
+            }
             0x74..=0xC8 => {
                 let idx = ((reg - 0x74) / 4) as usize;
                 if let Some(slot) = self.pins.get_mut(idx) {

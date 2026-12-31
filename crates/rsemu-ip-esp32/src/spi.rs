@@ -140,8 +140,24 @@ impl MmioPeripheral for Esp32C3Spi {
             0x0C => self.clock = w,
             0x10 => self.user = w,
             0x1C => self.ms_dlen = w,
-            0x34 => self.int_ena = w,
-            0x38 => self.int_raw &= !w,
+            0x34 => {
+                self.int_ena = w;
+                if let Some(src) = self.irq_source {
+                    if (self.int_raw & self.int_ena) != 0 {
+                        ctx.raise_irq(src);
+                    } else {
+                        ctx.lower_irq(src);
+                    }
+                }
+            }
+            0x38 => {
+                self.int_raw &= !w;
+                if (self.int_raw & self.int_ena) == 0
+                    && let Some(src) = self.irq_source
+                {
+                    ctx.lower_irq(src);
+                }
+            }
             0x98..=0xD4 => {
                 let idx = ((reg - 0x98) / 4) as usize;
                 self.data_buf[idx] = merge_write(self.data_buf[idx], offset, width, value);
