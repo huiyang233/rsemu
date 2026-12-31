@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rsemu_core::{
-    FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, SpiSlave, StopReason, UartDevice, ms_to_ps,
+    FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, SpiSlave, UartDevice, ms_to_ps,
 };
 use rsemu_peripherals::PinMapping;
 use rsemu_peripherals::display::St7789;
@@ -307,11 +307,16 @@ fn parse_pin_spec(spec: &str) -> Result<(String, String, u8), String> {
     let pin = parts[1]
         .parse::<u8>()
         .map_err(|e| format!("pin parse: {e}"))?;
-    let port = parts[0]
-        .chars()
-        .last()
-        .map(|c| c.to_ascii_uppercase().to_string())
-        .unwrap_or_else(|| "A".to_string());
+    let port = if parts[0].eq_ignore_ascii_case("GPIO") {
+        // ESP32-C3 has a single GPIO peripheral whose listener emits port char `'0'`.
+        "0".to_string()
+    } else {
+        parts[0]
+            .chars()
+            .last()
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| "A".to_string())
+    };
     Ok((parts[0].to_string(), port, pin))
 }
 
@@ -470,8 +475,8 @@ fn main() -> Result<(), String> {
     let stop_reason = if let Some(ms) = args.run_ms {
         machine.run_for_ps(ms_to_ps(ms))?
     } else {
-        let _ = machine.run_insns(args.max_insns)?;
-        StopReason::BudgetReached
+        let (_insns, reason) = machine.run_insns_with_reason(args.max_insns)?;
+        reason
     };
 
     for (line, rising) in &args.exti {
