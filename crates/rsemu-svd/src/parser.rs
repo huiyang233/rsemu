@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rsemu_core::{PeripheralSpec, RegisterSpec};
+use rsemu_core::{InterruptSpec, PeripheralSpec, RegisterSpec};
 
 use crate::model::SvdDevice;
 use crate::xml::{
@@ -84,14 +84,31 @@ fn parse_peripheral(xml: &str, derived_from: Option<String>) -> Result<ParsedPer
         .map(|register_xml| parse_register(register_xml, base_address))
         .collect::<Result<Vec<_>, _>>()?;
 
+    let interrupts = collect_tag_blocks(xml, "interrupt")
+        .into_iter()
+        .map(parse_interrupt)
+        .collect::<Result<Vec<_>, _>>()?;
+
     Ok(ParsedPeripheral {
         spec: PeripheralSpec {
             name,
             base_address,
             registers,
+            interrupts,
         },
         derived_from,
     })
+}
+
+fn parse_interrupt(xml: &str) -> Result<InterruptSpec, String> {
+    let name = first_tag_text(xml, "name")
+        .ok_or_else(|| "interrupt missing <name>".to_string())?
+        .trim()
+        .to_string();
+    let value = parse_u32(
+        first_tag_text(xml, "value").ok_or_else(|| format!("interrupt {name} missing <value>"))?,
+    )?;
+    Ok(InterruptSpec { name, value })
 }
 
 fn parse_register(xml: &str, base_address: u64) -> Result<RegisterSpec, String> {
@@ -141,4 +158,42 @@ fn parse_attr(attrs: &str, key: &str) -> Option<String> {
     let tail = &attrs[start..];
     let end = tail.find('"')?;
     Some(tail[..end].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_peripheral_interrupts() {
+        let xml = r#"
+        <device>
+          <name>TestMCU</name>
+          <peripherals>
+            <peripheral>
+              <name>USART1</name>
+              <baseAddress>0x40011000</baseAddress>
+              <interrupt>
+                <name>USART1</name>
+                <value>37</value>
+              </interrupt>
+              <registers>
+                <register>
+                  <name>SR</name>
+                  <addressOffset>0x00</addressOffset>
+                  <size>32</size>
+                  <resetValue>0x00C0</resetValue>
+                </register>
+              </registers>
+            </peripheral>
+          </peripherals>
+        </device>
+        "#;
+        let device = parse_svd(xml).unwrap();
+        assert_eq!(device.peripherals.len(), 1);
+        let p = &device.peripherals[0];
+        assert_eq!(p.interrupts.len(), 1);
+        assert_eq!(p.interrupts[0].name, "USART1");
+        assert_eq!(p.interrupts[0].value, 37);
+    }
 }
