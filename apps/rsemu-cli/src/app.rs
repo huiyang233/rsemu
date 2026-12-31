@@ -142,7 +142,7 @@ fn run_with_cpu<C: CpuCore>(
     }
 
     if firmware_path.is_some() {
-        let base_emu_cycles_per_step = ((u64::from(target.systick_reload_divider) * 3) / 5).max(1);
+        let base_emu_cycles_per_step = u64::from(target.systick_reload_divider).max(1);
         let emu_cycles_per_step = (base_emu_cycles_per_step * (u64::from(cycle_scale))).max(1) as u32;
 
         info!(
@@ -287,7 +287,11 @@ fn run_with_cpu<C: CpuCore>(
                 break;
             }
 
-            match step_batch.step_cpu(&mut machine) {
+            let systick_cap = machine
+                .systick_steps_to_next_event()
+                .map(|s| s as usize)
+                .unwrap_or(usize::MAX);
+            match step_batch.step_cpu_capped(&mut machine, systick_cap) {
                 Ok(ran) => {
                     steps += ran as u64;
                     steps_since_stream = steps_since_stream.saturating_add(ran as u64);

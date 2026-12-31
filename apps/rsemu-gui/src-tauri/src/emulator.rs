@@ -31,7 +31,7 @@ impl WallClockSystickDriver {
 
         // Avoid giant bursts when the host thread is paused.
         let elapsed = elapsed.min(Duration::from_millis(200));
-        let ticks_per_sec = (core_clock_hz.max(1) as f64) / (systick_reload_divider.max(1) as f64);
+        let ticks_per_sec = core_clock_hz.max(1) as f64;
         self.carry += elapsed.as_secs_f64() * ticks_per_sec;
         let whole = self.carry.floor() as u64;
         self.carry -= whole as f64;

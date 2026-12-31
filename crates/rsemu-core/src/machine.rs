@@ -58,6 +58,9 @@ struct SystickState {
     pending_interrupts: u32,
     reload_divider: u32,
     scale_reload: bool,
+    /// Set by any write to CVR (write-clear). On next tick_many, reload CVR from RVR
+    /// without firing COUNTFLAG, matching ARM Cortex-M behaviour.
+    reload_pending: bool,
 }
 
 impl SystickState {
@@ -70,6 +73,7 @@ impl SystickState {
             pending_interrupts: 0,
             reload_divider: reload_divider.max(1),
             scale_reload: true,
+            reload_pending: false,
         }
     }
 
@@ -94,6 +98,17 @@ impl SystickState {
 
         let period = u64::from(self.effective_period().max(1));
         let mut remaining = ticks;
+
+        // After a write-clear of CVR the counter reloads from RVR on the first
+        // clock pulse without raising COUNTFLAG (ARM DDI0403 B3.3.2).
+        if self.reload_pending {
+            self.reload_pending = false;
+            self.cvr = (period.saturating_sub(1)).min(u64::from(u32::MAX)) as u32;
+            remaining = remaining.saturating_sub(1);
+            if remaining == 0 {
+                return;
+            }
+        }
 
         if self.cvr == 0 {
             self.countflag = true;
@@ -171,6 +186,7 @@ impl SystickState {
                 self.cvr = 0;
                 self.countflag = false;
                 self.pending_interrupts = 0;
+                self.reload_pending = true;
             }
             SystickReg::Calib => {}
         }
@@ -537,6 +553,24 @@ impl<C: CpuCore> Machine<C> {
 
     pub fn set_systick_reload_scaling(&mut self, enabled: bool) {
         self.systick.set_reload_scaling(enabled);
+    }
+
+    /// Returns the number of CPU steps until the SysTick COUNTFLAG next fires.
+    /// Returns None when SysTick is disabled or not step-driven (e.g. GUI wall-clock mode).
+    /// Use this to cap step batches so the firmware sees COUNTFLAG at the right moment.
+    pub fn systick_steps_to_next_event(&self) -> Option<u32> {
+        if !self.step_driven_systick || !self.systick.enabled() {
+            return None;
+        }
+        if self.systick.reload_pending {
+            // First pulse reloads CVR (no flag), then needs a full period before firing.
+            return Some(self.systick.effective_period().saturating_add(1));
+        }
+        if self.systick.cvr == 0 {
+            return Some(1);
+        }
+        // cvr counts down to 0; one more tick after reaching 0 fires the flag.
+        Some(self.systick.cvr.saturating_add(1))
     }
 
     /// Set an IRQ pending in NVIC. Safe to call from IrqCallback.

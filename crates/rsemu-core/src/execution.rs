@@ -53,6 +53,37 @@ impl StepBatchController {
             }
         }
     }
+
+    /// Like `step_cpu` but caps the batch at `cap` without affecting growth tracking.
+    /// When `cap >= self.current` this delegates to `step_cpu` unchanged.
+    /// When `cap < self.current` the batch is limited to `cap` and the controller's
+    /// internal batch-size / grow state is not updated, preserving it for the next
+    /// uncapped call.
+    pub fn step_cpu_capped<C: CpuCore>(&mut self, machine: &mut Machine<C>, cap: usize) -> Result<u32, String> {
+        if cap >= self.current {
+            return self.step_cpu(machine);
+        }
+        let mut batch = cap.max(1);
+        loop {
+            match machine.step_cpu(batch) {
+                Ok(ran) => return Ok(ran),
+                Err(err) => {
+                    let retryable = err.contains(": MAP")
+                        || err.contains(" MAP")
+                        || err.contains("EXCEPTION");
+                    if !retryable {
+                        return Err(err);
+                    }
+                    self.grow_success = 0;
+                    let lower = next_smaller_batch(batch);
+                    if lower == batch {
+                        return Err(err);
+                    }
+                    batch = lower;
+                }
+            }
+        }
+    }
 }
 
 fn normalize_batch(v: usize) -> usize {
