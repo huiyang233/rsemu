@@ -195,5 +195,6 @@
     }
   ],
   "intc_base": "0x500D6000",
-  "intc_ctrl_base": "0x20800000"
+  "intc_ctrl_base": "0x20800000",
+  "svd_file": "esp32/esp32p4.svd"
 }

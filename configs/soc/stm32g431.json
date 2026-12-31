@@ -25,6 +25,7 @@
     { "start": "0x40000000", "end": "0x40030000" },
     { "start": "0x48000000", "end": "0x48002000" }
   ],
+  "svd_file": "stm32g4/stm32g431.svd",
   "peripherals": [
     { "name": "TIM2",   "ip": "stm32.tim",      "base": "0x40000000", "size": "0x400", "irq": 28, "clock_domain": "pclk1" },
     { "name": "TIM3",   "ip": "stm32.tim",      "base": "0x40000400", "size": "0x400", "irq": 29, "clock_domain": "pclk1" },

@@ -321,6 +321,30 @@ def prune_overlaps(periphs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
+def stm32_svd_path(fam_key: str, chip_id: str) -> str | None:
+    """Map an STM32 chip ID (e.g. stm32f407vg, stm32f417ig) to its family SVD relative path."""
+    sub = chip_id[:9]  # e.g. stm32f103, stm32f407, stm32g431
+    aliases = {
+        "stm32f415": "stm32f405",
+        "stm32f417": "stm32f407",
+        "stm32f423": "stm32f413",
+        "stm32f437": "stm32f427",
+        "stm32f439": "stm32f429",
+        "stm32f479": "stm32f469",
+    }
+    stem = aliases.get(sub, sub)
+    known = {
+        "stm32f100", "stm32f101", "stm32f102", "stm32f103", "stm32f105", "stm32f107",
+        "stm32f401", "stm32f405", "stm32f407", "stm32f410", "stm32f411", "stm32f412",
+        "stm32f413", "stm32f427", "stm32f429", "stm32f446", "stm32f469",
+        "stm32g431", "stm32g441", "stm32g471", "stm32g473", "stm32g474", "stm32g483",
+        "stm32g484", "stm32g491", "stm32g4a1",
+    }
+    if stem in known:
+        return f"{fam_key}/{stem}.svd"
+    return None
+
+
 def generate_stm32_families(metapac_dir: Path) -> dict[str, int]:
     chips_dir = metapac_dir / "src" / "chips"
     counts = {"stm32f1": 0, "stm32f4": 0, "stm32g4": 0}
@@ -424,6 +448,9 @@ def generate_stm32_families(metapac_dir: Path) -> dict[str, int]:
                 "fallback_ranges": [{"start": "0x40000000", "end": "0x60000000"}],
                 "peripherals": periphs,
             }
+            svd_rel = stm32_svd_path(fam_key, chip_id)
+            if svd_rel is not None:
+                manifest["svd_file"] = svd_rel
             (out_dir / f"{chip_id}.json").write_text(
                 json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
             )
@@ -648,6 +675,8 @@ def generate_esp32_riscv(reg: Path, rom_sys_dir: Path) -> int:
             manifest["intc_base"] = hex_u64(intc_base)
         if intc_ctrl_base is not None:
             manifest["intc_ctrl_base"] = hex_u64(intc_ctrl_base)
+        if chip_id in {"esp32c2", "esp32c3", "esp32c6", "esp32h2", "esp32p4"}:
+            manifest["svd_file"] = f"esp32/{chip_id}.svd"
 
         text = json.dumps(manifest, indent=2) + "\n"
         (out_dir / f"{chip_id}.json").write_text(text, encoding="utf-8")

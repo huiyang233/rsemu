@@ -210,5 +210,6 @@
       "size": "0x1000"
     }
   ],
-  "intc_base": "0x600C2000"
+  "intc_base": "0x600C2000",
+  "svd_file": "esp32/esp32c2.svd"
 }

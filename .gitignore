@@ -38,10 +38,15 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# Tauri/Vite build
-apps/rsemu-gui/src-tauri/target/
-apps/rsemu-gui/dist/
-
 # Firmware test build outputs (reproducible via build.sh)
 firmware-tests/*/build/
+
+# Optional on-demand SVD downloads (use tools/fetch_svds.py).
+# Only the 5 representative core SVDs are tracked in Git.
+configs/svd/**/*.svd
+!configs/svd/stm32f1/stm32f103.svd
+!configs/svd/stm32f4/stm32f407.svd
+!configs/svd/stm32g4/stm32g431.svd
+!configs/svd/esp32/esp32c3.svd
+!configs/svd/esp32/esp32c6.svd
 

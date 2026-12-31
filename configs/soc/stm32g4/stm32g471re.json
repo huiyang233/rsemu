@@ -392,5 +392,6 @@
       "clock_domain": "pclk1",
       "irq": 47
     }
-  ]
+  ],
+  "svd_file": "stm32g4/stm32g471.svd"
 }

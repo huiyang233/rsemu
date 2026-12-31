@@ -365,7 +365,7 @@ fn main() -> Result<(), String> {
     let config = SocBuilder::load_config(&soc_path)?;
     let svd_xml = config.svd_file.as_ref().and_then(|file| {
         let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../svds")
+            .join("../../configs/svd")
             .join(file);
         std::fs::read_to_string(p).ok()
     });

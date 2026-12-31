@@ -227,5 +227,6 @@
       "base": "0x40022000",
       "size": "0x400"
     }
-  ]
+  ],
+  "svd_file": "stm32f1/stm32f102.svd"
 }
