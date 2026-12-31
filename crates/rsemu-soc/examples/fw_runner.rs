@@ -1,0 +1,552 @@
+//! Generic firmware verification runner for `rsemu-soc`.
+//!
+//! Loads raw `.bin` or ELF32 `.elf` firmware images via `rsemu_core::FirmwareLoader`,
+//! attaches optional UART/SPI/I2C/GPIO/ADC/display board peripherals, executes on
+//! `SimMachine`, and prints a structured report for automated verification.
+
+use std::collections::VecDeque;
+use std::env;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rsemu_core::{
+    FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, SpiSlave, StopReason, UartDevice, ms_to_ps,
+};
+use rsemu_peripherals::PinMapping;
+use rsemu_peripherals::display::St7789;
+use rsemu_peripherals::ssd1306::Ssd1306I2c;
+use rsemu_soc::schema::parse_u64_addr;
+use rsemu_soc::{BoardDevices, SocBuilder};
+
+struct CaptureUart {
+    tx: Arc<Mutex<Vec<u8>>>,
+    rx: Arc<Mutex<VecDeque<u8>>>,
+}
+
+impl UartDevice for CaptureUart {
+    fn on_tx(&mut self, byte: u8) {
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.push(byte);
+        }
+    }
+    fn poll_rx(&mut self) -> Option<u8> {
+        self.rx.lock().ok()?.pop_front()
+    }
+    fn reset(&mut self) {}
+}
+
+struct LoopbackSpi {
+    tx: Arc<Mutex<Vec<u8>>>,
+    xor_mask: u8,
+}
+
+impl SpiSlave for LoopbackSpi {
+    fn transfer(&mut self, mosi: u8) -> u8 {
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.push(mosi);
+        }
+        mosi ^ self.xor_mask
+    }
+    fn chip_select(&mut self, _active: bool) {}
+    fn reset(&mut self) {}
+}
+
+struct SharedSt7789 {
+    inner: Arc<Mutex<St7789>>,
+}
+
+impl SpiSlave for SharedSt7789 {
+    fn transfer(&mut self, mosi: u8) -> u8 {
+        if let Ok(mut d) = self.inner.lock() {
+            return d.transfer(mosi);
+        }
+        0
+    }
+    fn chip_select(&mut self, active: bool) {
+        if let Ok(mut d) = self.inner.lock() {
+            d.chip_select(active);
+        }
+    }
+    fn reset(&mut self) {
+        if let Ok(mut d) = self.inner.lock() {
+            d.reset();
+        }
+    }
+    fn poll_frame(&mut self) -> Option<FrameUpdate> {
+        self.inner.lock().ok()?.poll_frame()
+    }
+}
+
+struct SharedSt7789Pin {
+    inner: Arc<Mutex<St7789>>,
+}
+
+impl GpioListener for SharedSt7789Pin {
+    fn pin_changed(&mut self, port: char, pin: u8, high: bool) {
+        if let Ok(mut d) = self.inner.lock() {
+            d.pin_changed(port, pin, high);
+        }
+    }
+}
+
+struct SharedSsd1306 {
+    inner: Arc<Mutex<Ssd1306I2c>>,
+    writes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl I2cSlave for SharedSsd1306 {
+    fn address(&mut self, addr7: u8, read: bool) -> bool {
+        self.inner.lock().is_ok_and(|mut d| d.address(addr7, read))
+    }
+    fn write_byte(&mut self, data: u8) {
+        if let Ok(mut w) = self.writes.lock() {
+            w.push(data);
+        }
+        if let Ok(mut d) = self.inner.lock() {
+            d.write_byte(data);
+        }
+    }
+    fn read_byte(&mut self) -> u8 {
+        self.inner.lock().map_or(0, |mut d| d.read_byte())
+    }
+    fn stop(&mut self) {
+        if let Ok(mut d) = self.inner.lock() {
+            d.stop();
+        }
+    }
+    fn reset(&mut self) {
+        if let Ok(mut d) = self.inner.lock() {
+            d.reset();
+        }
+    }
+    fn poll_frame(&mut self) -> Option<FrameUpdate> {
+        self.inner.lock().ok()?.poll_frame()
+    }
+}
+
+struct CaptureGpio {
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl GpioListener for CaptureGpio {
+    fn pin_changed(&mut self, port: char, pin: u8, high: bool) {
+        if let Ok(mut log) = self.log.lock() {
+            log.push(format!("P{port}{pin}={}", if high { 1 } else { 0 }));
+        }
+    }
+}
+
+struct Args {
+    soc: String,
+    bin: String,
+    load_addr: Option<u64>,
+    run_ms: Option<u64>,
+    max_insns: u64,
+    uart: Option<String>,
+    uart_rx: Vec<u8>,
+    spi_loopback: Option<String>,
+    spi_xor: u8,
+    st7789_spi: Option<String>,
+    st7789_cs: String,
+    st7789_dc: String,
+    ssd1306_i2c: Option<String>,
+    ssd1306_addr: u8,
+    gpio_watch: Vec<String>,
+    gpio_in: Vec<(String, u8, bool)>,
+    adc_in: Vec<(String, u8, u16)>,
+    exti: Vec<(u8, bool)>,
+    dump_mem: Vec<(u64, usize)>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut it = env::args().skip(1);
+    let mut soc = None;
+    let mut bin = None;
+    let mut load_addr = None;
+    let mut run_ms = None;
+    let mut max_insns = 500_000u64;
+    let mut uart = None;
+    let mut uart_rx = Vec::new();
+    let mut spi_loopback = None;
+    let mut spi_xor = 0u8;
+    let mut st7789_spi = None;
+    let mut st7789_cs = "GPIOA:4".to_string();
+    let mut st7789_dc = "GPIOA:3".to_string();
+    let mut ssd1306_i2c = None;
+    let mut ssd1306_addr = 0x3Cu8;
+    let mut gpio_watch = Vec::new();
+    let mut gpio_in = Vec::new();
+    let mut adc_in = Vec::new();
+    let mut exti = Vec::new();
+    let mut dump_mem = Vec::new();
+
+    while let Some(flag) = it.next() {
+        let mut next = || it.next().ok_or_else(|| format!("missing value for {flag}"));
+        match flag.as_str() {
+            "--soc" => soc = Some(next()?),
+            "--bin" | "--fw" => bin = Some(next()?),
+            "--load-addr" => load_addr = Some(parse_u64_addr(&next()?)?),
+            "--run-ms" => {
+                run_ms = Some(next()?.parse::<u64>().map_err(|e| format!("run-ms: {e}"))?)
+            }
+            "--max-insns" => {
+                max_insns = next()?
+                    .parse::<u64>()
+                    .map_err(|e| format!("max-insns: {e}"))?
+            }
+            "--uart" => uart = Some(next()?),
+            "--uart-rx" => uart_rx.extend_from_slice(next()?.as_bytes()),
+            "--uart-rx-hex" => uart_rx.extend(parse_hex_bytes(&next()?)?),
+            "--spi-loopback" => spi_loopback = Some(next()?),
+            "--spi-xor" => spi_xor = parse_u64_addr(&next()?)? as u8,
+            "--st7789-spi" => st7789_spi = Some(next()?),
+            "--st7789-cs" => st7789_cs = next()?,
+            "--st7789-dc" => st7789_dc = next()?,
+            "--ssd1306-i2c" => ssd1306_i2c = Some(next()?),
+            "--ssd1306-addr" => ssd1306_addr = parse_u64_addr(&next()?)? as u8,
+            "--gpio-watch" => gpio_watch.push(next()?),
+            "--gpio-in" => {
+                let spec = next()?;
+                let parts: Vec<&str> = spec.split(':').collect();
+                if parts.len() != 3 {
+                    return Err(format!("invalid --gpio-in '{spec}', expected PORT:PIN:0|1"));
+                }
+                let pin = parts[1]
+                    .parse::<u8>()
+                    .map_err(|e| format!("gpio pin: {e}"))?;
+                let high = parts[2] == "1";
+                gpio_in.push((parts[0].to_string(), pin, high));
+            }
+            "--adc-in" => {
+                let spec = next()?;
+                let parts: Vec<&str> = spec.split(':').collect();
+                if parts.len() != 3 {
+                    return Err(format!("invalid --adc-in '{spec}', expected ADC:CH:VAL"));
+                }
+                let ch = parts[1].parse::<u8>().map_err(|e| format!("adc ch: {e}"))?;
+                let val = parts[2]
+                    .parse::<u16>()
+                    .map_err(|e| format!("adc val: {e}"))?;
+                adc_in.push((parts[0].to_string(), ch, val));
+            }
+            "--exti" => {
+                let spec = next()?;
+                let parts: Vec<&str> = spec.split(':').collect();
+                if parts.len() != 2 {
+                    return Err(format!(
+                        "invalid --exti '{spec}', expected LINE:rising|falling"
+                    ));
+                }
+                let line = parts[0]
+                    .parse::<u8>()
+                    .map_err(|e| format!("exti line: {e}"))?;
+                let rising = parts[1].eq_ignore_ascii_case("rising");
+                exti.push((line, rising));
+            }
+            "--dump-mem" => {
+                let spec = next()?;
+                let parts: Vec<&str> = spec.split(':').collect();
+                if parts.len() != 2 {
+                    return Err(format!("invalid --dump-mem '{spec}', expected ADDR:LEN"));
+                }
+                let addr = parse_u64_addr(parts[0])?;
+                let len = parts[1]
+                    .parse::<usize>()
+                    .map_err(|e| format!("dump len: {e}"))?;
+                dump_mem.push((addr, len));
+            }
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+    }
+
+    Ok(Args {
+        soc: soc.ok_or_else(|| "missing --soc".to_string())?,
+        bin: bin.ok_or_else(|| "missing --bin".to_string())?,
+        load_addr,
+        run_ms,
+        max_insns,
+        uart,
+        uart_rx,
+        spi_loopback,
+        spi_xor,
+        st7789_spi,
+        st7789_cs,
+        st7789_dc,
+        ssd1306_i2c,
+        ssd1306_addr,
+        gpio_watch,
+        gpio_in,
+        adc_in,
+        exti,
+        dump_mem,
+    })
+}
+
+fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
+    let clean: String = s
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .collect();
+    if !clean.len().is_multiple_of(2) {
+        return Err(format!("odd-length hex string '{s}'"));
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        let byte = u8::from_str_radix(&clean[i..i + 2], 16)
+            .map_err(|e| format!("invalid hex byte '{}': {e}", &clean[i..i + 2]))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn parse_pin_spec(spec: &str) -> Result<(String, String, u8), String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() != 2 {
+        return Err(format!("invalid pin spec '{spec}', expected PERIPH:PIN"));
+    }
+    let pin = parts[1]
+        .parse::<u8>()
+        .map_err(|e| format!("pin parse: {e}"))?;
+    let port = parts[0]
+        .chars()
+        .last()
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "A".to_string());
+    Ok((parts[0].to_string(), port, pin))
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn main() -> Result<(), String> {
+    let args = parse_args()?;
+    let soc_path = if Path::new(&args.soc).exists() {
+        Path::new(&args.soc).to_path_buf()
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../configs/soc")
+            .join(format!("{}.json", args.soc))
+    };
+    let config = SocBuilder::load_config(&soc_path)?;
+    let svd_xml = config.svd_file.as_ref().and_then(|file| {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../svds")
+            .join(file);
+        std::fs::read_to_string(p).ok()
+    });
+
+    let mut devices = BoardDevices::default();
+    let uart_tx = Arc::new(Mutex::new(Vec::<u8>::new()));
+    if let Some(name) = &args.uart {
+        devices.uarts.insert(
+            name.clone(),
+            Box::new(CaptureUart {
+                tx: uart_tx.clone(),
+                rx: Arc::new(Mutex::new(VecDeque::from(args.uart_rx.clone()))),
+            }),
+        );
+    }
+
+    let spi_tx = Arc::new(Mutex::new(Vec::<u8>::new()));
+    if let Some(name) = &args.spi_loopback {
+        devices.spi_slaves.insert(
+            name.clone(),
+            Box::new(LoopbackSpi {
+                tx: spi_tx.clone(),
+                xor_mask: args.spi_xor,
+            }),
+        );
+    }
+
+    let mut st7789_ref: Option<Arc<Mutex<St7789>>> = None;
+    if let Some(name) = &args.st7789_spi {
+        let (cs_periph, cs_port, cs_pin) = parse_pin_spec(&args.st7789_cs)?;
+        let (dc_periph, dc_port, dc_pin) = parse_pin_spec(&args.st7789_dc)?;
+        let disp = Arc::new(Mutex::new(St7789::new(
+            240,
+            320,
+            0,
+            PinMapping {
+                port: cs_port,
+                pin: cs_pin,
+            },
+            PinMapping {
+                port: dc_port,
+                pin: dc_pin,
+            },
+            None,
+            String::new(),
+            false,
+            true,
+        )));
+        devices.spi_slaves.insert(
+            name.clone(),
+            Box::new(SharedSt7789 {
+                inner: disp.clone(),
+            }),
+        );
+        devices.gpio_listeners.entry(cs_periph).or_default().push((
+            Some(cs_pin),
+            Box::new(SharedSt7789Pin {
+                inner: disp.clone(),
+            }),
+        ));
+        devices.gpio_listeners.entry(dc_periph).or_default().push((
+            Some(dc_pin),
+            Box::new(SharedSt7789Pin {
+                inner: disp.clone(),
+            }),
+        ));
+        st7789_ref = Some(disp);
+    }
+
+    let mut ssd1306_ref: Option<Arc<Mutex<Ssd1306I2c>>> = None;
+    let i2c_writes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    if let Some(name) = &args.ssd1306_i2c {
+        let disp = Arc::new(Mutex::new(Ssd1306I2c::new(
+            128,
+            64,
+            name.clone(),
+            args.ssd1306_addr,
+        )));
+        devices.i2c_slaves.insert(
+            name.clone(),
+            Box::new(SharedSsd1306 {
+                inner: disp.clone(),
+                writes: i2c_writes.clone(),
+            }),
+        );
+        ssd1306_ref = Some(disp);
+    }
+
+    let gpio_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    for port in &args.gpio_watch {
+        devices
+            .gpio_listeners
+            .entry(port.clone())
+            .or_default()
+            .push((
+                None,
+                Box::new(CaptureGpio {
+                    log: gpio_log.clone(),
+                }),
+            ));
+    }
+
+    let (mut machine, handles) = SocBuilder::build(&config, svd_xml.as_deref(), devices)?;
+
+    let default_load = args
+        .load_addr
+        .unwrap_or(parse_u64_addr(&config.entry_addr)?);
+    let image = FirmwareLoader::load_file(&args.bin, default_load)?;
+    for seg in image.segments() {
+        machine
+            .address_space_mut()
+            .load_bytes(seg.load_address, &seg.bytes)?;
+    }
+
+    for (port, pin, high) in &args.gpio_in {
+        if let Some(h) = handles.stm32_gpio_inputs.get(port) {
+            h.set_pin(*pin, *high);
+        }
+        if let Some(h) = handles.esp32_gpio_inputs.get(port) {
+            h.set_pin(*pin, *high);
+        }
+    }
+    for (adc, ch, val) in &args.adc_in {
+        if let Some(h) = handles.stm32_adc_inputs.get(adc) {
+            h.set_channel(*ch, *val);
+        }
+    }
+
+    machine.reset()?;
+
+    // Run either by virtual time or by instruction budget.
+    let stop_reason = if let Some(ms) = args.run_ms {
+        machine.run_for_ps(ms_to_ps(ms))?
+    } else {
+        let _ = machine.run_insns(args.max_insns)?;
+        StopReason::BudgetReached
+    };
+
+    for (line, rising) in &args.exti {
+        for h in handles.stm32_exti.values() {
+            if let Some(irq) = h.trigger_edge(*line, *rising) {
+                machine.intc_mut().raise_irq(irq);
+            }
+        }
+        let _ = machine.step_quantum(4_096)?;
+    }
+
+    let tx_bytes = uart_tx.lock().map(|v| v.clone()).unwrap_or_default();
+    let spi_bytes = spi_tx.lock().map(|v| v.clone()).unwrap_or_default();
+    let i2c_bytes = i2c_writes.lock().map(|v| v.clone()).unwrap_or_default();
+    let gpios = gpio_log.lock().map(|v| v.clone()).unwrap_or_default();
+
+    println!("soc={}", config.id);
+    println!("stop_reason={stop_reason:?}");
+    println!("insns={}", machine.total_insns());
+    println!("virtual_time_us={}", machine.now_ps() / 1_000_000);
+    println!("cpu_hz={}", machine.clocks().hz(&config.cpu_clock_domain));
+    println!("pc=0x{:08x}", machine.pc());
+    println!("sp=0x{:08x}", machine.sp());
+    for i in 0..4u32 {
+        if let Ok(v) = machine.read_reg(i) {
+            println!("r{i}=0x{v:08x}");
+        }
+    }
+    if config.arch == rsemu_soc::SocArchConfig::Riscv32 {
+        for i in 10..14u32 {
+            if let Ok(v) = machine.read_reg(i) {
+                println!("a{}=0x{v:08x}", i - 10);
+            }
+        }
+    }
+    println!("uart_tx_len={}", tx_bytes.len());
+    println!(
+        "uart_tx_utf8={}",
+        String::from_utf8_lossy(&tx_bytes).escape_debug()
+    );
+    println!("uart_tx_hex={}", to_hex(&tx_bytes));
+    println!("spi_tx_len={}", spi_bytes.len());
+    println!("spi_tx_hex={}", to_hex(&spi_bytes));
+    println!("i2c_tx_len={}", i2c_bytes.len());
+    println!("i2c_tx_hex={}", to_hex(&i2c_bytes));
+    println!("gpio_changes={}", gpios.join(","));
+
+    if let Some(disp) = st7789_ref
+        && let Ok(mut d) = disp.lock()
+    {
+        let pixels_written = d.pixels_written();
+        let nonzero = d.nonzero_pixels();
+        let frame_ready = d.latest_frame().is_some();
+        println!("st7789_pixels_written={pixels_written}");
+        println!("st7789_nonzero_pixels={nonzero}");
+        println!("st7789_frame_ready={frame_ready}");
+    }
+    if let Some(disp) = ssd1306_ref
+        && let Ok(mut d) = disp.lock()
+    {
+        let bytes_written = d.data_bytes_written();
+        let nonzero = d.nonzero_bytes();
+        let frame_ready = d.latest_frame().is_some();
+        println!("ssd1306_bytes_written={bytes_written}");
+        println!("ssd1306_nonzero_bytes={nonzero}");
+        println!("ssd1306_frame_ready={frame_ready}");
+    }
+
+    for (addr, len) in &args.dump_mem {
+        let mut buf = vec![0u8; *len];
+        match machine.read_mem(*addr, &mut buf) {
+            Ok(()) => println!("mem_0x{addr:08x}={}", to_hex(&buf)),
+            Err(e) => println!("mem_0x{addr:08x}=ERR:{e}"),
+        }
+    }
+
+    Ok(())
+}

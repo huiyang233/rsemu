@@ -1,0 +1,38 @@
+{
+  "id": "esp32c3",
+  "name": "ESP32-C3",
+  "arch": "riscv32",
+  "cpu_profile": "rv32imc",
+  "intc": "esp32c3_int_matrix",
+  "entry_addr": "0x40380000",
+  "cpu_clock_domain": "cpu",
+  "default_clocks": {
+    "cpu": 160000000,
+    "apb": 80000000,
+    "xtal": 40000000
+  },
+  "memory_regions": [
+    { "name": "drom", "start": "0x3C000000", "size": "0x00400000", "writable": false, "executable": false },
+    { "name": "dram", "start": "0x3FC80000", "size": "0x00060000", "writable": true,  "executable": false },
+    { "name": "iram", "start": "0x4037C000", "size": "0x00064000", "writable": true,  "executable": true  },
+    { "name": "irom", "start": "0x42000000", "size": "0x00400000", "writable": false, "executable": true  }
+  ],
+  "aliases": [],
+  "bitbands": [],
+  "fallback_ranges": [
+    { "start": "0x60000000", "end": "0x600D0000" }
+  ],
+  "peripherals": [
+    { "name": "UART0",    "ip": "esp32c3.uart",     "base": "0x60000000", "size": "0x1000", "irq": 21, "clock_domain": "apb" },
+    { "name": "GPIO",     "ip": "esp32c3.gpio",     "base": "0x60004000", "size": "0x1000", "irq": 16 },
+    { "name": "RTC_CNTL", "ip": "esp32c3.rtc_cntl", "base": "0x60008000", "size": "0x0800" },
+    { "name": "EFUSE",    "ip": "esp32c3.efuse",    "base": "0x60008800", "size": "0x0800" },
+    { "name": "UART1",    "ip": "esp32c3.uart",     "base": "0x60010000", "size": "0x1000", "irq": 22, "clock_domain": "apb" },
+    { "name": "I2C0",     "ip": "esp32c3.i2c",      "base": "0x60013000", "size": "0x1000", "irq": 29 },
+    { "name": "TIMG0",    "ip": "esp32c3.timg",     "base": "0x6001F000", "size": "0x1000", "irq": 32, "clock_domain": "apb" },
+    { "name": "TIMG1",    "ip": "esp32c3.timg",     "base": "0x60020000", "size": "0x1000", "irq": 34, "clock_domain": "apb" },
+    { "name": "SYSTIMER", "ip": "esp32c3.systimer", "base": "0x60023000", "size": "0x1000", "irqs": [37, 38, 39] },
+    { "name": "SPI2",     "ip": "esp32c3.spi",      "base": "0x60024000", "size": "0x1000", "irq": 19, "clock_domain": "apb" },
+    { "name": "SYSTEM",   "ip": "esp32c3.system",   "base": "0x600C0000", "size": "0x1000" }
+  ]
+}

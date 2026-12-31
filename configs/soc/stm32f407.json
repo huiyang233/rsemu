@@ -1,0 +1,59 @@
+{
+  "id": "stm32f407",
+  "name": "STM32F407",
+  "arch": "arm_m",
+  "cpu_profile": "cortex_m4",
+  "intc": "arm_nvic",
+  "entry_addr": "0x08000000",
+  "cpu_clock_domain": "cpu",
+  "default_clocks": {
+    "sysclk": 16000000,
+    "cpu": 16000000,
+    "hclk": 16000000,
+    "pclk1": 16000000,
+    "pclk2": 16000000
+  },
+  "memory_regions": [
+    { "name": "flash", "start": "0x08000000", "size": "0x00100000", "writable": false, "executable": true },
+    { "name": "ccm",   "start": "0x10000000", "size": "0x00010000", "writable": true,  "executable": false },
+    { "name": "sram",  "start": "0x20000000", "size": "0x00020000", "writable": true,  "executable": true }
+  ],
+  "aliases": [
+    { "alias_start": "0x00000000", "size": "0x00100000", "target_start": "0x08000000" }
+  ],
+  "bitbands": [
+    { "alias_start": "0x42000000", "alias_end": "0x44000000", "target_base": "0x40000000" }
+  ],
+  "fallback_ranges": [
+    { "start": "0x40000000", "end": "0x40030000" }
+  ],
+  "svd_file": "stm32f407.svd",
+  "peripherals": [
+    { "name": "TIM2",   "ip": "stm32.tim",      "base": "0x40000000", "size": "0x400", "irq": 28, "clock_domain": "pclk1" },
+    { "name": "TIM3",   "ip": "stm32.tim",      "base": "0x40000400", "size": "0x400", "irq": 29, "clock_domain": "pclk1" },
+    { "name": "TIM4",   "ip": "stm32.tim",      "base": "0x40000800", "size": "0x400", "irq": 30, "clock_domain": "pclk1" },
+    { "name": "TIM5",   "ip": "stm32.tim",      "base": "0x40000C00", "size": "0x400", "irq": 50, "clock_domain": "pclk1" },
+    { "name": "SPI2",   "ip": "stm32.spi.v1",   "base": "0x40003800", "size": "0x400", "irq": 36, "clock_domain": "pclk1" },
+    { "name": "SPI3",   "ip": "stm32.spi.v1",   "base": "0x40003C00", "size": "0x400", "irq": 51, "clock_domain": "pclk1" },
+    { "name": "USART2", "ip": "stm32.usart.v1", "base": "0x40004400", "size": "0x400", "irq": 38, "clock_domain": "pclk1" },
+    { "name": "USART3", "ip": "stm32.usart.v1", "base": "0x40004800", "size": "0x400", "irq": 39, "clock_domain": "pclk1" },
+    { "name": "I2C1",   "ip": "stm32.i2c.v1",   "base": "0x40005400", "size": "0x400", "irq": 31, "clock_domain": "pclk1" },
+    { "name": "I2C2",   "ip": "stm32.i2c.v1",   "base": "0x40005800", "size": "0x400", "irq": 33, "clock_domain": "pclk1" },
+    { "name": "PWR",    "ip": "stm32.pwr",      "base": "0x40007000", "size": "0x400" },
+    { "name": "TIM1",   "ip": "stm32.tim",      "base": "0x40010000", "size": "0x400", "irq": 25, "clock_domain": "pclk2" },
+    { "name": "USART1", "ip": "stm32.usart.v1", "base": "0x40011000", "size": "0x400", "irq": 37, "clock_domain": "pclk2" },
+    { "name": "ADC1",   "ip": "stm32.adc",      "base": "0x40012000", "size": "0x100", "irq": 18, "clock_domain": "pclk2" },
+    { "name": "SPI1",   "ip": "stm32.spi.v1",   "base": "0x40013000", "size": "0x400", "irq": 35, "clock_domain": "pclk2" },
+    { "name": "EXTI",   "ip": "stm32.exti",     "base": "0x40013C00", "size": "0x400" },
+    { "name": "GPIOA",  "ip": "stm32.gpio.v2",  "base": "0x40020000", "size": "0x400", "params": { "port": "A" } },
+    { "name": "GPIOB",  "ip": "stm32.gpio.v2",  "base": "0x40020400", "size": "0x400", "params": { "port": "B" } },
+    { "name": "GPIOC",  "ip": "stm32.gpio.v2",  "base": "0x40020800", "size": "0x400", "params": { "port": "C" } },
+    { "name": "GPIOD",  "ip": "stm32.gpio.v2",  "base": "0x40020C00", "size": "0x400", "params": { "port": "D" } },
+    { "name": "GPIOE",  "ip": "stm32.gpio.v2",  "base": "0x40021000", "size": "0x400", "params": { "port": "E" } },
+    { "name": "GPIOF",  "ip": "stm32.gpio.v2",  "base": "0x40021400", "size": "0x400", "params": { "port": "F" } },
+    { "name": "RCC",    "ip": "stm32.rcc.f4",   "base": "0x40023800", "size": "0x400", "params": { "hsi_hz": "16000000", "hse_hz": "8000000" } },
+    { "name": "FLASH",  "ip": "stm32.flash",    "base": "0x40023C00", "size": "0x400" },
+    { "name": "DMA1",   "ip": "stm32.dma.v2",   "base": "0x40026000", "size": "0x400", "irqs": [11, 12, 13, 14, 15, 16, 17, 47], "clock_domain": "hclk" },
+    { "name": "DMA2",   "ip": "stm32.dma.v2",   "base": "0x40026400", "size": "0x400", "irqs": [56, 57, 58, 59, 60, 68, 69, 70], "clock_domain": "hclk" }
+  ]
+}
