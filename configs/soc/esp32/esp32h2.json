@@ -1,0 +1,215 @@
+{
+  "id": "esp32h2",
+  "name": "ESP32-H2",
+  "arch": "riscv32",
+  "cpu_profile": "rv32imac",
+  "intc": "esp32_plic",
+  "entry_addr": "0x40800000",
+  "cpu_clock_domain": "cpu",
+  "default_clocks": {
+    "cpu": 96000000,
+    "apb": 32000000,
+    "xtal": 32000000,
+    "systimer": 16000000
+  },
+  "memory_regions": [
+    {
+      "name": "IROM_MASK",
+      "start": "0x40000000",
+      "size": "0x20000",
+      "writable": false,
+      "executable": true
+    },
+    {
+      "name": "RAM",
+      "start": "0x40800000",
+      "size": "0x50000",
+      "writable": true,
+      "executable": true
+    },
+    {
+      "name": "ROM",
+      "start": "0x42000000",
+      "size": "0x400000",
+      "writable": false,
+      "executable": true
+    },
+    {
+      "name": "RTC_FAST",
+      "start": "0x50000000",
+      "size": "0x4000",
+      "writable": true,
+      "executable": true
+    }
+  ],
+  "fallback_ranges": [
+    {
+      "start": "0x60000000",
+      "end": "0x60100000"
+    }
+  ],
+  "rom_stubs": [
+    {
+      "addr": "0x400008ac",
+      "kind": "divsi3"
+    },
+    {
+      "addr": "0x4000092c",
+      "kind": "modsi3"
+    },
+    {
+      "addr": "0x40000998",
+      "kind": "udivdi3"
+    },
+    {
+      "addr": "0x4000099c",
+      "kind": "udivmoddi4"
+    },
+    {
+      "addr": "0x400009a0",
+      "kind": "udivsi3"
+    },
+    {
+      "addr": "0x400009a8",
+      "kind": "umoddi3"
+    },
+    {
+      "addr": "0x400009ac",
+      "kind": "umodsi3"
+    },
+    {
+      "addr": "0x40000040",
+      "kind": "delay_us"
+    },
+    {
+      "addr": "0x40000048",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400004ac",
+      "kind": "memcmp"
+    },
+    {
+      "addr": "0x400004a4",
+      "kind": "memcpy"
+    },
+    {
+      "addr": "0x400004a8",
+      "kind": "memmove"
+    },
+    {
+      "addr": "0x400004a0",
+      "kind": "memset"
+    },
+    {
+      "addr": "0x40000018",
+      "kind": "reset_reason"
+    }
+  ],
+  "peripherals": [
+    {
+      "name": "UART0",
+      "ip": "esp32c3.uart",
+      "base": "0x60000000",
+      "size": "0x400",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "UART1",
+      "ip": "esp32c3.uart",
+      "base": "0x60001000",
+      "size": "0x400",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "I2C0",
+      "ip": "esp32c3.i2c",
+      "base": "0x60004000",
+      "size": "0x1000",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "TIMG0",
+      "ip": "esp32c3.timg",
+      "base": "0x60009000",
+      "size": "0x1000",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "TIMG1",
+      "ip": "esp32c3.timg",
+      "base": "0x6000A000",
+      "size": "0x1000",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "SYSTIMER",
+      "ip": "esp32c3.systimer",
+      "base": "0x6000B000",
+      "size": "0x1000",
+      "irqs": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "name": "SPI2",
+      "ip": "esp32c3.spi",
+      "base": "0x60081000",
+      "size": "0x1000",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "GPIO",
+      "ip": "esp32c3.gpio",
+      "base": "0x60091000",
+      "size": "0x800"
+    },
+    {
+      "name": "PCR",
+      "ip": "esp32.pcr",
+      "base": "0x60096000",
+      "size": "0x1000",
+      "params": {
+        "sysclk_offset": "0x10c",
+        "xtal_mhz": "32"
+      }
+    },
+    {
+      "name": "I2C_ANA_MST",
+      "ip": "esp32.i2c_ana_mst",
+      "base": "0x600AD800",
+      "size": "0x100"
+    },
+    {
+      "name": "PMU",
+      "ip": "esp32.pmu",
+      "base": "0x600B0000",
+      "size": "0x800"
+    },
+    {
+      "name": "EFUSE",
+      "ip": "esp32c3.efuse",
+      "base": "0x600B0800",
+      "size": "0x400"
+    },
+    {
+      "name": "LP_TIMER",
+      "ip": "esp32.lp_timer",
+      "base": "0x600B0C00",
+      "size": "0x400",
+      "params": {
+        "freq_hz": "136000"
+      }
+    },
+    {
+      "name": "LP_WDT",
+      "ip": "esp32.lp_wdt",
+      "base": "0x600B1C00",
+      "size": "0x400"
+    }
+  ],
+  "intc_base": "0x60010000",
+  "intc_ctrl_base": "0x20001000"
+}

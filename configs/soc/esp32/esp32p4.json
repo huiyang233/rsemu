@@ -1,0 +1,199 @@
+{
+  "id": "esp32p4",
+  "name": "ESP32-P4",
+  "arch": "riscv32",
+  "cpu_profile": "rv32imac",
+  "intc": "esp32_clic",
+  "entry_addr": "0x4FF00000",
+  "cpu_clock_domain": "cpu",
+  "default_clocks": {
+    "cpu": 360000000,
+    "apb": 80000000,
+    "xtal": 40000000,
+    "systimer": 16000000
+  },
+  "memory_regions": [
+    {
+      "name": "ROM",
+      "start": "0x40000000",
+      "size": "0x400000",
+      "writable": false,
+      "executable": true
+    },
+    {
+      "name": "IROM_MASK",
+      "start": "0x4FC00000",
+      "size": "0x40000",
+      "writable": false,
+      "executable": true
+    },
+    {
+      "name": "RAM",
+      "start": "0x4FF00000",
+      "size": "0xC0000",
+      "writable": true,
+      "executable": true
+    },
+    {
+      "name": "RTC_FAST",
+      "start": "0x50108000",
+      "size": "0x8000",
+      "writable": true,
+      "executable": true
+    }
+  ],
+  "fallback_ranges": [
+    {
+      "start": "0x50000000",
+      "end": "0x50200000"
+    }
+  ],
+  "rom_stubs": [
+    {
+      "addr": "0x4fc00784",
+      "kind": "divsi3"
+    },
+    {
+      "addr": "0x4fc007e4",
+      "kind": "modsi3"
+    },
+    {
+      "addr": "0x4fc00838",
+      "kind": "udivdi3"
+    },
+    {
+      "addr": "0x4fc0083c",
+      "kind": "udivmoddi4"
+    },
+    {
+      "addr": "0x4fc00840",
+      "kind": "udivsi3"
+    },
+    {
+      "addr": "0x4fc00848",
+      "kind": "umoddi3"
+    },
+    {
+      "addr": "0x4fc0084c",
+      "kind": "umodsi3"
+    },
+    {
+      "addr": "0x4fc0003c",
+      "kind": "delay_us"
+    },
+    {
+      "addr": "0x4fc00044",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4fc00274",
+      "kind": "memcmp"
+    },
+    {
+      "addr": "0x4fc0026c",
+      "kind": "memcpy"
+    },
+    {
+      "addr": "0x4fc00270",
+      "kind": "memmove"
+    },
+    {
+      "addr": "0x4fc00268",
+      "kind": "memset"
+    },
+    {
+      "addr": "0x4fc00018",
+      "kind": "reset_reason"
+    }
+  ],
+  "peripherals": [
+    {
+      "name": "TIMG0",
+      "ip": "esp32c3.timg",
+      "base": "0x500C2000",
+      "size": "0x1000",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "TIMG1",
+      "ip": "esp32c3.timg",
+      "base": "0x500C3000",
+      "size": "0x1000",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "I2C0",
+      "ip": "esp32c3.i2c",
+      "base": "0x500C4000",
+      "size": "0x1000",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "UART0",
+      "ip": "esp32c3.uart",
+      "base": "0x500CA000",
+      "size": "0x400",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "UART1",
+      "ip": "esp32c3.uart",
+      "base": "0x500CB000",
+      "size": "0x400",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "SPI2",
+      "ip": "esp32c3.spi",
+      "base": "0x500D0000",
+      "size": "0x1000",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "GPIO",
+      "ip": "esp32c3.gpio",
+      "base": "0x500E0000",
+      "size": "0x800"
+    },
+    {
+      "name": "SYSTIMER",
+      "ip": "esp32c3.systimer",
+      "base": "0x500E2000",
+      "size": "0x1000",
+      "irqs": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "name": "LP_TIMER",
+      "ip": "esp32.lp_timer",
+      "base": "0x50112000",
+      "size": "0x400",
+      "params": {
+        "freq_hz": "136000"
+      }
+    },
+    {
+      "name": "PMU",
+      "ip": "esp32.pmu",
+      "base": "0x50115000",
+      "size": "0x800"
+    },
+    {
+      "name": "LP_WDT",
+      "ip": "esp32.lp_wdt",
+      "base": "0x50116000",
+      "size": "0x400"
+    },
+    {
+      "name": "EFUSE",
+      "ip": "esp32c3.efuse",
+      "base": "0x5012D000",
+      "size": "0x800"
+    }
+  ],
+  "intc_base": "0x500D6000",
+  "intc_ctrl_base": "0x20800000"
+}

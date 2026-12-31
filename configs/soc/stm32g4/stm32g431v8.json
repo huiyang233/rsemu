@@ -1,0 +1,364 @@
+{
+  "id": "stm32g431v8",
+  "name": "STM32G431V8",
+  "arch": "arm_m",
+  "cpu_profile": "cortex_m4",
+  "intc": "arm_nvic",
+  "entry_addr": "0x08000000",
+  "cpu_clock_domain": "cpu",
+  "default_clocks": {
+    "cpu": 16000000,
+    "hclk": 16000000,
+    "sysclk": 16000000,
+    "pclk1": 16000000,
+    "pclk2": 16000000
+  },
+  "memory_regions": [
+    {
+      "name": "BANK_1",
+      "start": "0x08000000",
+      "size": "0x10000",
+      "writable": false,
+      "executable": true
+    },
+    {
+      "name": "CCMRAM_ICODE",
+      "start": "0x10000000",
+      "size": "0x2800",
+      "writable": true,
+      "executable": true
+    },
+    {
+      "name": "SRAM1",
+      "start": "0x20000000",
+      "size": "0x8000",
+      "writable": true,
+      "executable": true
+    }
+  ],
+  "aliases": [
+    {
+      "alias_start": "0x00000000",
+      "size": "0x10000",
+      "target_start": "0x08000000"
+    }
+  ],
+  "bitbands": [],
+  "fallback_ranges": [
+    {
+      "start": "0x40000000",
+      "end": "0x60000000"
+    }
+  ],
+  "peripherals": [
+    {
+      "name": "TIM2",
+      "ip": "stm32.tim",
+      "base": "0x40000000",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 28
+    },
+    {
+      "name": "TIM3",
+      "ip": "stm32.tim",
+      "base": "0x40000400",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 29
+    },
+    {
+      "name": "TIM4",
+      "ip": "stm32.tim",
+      "base": "0x40000800",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 30
+    },
+    {
+      "name": "TIM6",
+      "ip": "stm32.tim",
+      "base": "0x40001000",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 54
+    },
+    {
+      "name": "TIM7",
+      "ip": "stm32.tim",
+      "base": "0x40001400",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 55
+    },
+    {
+      "name": "SPI2",
+      "ip": "stm32.spi.v2",
+      "base": "0x40003800",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 36
+    },
+    {
+      "name": "SPI3",
+      "ip": "stm32.spi.v2",
+      "base": "0x40003C00",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 51
+    },
+    {
+      "name": "USART2",
+      "ip": "stm32.usart.v2",
+      "base": "0x40004400",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 38
+    },
+    {
+      "name": "USART3",
+      "ip": "stm32.usart.v2",
+      "base": "0x40004800",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 39
+    },
+    {
+      "name": "UART4",
+      "ip": "stm32.usart.v2",
+      "base": "0x40004C00",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 52
+    },
+    {
+      "name": "I2C1",
+      "ip": "stm32.i2c.v2",
+      "base": "0x40005400",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 31
+    },
+    {
+      "name": "I2C2",
+      "ip": "stm32.i2c.v2",
+      "base": "0x40005800",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 33
+    },
+    {
+      "name": "PWR",
+      "ip": "stm32.pwr",
+      "base": "0x40007000",
+      "size": "0x400",
+      "params": {
+        "csr_offset": "0x14"
+      }
+    },
+    {
+      "name": "I2C3",
+      "ip": "stm32.i2c.v2",
+      "base": "0x40007800",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 92
+    },
+    {
+      "name": "LPUART1",
+      "ip": "stm32.usart.v2",
+      "base": "0x40008000",
+      "size": "0x400",
+      "clock_domain": "pclk1",
+      "irq": 91
+    },
+    {
+      "name": "EXTI",
+      "ip": "stm32.exti",
+      "base": "0x40010400",
+      "size": "0x400"
+    },
+    {
+      "name": "TIM1",
+      "ip": "stm32.tim",
+      "base": "0x40012C00",
+      "size": "0x400",
+      "clock_domain": "pclk2",
+      "irq": 25
+    },
+    {
+      "name": "SPI1",
+      "ip": "stm32.spi.v2",
+      "base": "0x40013000",
+      "size": "0x400",
+      "clock_domain": "pclk2",
+      "irq": 35
+    },
+    {
+      "name": "TIM8",
+      "ip": "stm32.tim",
+      "base": "0x40013400",
+      "size": "0x400",
+      "clock_domain": "pclk2",
+      "irq": 44
+    },
+    {
+      "name": "USART1",
+      "ip": "stm32.usart.v2",
+      "base": "0x40013800",
+      "size": "0x400",
+      "clock_domain": "pclk2",
+      "irq": 37
+    },
+    {
+      "name": "TIM15",
+      "ip": "stm32.tim",
+      "base": "0x40014000",
+      "size": "0x400",
+      "clock_domain": "pclk2"
+    },
+    {
+      "name": "TIM16",
+      "ip": "stm32.tim",
+      "base": "0x40014400",
+      "size": "0x400",
+      "clock_domain": "pclk2",
+      "irq": 25
+    },
+    {
+      "name": "TIM17",
+      "ip": "stm32.tim",
+      "base": "0x40014800",
+      "size": "0x400",
+      "clock_domain": "pclk2"
+    },
+    {
+      "name": "DMA1",
+      "ip": "stm32.dma.v1",
+      "base": "0x40020000",
+      "size": "0x400",
+      "clock_domain": "hclk",
+      "irqs": [
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        null
+      ]
+    },
+    {
+      "name": "DMA2",
+      "ip": "stm32.dma.v1",
+      "base": "0x40020400",
+      "size": "0x400",
+      "clock_domain": "hclk",
+      "irqs": [
+        56,
+        57,
+        58,
+        59,
+        60,
+        97,
+        null
+      ]
+    },
+    {
+      "name": "RCC",
+      "ip": "stm32.rcc.g4",
+      "base": "0x40021000",
+      "size": "0x400",
+      "clock_domain": "hclk",
+      "params": {
+        "hsi_hz": "16000000",
+        "hse_hz": "8000000"
+      }
+    },
+    {
+      "name": "FLASH",
+      "ip": "stm32.flash",
+      "base": "0x40022000",
+      "size": "0x400"
+    },
+    {
+      "name": "GPIOA",
+      "ip": "stm32.gpio.v2",
+      "base": "0x48000000",
+      "size": "0x400",
+      "params": {
+        "port": "A"
+      }
+    },
+    {
+      "name": "GPIOB",
+      "ip": "stm32.gpio.v2",
+      "base": "0x48000400",
+      "size": "0x400",
+      "params": {
+        "port": "B"
+      }
+    },
+    {
+      "name": "GPIOC",
+      "ip": "stm32.gpio.v2",
+      "base": "0x48000800",
+      "size": "0x400",
+      "params": {
+        "port": "C"
+      }
+    },
+    {
+      "name": "GPIOD",
+      "ip": "stm32.gpio.v2",
+      "base": "0x48000C00",
+      "size": "0x400",
+      "params": {
+        "port": "D"
+      }
+    },
+    {
+      "name": "GPIOE",
+      "ip": "stm32.gpio.v2",
+      "base": "0x48001000",
+      "size": "0x400",
+      "params": {
+        "port": "E"
+      }
+    },
+    {
+      "name": "GPIOF",
+      "ip": "stm32.gpio.v2",
+      "base": "0x48001400",
+      "size": "0x400",
+      "params": {
+        "port": "F"
+      }
+    },
+    {
+      "name": "GPIOG",
+      "ip": "stm32.gpio.v2",
+      "base": "0x48001800",
+      "size": "0x400",
+      "params": {
+        "port": "G"
+      }
+    },
+    {
+      "name": "ADC1",
+      "ip": "stm32.adc",
+      "base": "0x50000000",
+      "size": "0x100",
+      "clock_domain": "pclk1",
+      "irq": 18
+    },
+    {
+      "name": "ADC2",
+      "ip": "stm32.adc",
+      "base": "0x50000100",
+      "size": "0x100",
+      "clock_domain": "pclk1",
+      "irq": 18
+    }
+  ]
+}
