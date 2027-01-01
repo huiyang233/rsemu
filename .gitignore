@@ -50,3 +50,8 @@ configs/svd/**/*.svd
 !configs/svd/esp32/esp32c3.svd
 !configs/svd/esp32/esp32c6.svd
 
+# Local UI runtime preferences & saved project files (contain local paths)
+configs/ui_settings.json
+configs/projects/
+
+
