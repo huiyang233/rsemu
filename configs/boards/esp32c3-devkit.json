@@ -1,0 +1,90 @@
+{
+  "name": "esp32c3-devkit",
+  "soc": "esp32c3",
+  "firmware": "firmware-tests/hal-esp32c3/target/riscv32imc-unknown-none-elf/release/hal-esp32c3",
+  "peripherals": [
+    {
+      "id": 1,
+      "kind": "ssd1306",
+      "name": "OLED1",
+      "bus": "I2C0",
+      "pin": "GPIO5",
+      "secondary_pin": "GPIO4",
+      "address": 60,
+      "active_high": true,
+      "pull_up": false,
+      "baud": 0,
+      "xor_mask": 0,
+      "color": "cyan",
+      "width": 128,
+      "height": 64,
+      "size_kb": 0
+    },
+    {
+      "id": 2,
+      "kind": "led",
+      "name": "LED1",
+      "pin": "GPIO8",
+      "active_high": true,
+      "pull_up": false,
+      "baud": 0,
+      "xor_mask": 0,
+      "color": "green",
+      "width": 0,
+      "height": 0,
+      "size_kb": 0
+    },
+    {
+      "id": 3,
+      "kind": "button",
+      "name": "KEY3",
+      "pin": "GPIO3",
+      "active_high": true,
+      "pull_up": true,
+      "baud": 0,
+      "xor_mask": 0,
+      "color": "",
+      "width": 0,
+      "height": 0,
+      "size_kb": 0
+    },
+    {
+      "id": 4,
+      "kind": "uart_console",
+      "name": "UART0",
+      "bus": "UART0",
+      "pin": "GPIO21",
+      "secondary_pin": "GPIO20",
+      "active_high": true,
+      "pull_up": false,
+      "baud": 115200,
+      "xor_mask": 0,
+      "color": "",
+      "width": 0,
+      "height": 0,
+      "size_kb": 0
+    },
+    {
+      "id": 5,
+      "kind": "spi_loopback",
+      "name": "SPI2",
+      "bus": "SPI2",
+      "pin": "GPIO10",
+      "secondary_pin": "GPIO6",
+      "active_high": true,
+      "pull_up": false,
+      "baud": 0,
+      "xor_mask": 255,
+      "color": "",
+      "width": 0,
+      "height": 0,
+      "size_kb": 0
+    }
+  ],
+  "probes": [
+    "GPIO8",
+    "GPIO3",
+    "GPIO5",
+    "GPIO21"
+  ]
+}

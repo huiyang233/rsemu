@@ -446,6 +446,7 @@ pub struct SimHost {
     gpio_log: Arc<Mutex<Vec<String>>>,
     pub button_pressed: bool,
     pub adc_value: u16,
+    pub tmp102_temp_c: f32,
     prev_regs: Vec<u32>,
     pub telemetry: Telemetry,
 }
@@ -651,6 +652,7 @@ impl SimHost {
             gpio_log,
             button_pressed: true,
             adc_value: 2048,
+            tmp102_temp_c: 25.0,
             prev_regs: Vec::new(),
             telemetry: Telemetry::default(),
         };
@@ -727,6 +729,11 @@ impl SimHost {
             handle.set_channel(0, self.adc_value);
         }
         self.sample_logic(None);
+    }
+
+    /// Updates the virtual TMP102 ambient temperature in °C (`-40.0..=125.0`).
+    pub fn set_temp_c(&mut self, temp_c: f32) {
+        self.tmp102_temp_c = temp_c.clamp(-40.0, 125.0);
     }
 
     /// Enqueues incoming UART RX bytes for the firmware to read.

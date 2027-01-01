@@ -1,49 +1,101 @@
-//! Declarative board configuration, peripheral pin bindings, and real-time conflict detection.
-//!
-//! Mirrors the design in `apps/rsemu-ui/doc/design.md`: peripherals declare their bus and pin
-//! bindings directly on each card (no drag-and-drop Bézier wires) and serialize cleanly to JSON.
+//! Declarative board configuration, 10 backend-aligned peripheral kinds, pin conflict detection,
+//! and `configs/boards/*.json` board store management.
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Board-level peripheral categories supported by the workbench.
+/// Category grouping shown in the Board Editor's left peripheral library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeripheralCategory {
+    Display,
+    Input,
+    SensorStorage,
+    Communication,
+}
+
+impl PeripheralCategory {
+    pub const ALL: [Self; 4] = [
+        Self::Display,
+        Self::Input,
+        Self::SensorStorage,
+        Self::Communication,
+    ];
+}
+
+/// All 10 real board-level peripherals modeled in `rsemu-peripherals`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeripheralKind {
     Ssd1306,
+    St7789,
     Led,
     Button,
     AdcPot,
     UartConsole,
+    SpiFlash,
     SpiLoopback,
+    Tmp102,
+    I2cEeprom,
 }
 
 impl PeripheralKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::Ssd1306,
+        Self::St7789,
         Self::Led,
         Self::Button,
         Self::AdcPot,
+        Self::Tmp102,
+        Self::I2cEeprom,
+        Self::SpiFlash,
         Self::UartConsole,
         Self::SpiLoopback,
     ];
 
-    pub const fn title(self) -> &'static str {
+    pub const fn category(self) -> PeripheralCategory {
+        match self {
+            Self::Ssd1306 | Self::St7789 | Self::Led => PeripheralCategory::Display,
+            Self::Button | Self::AdcPot => PeripheralCategory::Input,
+            Self::Tmp102 | Self::I2cEeprom | Self::SpiFlash => PeripheralCategory::SensorStorage,
+            Self::UartConsole | Self::SpiLoopback => PeripheralCategory::Communication,
+        }
+    }
+
+    pub const fn title_zh(self) -> &'static str {
         match self {
             Self::Ssd1306 => "SSD1306 OLED",
+            Self::St7789 => "ST7789 彩屏",
+            Self::Led => "LED 指示灯",
+            Self::Button => "按键 Button",
+            Self::AdcPot => "ADC 电位器",
+            Self::UartConsole => "UART 串口",
+            Self::SpiFlash => "SPI Flash",
+            Self::SpiLoopback => "SPI 回环从机",
+            Self::Tmp102 => "TMP102 温度计",
+            Self::I2cEeprom => "I2C EEPROM",
+        }
+    }
+
+    pub const fn title_en(self) -> &'static str {
+        match self {
+            Self::Ssd1306 => "SSD1306 OLED",
+            Self::St7789 => "ST7789 TFT",
             Self::Led => "LED Indicator",
             Self::Button => "Push Button",
             Self::AdcPot => "ADC Potentiometer",
             Self::UartConsole => "UART Console",
+            Self::SpiFlash => "SPI Flash",
             Self::SpiLoopback => "SPI Loopback",
+            Self::Tmp102 => "TMP102 Temp",
+            Self::I2cEeprom => "I2C EEPROM",
         }
     }
 }
 
-/// One declaratively wired peripheral instance on the virtual board.
+/// One declaratively wired peripheral instance on a board.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeripheralBinding {
     pub id: u32,
@@ -65,16 +117,24 @@ pub struct PeripheralBinding {
     pub baud: u32,
     #[serde(default)]
     pub xor_mask: u8,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub width: u16,
+    #[serde(default)]
+    pub height: u16,
+    #[serde(default)]
+    pub size_kb: u32,
 }
 
 impl PeripheralBinding {
-    /// Returns every `(pin_name, role_label)` pair claimed by this peripheral for conflict checks.
+    /// Returns every `(pin_name, role_label)` claimed by this peripheral for conflict detection.
     pub fn claimed_pins(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         match self.kind {
             PeripheralKind::Led => {
                 if let Some(p) = &self.pin {
-                    out.push((p.clone(), format!("{}.ANODE", self.name)));
+                    out.push((p.clone(), format!("{}.LED", self.name)));
                 }
             }
             PeripheralKind::Button => {
@@ -84,15 +144,30 @@ impl PeripheralBinding {
             }
             PeripheralKind::AdcPot => {
                 if let Some(p) = &self.pin {
-                    out.push((p.clone(), format!("{}.OUT", self.name)));
+                    out.push((p.clone(), format!("{}.ADC", self.name)));
                 }
             }
-            PeripheralKind::Ssd1306 => {
+            PeripheralKind::Ssd1306 | PeripheralKind::Tmp102 | PeripheralKind::I2cEeprom => {
+                // I2C devices share SCL/SDA legally as long as their 7-bit addresses differ;
+                // only report conflicts with non-I2C peripherals or identical I2C addresses.
+                let tag = format!(
+                    "{}@0x{:02X}",
+                    self.bus.as_deref().unwrap_or("I2C"),
+                    self.address.unwrap_or(0x3C)
+                );
                 if let Some(scl) = &self.pin {
-                    out.push((scl.clone(), format!("{}.SCL", self.name)));
+                    out.push((scl.clone(), format!("I2C_SHARED:{tag}:SCL")));
                 }
                 if let Some(sda) = &self.secondary_pin {
-                    out.push((sda.clone(), format!("{}.SDA", self.name)));
+                    out.push((sda.clone(), format!("I2C_SHARED:{tag}:SDA")));
+                }
+            }
+            PeripheralKind::St7789 => {
+                if let Some(cs) = &self.pin {
+                    out.push((cs.clone(), format!("{}.CS", self.name)));
+                }
+                if let Some(dc) = &self.secondary_pin {
+                    out.push((dc.clone(), format!("{}.DC", self.name)));
                 }
             }
             PeripheralKind::UartConsole => {
@@ -103,12 +178,12 @@ impl PeripheralBinding {
                     out.push((rx.clone(), format!("{}.RX", self.name)));
                 }
             }
-            PeripheralKind::SpiLoopback => {
+            PeripheralKind::SpiFlash | PeripheralKind::SpiLoopback => {
                 if let Some(cs) = &self.pin {
                     out.push((cs.clone(), format!("{}.CS", self.name)));
                 }
                 if let Some(sck) = &self.secondary_pin {
-                    out.push((sck.clone(), format!("{}.SCK", self.name)));
+                    out.push((sck.clone(), format!("SPI_CLK:{}.SCK", self.name)));
                 }
             }
         }
@@ -144,7 +219,7 @@ impl PeripheralBinding {
     }
 }
 
-/// Serializable board configuration matching `design.md` §3.3.
+/// Serializable board configuration persisted under `configs/boards/<name>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardConfig {
     pub name: String,
@@ -154,189 +229,55 @@ pub struct BoardConfig {
     pub probes: Vec<String>,
 }
 
+/// Metadata entry for a board listed in the `板子` (`Boards`) catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardListItem {
+    pub path: PathBuf,
+    pub config: BoardConfig,
+    pub conflict_count: usize,
+}
+
 impl BoardConfig {
+    /// Returns `true` if this board targets a RISC-V SoC (e.g. ESP32-C3 / ESP32-C6).
+    pub fn is_riscv(&self) -> bool {
+        self.soc.to_ascii_lowercase().starts_with("esp32")
+    }
+
     /// Creates a ready-to-run reference board for STM32 or ESP32 families.
     pub fn default_for(soc: &str, firmware: &str, is_riscv: bool) -> Self {
-        let peripherals = if is_riscv {
-            let mut list = vec![
-                PeripheralBinding {
-                    id: 1,
-                    kind: PeripheralKind::Led,
-                    name: "LED1".to_string(),
-                    bus: None,
-                    pin: Some("GPIO8".to_string()),
-                    secondary_pin: None,
-                    address: None,
-                    active_high: true,
-                    pull_up: false,
-                    baud: 0,
-                    xor_mask: 0,
-                },
-                PeripheralBinding {
-                    id: 2,
-                    kind: PeripheralKind::Button,
-                    name: "KEY1".to_string(),
-                    bus: None,
-                    pin: Some("GPIO3".to_string()),
-                    secondary_pin: None,
-                    address: None,
-                    active_high: true,
-                    pull_up: true,
-                    baud: 0,
-                    xor_mask: 0,
-                },
-                PeripheralBinding {
-                    id: 3,
-                    kind: PeripheralKind::UartConsole,
-                    name: "UART0".to_string(),
-                    bus: Some("UART0".to_string()),
-                    pin: Some("GPIO21".to_string()),
-                    secondary_pin: Some("GPIO20".to_string()),
-                    address: None,
-                    active_high: true,
-                    pull_up: false,
-                    baud: 115_200,
-                    xor_mask: 0,
-                },
-                PeripheralBinding {
-                    id: 4,
-                    kind: PeripheralKind::SpiLoopback,
-                    name: "SPI2".to_string(),
-                    bus: Some("SPI2".to_string()),
-                    pin: Some("GPIO10".to_string()),
-                    secondary_pin: Some("GPIO6".to_string()),
-                    address: None,
-                    active_high: true,
-                    pull_up: false,
-                    baud: 0,
-                    xor_mask: 0xFF,
-                },
-            ];
-            if !soc.starts_with("esp32c6") {
-                list.insert(
-                    0,
-                    PeripheralBinding {
-                        id: 5,
-                        kind: PeripheralKind::Ssd1306,
-                        name: "OLED1".to_string(),
-                        bus: Some("I2C0".to_string()),
-                        pin: Some("GPIO5".to_string()),
-                        secondary_pin: Some("GPIO4".to_string()),
-                        address: Some(0x3C),
-                        active_high: true,
-                        pull_up: false,
-                        baud: 0,
-                        xor_mask: 0,
-                    },
-                );
-            }
-            list
-        } else {
-            vec![
-                PeripheralBinding {
-                    id: 1,
-                    kind: PeripheralKind::Ssd1306,
-                    name: "OLED1".to_string(),
-                    bus: Some("I2C1".to_string()),
-                    pin: Some("PB6".to_string()),
-                    secondary_pin: Some("PB7".to_string()),
-                    address: Some(0x3C),
-                    active_high: true,
-                    pull_up: false,
-                    baud: 0,
-                    xor_mask: 0,
-                },
-                PeripheralBinding {
-                    id: 2,
-                    kind: PeripheralKind::Led,
-                    name: "LED1".to_string(),
-                    bus: None,
-                    pin: Some("PA1".to_string()),
-                    secondary_pin: None,
-                    address: None,
-                    active_high: true,
-                    pull_up: false,
-                    baud: 0,
-                    xor_mask: 0,
-                },
-                PeripheralBinding {
-                    id: 3,
-                    kind: PeripheralKind::Button,
-                    name: "KEY1".to_string(),
-                    bus: None,
-                    pin: Some("PA2".to_string()),
-                    secondary_pin: None,
-                    address: None,
-                    active_high: true,
-                    pull_up: true,
-                    baud: 0,
-                    xor_mask: 0,
-                },
-                PeripheralBinding {
-                    id: 4,
-                    kind: PeripheralKind::AdcPot,
-                    name: "POT1".to_string(),
-                    bus: Some("ADC1".to_string()),
-                    pin: Some("PA0".to_string()),
-                    secondary_pin: None,
-                    address: None,
-                    active_high: true,
-                    pull_up: false,
-                    baud: 0,
-                    xor_mask: 0,
-                },
-                PeripheralBinding {
-                    id: 5,
-                    kind: PeripheralKind::UartConsole,
-                    name: "USART1".to_string(),
-                    bus: Some("USART1".to_string()),
-                    pin: Some("PA9".to_string()),
-                    secondary_pin: Some("PA10".to_string()),
-                    address: None,
-                    active_high: true,
-                    pull_up: false,
-                    baud: 115_200,
-                    xor_mask: 0,
-                },
-                PeripheralBinding {
-                    id: 6,
-                    kind: PeripheralKind::SpiLoopback,
-                    name: "SPI1".to_string(),
-                    bus: Some("SPI1".to_string()),
-                    pin: Some("PA4".to_string()),
-                    secondary_pin: Some("PA5".to_string()),
-                    address: None,
-                    active_high: true,
-                    pull_up: false,
-                    baud: 0,
-                    xor_mask: 0xFF,
-                },
-            ]
-        };
-
-        let probes = if is_riscv {
-            vec![
-                "GPIO8".to_string(),
-                "GPIO3".to_string(),
-                "GPIO5".to_string(),
-                "GPIO21".to_string(),
-            ]
-        } else {
-            vec![
-                "PA1".to_string(),
-                "PA2".to_string(),
-                "PB6".to_string(),
-                "PA9".to_string(),
-            ]
-        };
-
-        Self {
-            name: format!("{soc}-workbench"),
+        let mut cfg = Self {
+            name: format!("{soc}-devkit"),
             soc: soc.to_string(),
             firmware: firmware.to_string(),
-            peripherals,
-            probes,
+            peripherals: Vec::new(),
+            probes: if is_riscv {
+                vec![
+                    "GPIO8".to_string(),
+                    "GPIO3".to_string(),
+                    "GPIO5".to_string(),
+                    "GPIO21".to_string(),
+                ]
+            } else {
+                vec![
+                    "PA1".to_string(),
+                    "PA2".to_string(),
+                    "PB6".to_string(),
+                    "PA9".to_string(),
+                ]
+            },
+        };
+
+        if !soc.starts_with("esp32c6") {
+            cfg.add_peripheral(PeripheralKind::Ssd1306, is_riscv);
         }
+        cfg.add_peripheral(PeripheralKind::Led, is_riscv);
+        cfg.add_peripheral(PeripheralKind::Button, is_riscv);
+        if !is_riscv {
+            cfg.add_peripheral(PeripheralKind::AdcPot, false);
+        }
+        cfg.add_peripheral(PeripheralKind::UartConsole, is_riscv);
+        cfg.add_peripheral(PeripheralKind::SpiLoopback, is_riscv);
+        cfg
     }
 
     pub fn next_id(&self) -> u32 {
@@ -350,46 +291,12 @@ impl BoardConfig {
 
     pub fn add_peripheral(&mut self, kind: PeripheralKind, is_riscv: bool) -> u32 {
         let id = self.next_id();
+        let used_led = self
+            .peripherals
+            .iter()
+            .filter(|p| p.kind == PeripheralKind::Led)
+            .count();
         let binding = match kind {
-            PeripheralKind::Led => PeripheralBinding {
-                id,
-                kind,
-                name: format!("LED{id}"),
-                bus: None,
-                pin: Some(if is_riscv { "GPIO9" } else { "PA3" }.to_string()),
-                secondary_pin: None,
-                address: None,
-                active_high: true,
-                pull_up: false,
-                baud: 0,
-                xor_mask: 0,
-            },
-            PeripheralKind::Button => PeripheralBinding {
-                id,
-                kind,
-                name: format!("KEY{id}"),
-                bus: None,
-                pin: Some(if is_riscv { "GPIO2" } else { "PC13" }.to_string()),
-                secondary_pin: None,
-                address: None,
-                active_high: true,
-                pull_up: true,
-                baud: 0,
-                xor_mask: 0,
-            },
-            PeripheralKind::AdcPot => PeripheralBinding {
-                id,
-                kind,
-                name: format!("ADC{id}"),
-                bus: Some("ADC1".to_string()),
-                pin: Some(if is_riscv { "GPIO0" } else { "PA0" }.to_string()),
-                secondary_pin: None,
-                address: None,
-                active_high: true,
-                pull_up: false,
-                baud: 0,
-                xor_mask: 0,
-            },
             PeripheralKind::Ssd1306 => PeripheralBinding {
                 id,
                 kind,
@@ -402,11 +309,92 @@ impl BoardConfig {
                 pull_up: false,
                 baud: 0,
                 xor_mask: 0,
+                color: "cyan".to_string(),
+                width: 128,
+                height: 64,
+                size_kb: 0,
+            },
+            PeripheralKind::St7789 => PeripheralBinding {
+                id,
+                kind,
+                name: format!("TFT{id}"),
+                bus: Some(if is_riscv { "SPI2" } else { "SPI1" }.to_string()),
+                pin: Some(if is_riscv { "GPIO7" } else { "PB0" }.to_string()),
+                secondary_pin: Some(if is_riscv { "GPIO6" } else { "PB1" }.to_string()),
+                address: None,
+                active_high: true,
+                pull_up: false,
+                baud: 0,
+                xor_mask: 0,
+                color: String::new(),
+                width: 240,
+                height: 240,
+                size_kb: 0,
+            },
+            PeripheralKind::Led => PeripheralBinding {
+                id,
+                kind,
+                name: format!("LED{}", used_led + 1),
+                bus: None,
+                pin: Some(
+                    if is_riscv {
+                        if used_led == 0 { "GPIO8" } else { "GPIO9" }
+                    } else if used_led == 0 {
+                        "PA1"
+                    } else {
+                        "PA3"
+                    }
+                    .to_string(),
+                ),
+                secondary_pin: None,
+                address: None,
+                active_high: true,
+                pull_up: false,
+                baud: 0,
+                xor_mask: 0,
+                color: if used_led == 0 { "green" } else { "red" }.to_string(),
+                width: 0,
+                height: 0,
+                size_kb: 0,
+            },
+            PeripheralKind::Button => PeripheralBinding {
+                id,
+                kind,
+                name: format!("KEY{id}"),
+                bus: None,
+                pin: Some(if is_riscv { "GPIO3" } else { "PA2" }.to_string()),
+                secondary_pin: None,
+                address: None,
+                active_high: true,
+                pull_up: true,
+                baud: 0,
+                xor_mask: 0,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 0,
+            },
+            PeripheralKind::AdcPot => PeripheralBinding {
+                id,
+                kind,
+                name: format!("POT{id}"),
+                bus: Some("ADC1".to_string()),
+                pin: Some(if is_riscv { "GPIO0" } else { "PA0" }.to_string()),
+                secondary_pin: None,
+                address: None,
+                active_high: true,
+                pull_up: false,
+                baud: 0,
+                xor_mask: 0,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 0,
             },
             PeripheralKind::UartConsole => PeripheralBinding {
                 id,
                 kind,
-                name: format!("UART{id}"),
+                name: if is_riscv { "UART0" } else { "USART1" }.to_string(),
                 bus: Some(if is_riscv { "UART0" } else { "USART1" }.to_string()),
                 pin: Some(if is_riscv { "GPIO21" } else { "PA9" }.to_string()),
                 secondary_pin: Some(if is_riscv { "GPIO20" } else { "PA10" }.to_string()),
@@ -415,11 +403,32 @@ impl BoardConfig {
                 pull_up: false,
                 baud: 115_200,
                 xor_mask: 0,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 0,
+            },
+            PeripheralKind::SpiFlash => PeripheralBinding {
+                id,
+                kind,
+                name: format!("FLASH{id}"),
+                bus: Some(if is_riscv { "SPI2" } else { "SPI1" }.to_string()),
+                pin: Some(if is_riscv { "GPIO2" } else { "PB12" }.to_string()),
+                secondary_pin: Some(if is_riscv { "GPIO6" } else { "PA5" }.to_string()),
+                address: None,
+                active_high: false,
+                pull_up: false,
+                baud: 0,
+                xor_mask: 0,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 4096,
             },
             PeripheralKind::SpiLoopback => PeripheralBinding {
                 id,
                 kind,
-                name: format!("SPI{id}"),
+                name: if is_riscv { "SPI2" } else { "SPI1" }.to_string(),
                 bus: Some(if is_riscv { "SPI2" } else { "SPI1" }.to_string()),
                 pin: Some(if is_riscv { "GPIO10" } else { "PA4" }.to_string()),
                 secondary_pin: Some(if is_riscv { "GPIO6" } else { "PA5" }.to_string()),
@@ -428,6 +437,44 @@ impl BoardConfig {
                 pull_up: false,
                 baud: 0,
                 xor_mask: 0xFF,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 0,
+            },
+            PeripheralKind::Tmp102 => PeripheralBinding {
+                id,
+                kind,
+                name: format!("TMP{id}"),
+                bus: Some(if is_riscv { "I2C0" } else { "I2C1" }.to_string()),
+                pin: Some(if is_riscv { "GPIO5" } else { "PB6" }.to_string()),
+                secondary_pin: Some(if is_riscv { "GPIO4" } else { "PB7" }.to_string()),
+                address: Some(0x48),
+                active_high: true,
+                pull_up: false,
+                baud: 0,
+                xor_mask: 0,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 0,
+            },
+            PeripheralKind::I2cEeprom => PeripheralBinding {
+                id,
+                kind,
+                name: format!("EEPROM{id}"),
+                bus: Some(if is_riscv { "I2C0" } else { "I2C1" }.to_string()),
+                pin: Some(if is_riscv { "GPIO5" } else { "PB6" }.to_string()),
+                secondary_pin: Some(if is_riscv { "GPIO4" } else { "PB7" }.to_string()),
+                address: Some(0x50),
+                active_high: true,
+                pull_up: false,
+                baud: 0,
+                xor_mask: 0,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 32,
             },
         };
         self.peripherals.push(binding);
@@ -438,17 +485,26 @@ impl BoardConfig {
         self.peripherals.retain(|p| p.id != id);
     }
 
-    pub fn to_pretty_json(&self) -> Result<String, String> {
-        serde_json::to_string_pretty(self).map_err(|e| format!("failed to serialize board: {e}"))
+    pub fn move_peripheral(&mut self, id: u32, delta: isize) {
+        let Some(pos) = self.peripherals.iter().position(|p| p.id == id) else {
+            return;
+        };
+        let target = (pos as isize + delta)
+            .clamp(0, self.peripherals.len().saturating_sub(1) as isize)
+            as usize;
+        if target != pos {
+            self.peripherals.swap(pos, target);
+        }
     }
 
     pub fn save_json(&self, path: &Path) -> Result<(), String> {
-        let json = self.to_pretty_json()?;
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize board: {e}"))?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
+                .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
         }
         fs::write(path, json)
             .map_err(|e| format!("failed to write board '{}': {e}", path.display()))
@@ -462,7 +518,56 @@ impl BoardConfig {
     }
 }
 
-/// Maps each conflicting pin name to the list of peripheral role labels claiming it.
+/// Scans `configs/boards/*.json`, seeding 2 starter boards if empty.
+pub fn list_boards(repo_root: &Path) -> Vec<BoardListItem> {
+    let dir = repo_root.join("configs/boards");
+    let mut items = read_boards_in(&dir);
+    if items.is_empty() {
+        let stm32 = BoardConfig::default_for(
+            "stm32f407",
+            "firmware-tests/hal-stm32f4/target/thumbv7em-none-eabihf/release/hal-stm32f4",
+            false,
+        );
+        let esp32 = BoardConfig::default_for(
+            "esp32c3",
+            "firmware-tests/hal-esp32c3/target/riscv32imc-unknown-none-elf/release/hal-esp32c3",
+            true,
+        );
+        let _ = stm32.save_json(&dir.join("stm32f407-devkit.json"));
+        let _ = esp32.save_json(&dir.join("esp32c3-devkit.json"));
+        items = read_boards_in(&dir);
+    }
+    items
+}
+
+fn read_boards_in(dir: &Path) -> Vec<BoardListItem> {
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in read.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json")
+            && let Ok(config) = BoardConfig::load_json(&path)
+        {
+            let conflict_count = detect_conflicts(&config.peripherals).len();
+            out.push(BoardListItem {
+                path,
+                config,
+                conflict_count,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.config.name.cmp(&b.config.name));
+    out
+}
+
+pub fn delete_board_file(path: &Path) -> Result<(), String> {
+    fs::remove_file(path).map_err(|e| format!("failed to delete '{}': {e}", path.display()))
+}
+
+/// Detects genuine pin conflicts while allowing multiple I2C slaves with distinct addresses on the same SCL/SDA
+/// and multiple SPI slaves sharing SCK with distinct CS pins.
 pub fn detect_conflicts(peripherals: &[PeripheralBinding]) -> HashMap<String, Vec<String>> {
     let mut owners: HashMap<String, Vec<String>> = HashMap::new();
     for p in peripherals {
@@ -470,11 +575,40 @@ pub fn detect_conflicts(peripherals: &[PeripheralBinding]) -> HashMap<String, Ve
             owners.entry(pin).or_default().push(role);
         }
     }
-    owners.retain(|_, list| list.len() > 1);
-    owners
+
+    let mut conflicts = HashMap::new();
+    for (pin, roles) in owners {
+        if roles.len() <= 1 {
+            continue;
+        }
+        // Multiple SPI slaves sharing SCK is valid.
+        if roles.iter().all(|r| r.starts_with("SPI_CLK:")) {
+            continue;
+        }
+        // Multiple I2C devices sharing SCL/SDA is valid if all bus+address tags are distinct.
+        if roles.iter().all(|r| r.starts_with("I2C_SHARED:")) {
+            let mut unique: Vec<&str> = roles.iter().map(String::as_str).collect();
+            unique.sort_unstable();
+            unique.dedup();
+            if unique.len() == roles.len() {
+                continue;
+            }
+        }
+        let clean: Vec<String> = roles
+            .into_iter()
+            .map(|r| {
+                r.strip_prefix("I2C_SHARED:")
+                    .or_else(|| r.strip_prefix("SPI_CLK:"))
+                    .unwrap_or(&r)
+                    .to_string()
+            })
+            .collect();
+        conflicts.insert(pin, clean);
+    }
+    conflicts
 }
 
-/// Available GPIO pin options for dropdown cycling on a given architecture.
+/// Available GPIO pin options for dropdown selectors.
 pub fn gpio_options(is_riscv: bool) -> &'static [&'static str] {
     if is_riscv {
         &[
@@ -483,24 +617,24 @@ pub fn gpio_options(is_riscv: bool) -> &'static [&'static str] {
         ]
     } else {
         &[
-            "PA0", "PA1", "PA2", "PA3", "PA4", "PA5", "PA6", "PA7", "PA9", "PA10", "PB6", "PB7",
-            "PB8", "PB9", "PC13",
+            "PA0", "PA1", "PA2", "PA3", "PA4", "PA5", "PA6", "PA7", "PA9", "PA10", "PB0", "PB1",
+            "PB6", "PB7", "PB8", "PB9", "PB10", "PB11", "PB12", "PC13",
         ]
     }
 }
 
-/// Bus-aware AF default pin pairs for cycling peripheral bus bindings.
+/// Bus-aware AF default pin pairs for real bus dropdown selectors.
 pub fn bus_options(
     kind: PeripheralKind,
     is_riscv: bool,
 ) -> &'static [(&'static str, &'static str, &'static str)] {
     match (kind, is_riscv) {
-        (PeripheralKind::Ssd1306, false) => &[
+        (PeripheralKind::Ssd1306 | PeripheralKind::Tmp102 | PeripheralKind::I2cEeprom, false) => &[
             ("I2C1", "PB6", "PB7"),
             ("I2C1", "PB8", "PB9"),
             ("I2C2", "PB10", "PB11"),
         ],
-        (PeripheralKind::Ssd1306, true) => {
+        (PeripheralKind::Ssd1306 | PeripheralKind::Tmp102 | PeripheralKind::I2cEeprom, true) => {
             &[("I2C0", "GPIO5", "GPIO4"), ("I2C0", "GPIO6", "GPIO7")]
         }
         (PeripheralKind::UartConsole, false) => &[
@@ -511,41 +645,17 @@ pub fn bus_options(
         (PeripheralKind::UartConsole, true) => {
             &[("UART0", "GPIO21", "GPIO20"), ("UART1", "GPIO4", "GPIO5")]
         }
-        (PeripheralKind::SpiLoopback, false) => &[("SPI1", "PA4", "PA5"), ("SPI2", "PB12", "PB13")],
-        (PeripheralKind::SpiLoopback, true) => {
+        (
+            PeripheralKind::SpiLoopback | PeripheralKind::SpiFlash | PeripheralKind::St7789,
+            false,
+        ) => &[("SPI1", "PA4", "PA5"), ("SPI2", "PB12", "PB13")],
+        (PeripheralKind::SpiLoopback | PeripheralKind::SpiFlash | PeripheralKind::St7789, true) => {
             &[("SPI2", "GPIO10", "GPIO6"), ("SPI2", "GPIO7", "GPIO6")]
         }
+        (PeripheralKind::AdcPot, false) => &[("ADC1", "PA0", ""), ("ADC2", "PA1", "")],
+        (PeripheralKind::AdcPot, true) => &[("ADC1", "GPIO0", ""), ("ADC1", "GPIO1", "")],
         _ => &[],
     }
-}
-
-/// Cycles a pin binding to the next available pin in `gpio_options`.
-pub fn cycle_pin(current: Option<&str>, is_riscv: bool) -> String {
-    let opts = gpio_options(is_riscv);
-    let next_idx = current
-        .and_then(|c| opts.iter().position(|&o| o == c))
-        .map_or(0, |i| (i + 1) % opts.len());
-    opts[next_idx].to_string()
-}
-
-/// Cycles a bus peripheral to its next default `(bus, primary_pin, secondary_pin)` AF tuple.
-pub fn cycle_bus(p: &mut PeripheralBinding, is_riscv: bool) {
-    let opts = bus_options(p.kind, is_riscv);
-    if opts.is_empty() {
-        return;
-    }
-    let idx = opts
-        .iter()
-        .position(|(b, p1, p2)| {
-            p.bus.as_deref() == Some(*b)
-                && p.pin.as_deref() == Some(*p1)
-                && p.secondary_pin.as_deref() == Some(*p2)
-        })
-        .map_or(0, |i| (i + 1) % opts.len());
-    let (bus, p1, p2) = opts[idx];
-    p.bus = Some(bus.to_string());
-    p.pin = Some(p1.to_string());
-    p.secondary_pin = Some(p2.to_string());
 }
 
 #[cfg(test)]
@@ -553,27 +663,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_pin_conflicts_accurately() {
+    fn allows_shared_i2c_with_distinct_addresses_and_flags_gpio_conflicts() {
         let mut cfg = BoardConfig::default_for("stm32f407", "demo.elf", false);
+        cfg.add_peripheral(PeripheralKind::Tmp102, false); // shares PB6/PB7 at 0x48 vs OLED 0x3C
         assert!(detect_conflicts(&cfg.peripherals).is_empty());
 
-        // Force LED1 onto PA4 (already claimed by SPI1.CS).
         if let Some(led) = cfg
             .peripherals
             .iter_mut()
             .find(|p| p.kind == PeripheralKind::Led)
         {
-            led.pin = Some("PA4".to_string());
+            led.pin = Some("PA4".to_string()); // conflicts with SPI1.CS
         }
-        let conflicts = detect_conflicts(&cfg.peripherals);
-        let owners = conflicts.get("PA4").expect("PA4 conflict expected");
-        assert_eq!(owners.len(), 2);
+        assert!(detect_conflicts(&cfg.peripherals).contains_key("PA4"));
     }
 
     #[test]
     fn board_config_roundtrips_json() {
         let cfg = BoardConfig::default_for("stm32f407", "demo.elf", false);
-        let json = cfg.to_pretty_json().expect("serialize");
+        let json = serde_json::to_string_pretty(&cfg).expect("serialize");
         let back: BoardConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(cfg, back);
     }

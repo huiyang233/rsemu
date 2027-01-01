@@ -1,13 +1,21 @@
-//! Headless `rune::Runtime` tests verifying navigation, collapsible rails, SVD heatmaps,
-//! Dark/Light theme, Chinese/English i18n, SoC catalog, and project serialization.
+//! Headless `rune::Runtime` tests verifying 4-section navigation, vendor-grouped SoC catalog,
+//! 2-layer Board List -> 3-column Board Editor with real dropdowns, SVD heatmaps, collapsible
+//! sidebars, Dark/Light theme, and Zh/En i18n.
 
 use rune::{Env, Runtime};
 
 use super::*;
+use crate::catalog::new_soc_template;
 use crate::sim_host::MmioHeat;
 
+fn click(rt: &mut Runtime<AppState>, key: &str) {
+    rt.try_click(key)
+        .unwrap_or_else(|e| panic!("click '{key}' failed: {e:?}"));
+}
+
 #[test]
-fn sections_collapse_theme_and_lang_switch_cleanly() {
+fn sections_board_editor_dropdowns_and_sidebars_work() {
+    let _ = std::fs::remove_file(repo_root().join("configs/ui_settings.json"));
     let env = Env {
         system_dark: true,
         scale: 2.0,
@@ -17,11 +25,8 @@ fn sections_collapse_theme_and_lang_switch_cleanly() {
     assert!(rt.state.host.is_some());
     assert!(rt.state.catalog.len() > 300);
 
-    // Run demo via UI button and verify live MMIO access heatmap lights up real peripherals
-    let (rx, ry) = rt.find("btn-run-pass").unwrap();
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(1.0 / 60.0);
+    // 1. Run demo via UI button and verify live MMIO access heatmap lights up real peripherals
+    click(&mut rt, "btn-run-pass");
     let gpioa_heat = rt
         .state
         .host
@@ -35,45 +40,64 @@ fn sections_collapse_theme_and_lang_switch_cleanly() {
         "GPIOA should light up in SVD heatmap after demo runs"
     );
 
-    // Switch through all 4 sections via actual left nav clicks
-    for (nav_key, expected_key) in [
-        ("nav-soc", "soc-save"),
-        ("nav-board", "btn-save-board"),
-        ("nav-settings", "set-theme-light"),
-    ] {
-        let (x, y) = rt.find(nav_key).unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        assert!(
-            rt.find(expected_key).is_some(),
-            "{expected_key} visible after clicking {nav_key}"
-        );
-    }
+    // 2. Switch to SoC section, verify vendor group collapse works
+    click(&mut rt, "nav-soc");
+    assert!(rt.find("soc-save").is_some());
+    assert!(rt.find("soc-import-btn").is_some());
+    click(&mut rt, "soc-vendor-ST (STM32)");
+    assert!(rt.state.collapsed_vendors.contains("ST (STM32)"));
+    click(&mut rt, "soc-vendor-ST (STM32)");
+    assert!(!rt.state.collapsed_vendors.contains("ST (STM32)"));
 
-    // Toggle theme and language via actual buttons
-    let (tx, ty) = rt.find("set-theme-light").unwrap();
-    rt.pointer_down(tx, ty);
-    rt.pointer_up(tx, ty);
-    let (lx, ly) = rt.find("set-lang-en").unwrap();
-    rt.pointer_down(lx, ly);
-    rt.pointer_up(lx, ly);
-    rt.frame(1.0 / 60.0);
+    // 3. Switch to Board section -> Layer 1 (Board List) -> Create New Board -> Layer 2 (Editor)
+    click(&mut rt, "nav-board");
+    assert_eq!(rt.state.board_subpage, BoardSubPage::List);
+    assert!(rt.find("btn-new-board").is_some());
+    click(&mut rt, "btn-new-board");
+    assert_eq!(rt.state.board_subpage, BoardSubPage::Editor);
+    assert!(rt.find("board-back").is_some());
+
+    // 4. Add a TMP102 sensor from the Peripheral Library and verify real dropdown opens & selects
+    let prev_count = rt.state.editing_board.as_ref().unwrap().peripherals.len();
+    click(&mut rt, "lib-add-Tmp102");
+    let new_count = rt.state.editing_board.as_ref().unwrap().peripherals.len();
+    assert_eq!(new_count, prev_count + 1);
+    let tmp_id = rt.state.selected_component_id.unwrap();
+    let dd_trig = format!("dd-trig-tmp-addr-{tmp_id}");
+    click(&mut rt, &dd_trig);
+    assert_eq!(
+        rt.state.open_dropdown.as_deref(),
+        Some(format!("tmp-addr-{tmp_id}").as_str())
+    );
+    let dd_opt = format!("dd-opt-tmp-addr-{tmp_id}-0x49");
+    click(&mut rt, &dd_opt);
+    assert_eq!(rt.state.open_dropdown, None);
+    let addr = rt
+        .state
+        .editing_board
+        .as_ref()
+        .unwrap()
+        .peripherals
+        .iter()
+        .find(|p| p.id == tmp_id)
+        .and_then(|p| p.address);
+    assert_eq!(addr, Some(0x49));
+
+    // Return to Board List without leaving stray files
+    click(&mut rt, "board-back");
+    assert_eq!(rt.state.board_subpage, BoardSubPage::List);
+
+    // 5. Settings: switch Theme & Language
+    click(&mut rt, "nav-settings");
+    click(&mut rt, "set-theme-light");
+    click(&mut rt, "set-lang-en");
     assert_eq!(rt.state.settings.theme, ThemeMode::Light);
     assert_eq!(rt.state.settings.lang, Language::En);
 
-    // Return to Debug and collapse both sidebars via UI buttons
-    let (dx, dy) = rt.find("nav-debug").unwrap();
-    rt.pointer_down(dx, dy);
-    rt.pointer_up(dx, dy);
-    rt.frame(1.0 / 60.0);
-    let (clx, cly) = rt.find("btn-toggle-left").unwrap();
-    rt.pointer_down(clx, cly);
-    rt.pointer_up(clx, cly);
-    let (crx, cry) = rt.find("btn-collapse-right").unwrap();
-    rt.pointer_down(crx, cry);
-    rt.pointer_up(crx, cry);
-    rt.frame(1.0 / 60.0);
+    // 6. Return to Debug and collapse both sidebars via UI buttons
+    click(&mut rt, "nav-debug");
+    click(&mut rt, "btn-toggle-left");
+    click(&mut rt, "btn-collapse-right");
     assert!(rt.find("right-sidebar-collapsed").is_some());
     assert!(rt.state.settings.left_collapsed);
     assert!(rt.state.settings.right_collapsed);

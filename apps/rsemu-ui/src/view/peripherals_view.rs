@@ -1,549 +1,351 @@
-//! `板子` (`Board`) section: `SoC + 外设` composer with declarative pin binding & conflict checks.
-//! Also exports `overview_board_card` used inside Debug Tab 1 (`工程与概览`).
+//! Two-layer `板子` (`Board`) section:
+//! - Layer 1 (`BoardList`): add/edit/debug/delete boards from `configs/boards/*.json`.
+//! - Layer 2 (`BoardEditor`): Left peripheral library + Center visual board canvas + Right property panel.
 
-use std::collections::HashMap;
+use rune::{Cursor, El, ScrollSpec, col, row, spacer, text, text_input};
 
-use rune::tok::motion;
-use rune::{Color, Cursor, El, ImageFilter, ScrollSpec, col, el, row, spacer, text};
+use crate::board::{PeripheralCategory, PeripheralKind, detect_conflicts};
+use crate::components::{render_board_canvas, render_selected_properties};
+use crate::view::theme::{
+    UiCtx, badge, danger_btn, dropdown_select, mono, primary_btn, sans, secondary_btn,
+    section_title,
+};
+use crate::{AppState, BoardSubPage};
 
-use crate::AppState;
-use crate::board::{PeripheralBinding, PeripheralKind, detect_conflicts};
-use crate::sim_host::{BoardPreset, OLED_HEIGHT, OLED_WIDTH};
-use crate::view::theme::{UiCtx, badge, card, mono, sans, section_title, small_btn};
+pub fn board_section_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
+    match s.board_subpage {
+        BoardSubPage::List => board_list_view(s, ctx),
+        BoardSubPage::Editor => board_editor_view(s, ctx),
+    }
+}
 
-/// Full declarative board composer for the top-level `Board` (`板子`) section.
-pub fn board_composer_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
+fn board_list_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
     let p = ctx.p;
-    let Some(host) = &s.host else {
-        return card(
-            p,
-            ctx.t("板级配置", "BOARD CONFIG"),
-            text(ctx.t("尚未加载芯片。", "No active SoC."))
-                .font(sans(12.0, 400.0))
-                .color(p.text_muted),
-        );
-    };
-    let conflicts = detect_conflicts(&host.board.peripherals);
 
-    let mut soc_bar = row().w_full().gap(6.0).center_y().flex_wrap();
-    soc_bar = soc_bar.child(
-        text(ctx.t("主控芯片:", "Base SoC:"))
-            .font(sans(11.5, 600.0))
-            .color(p.text_muted),
-    );
-    for preset in BoardPreset::ALL {
-        let active = host.soc_name == preset.soc_name();
-        soc_bar = soc_bar.child(small_btn(
-            format!("board-soc-{}", preset.soc_name()),
-            preset.label(),
-            active,
-            false,
-            p,
-            move |s: &mut AppState| s.select_preset(preset),
-        ));
-    }
+    let mut grid = row().w_full().gap(10.0).flex_wrap().items_start();
+    for item in &s.boards {
+        let name = item.config.name.clone();
+        let path_edit = item.path.clone();
+        let path_dbg = item.path.clone();
+        let path_del = item.path.clone();
+        let armed = s.confirm_delete_board.as_deref() == Some(name.as_str());
 
-    let mut add_bar = row().w_full().gap(6.0).center_y().flex_wrap();
-    add_bar = add_bar.child(
-        text(ctx.t("添加外设:", "Add:"))
-            .font(sans(11.5, 600.0))
-            .color(p.text_muted),
-    );
-    for kind in PeripheralKind::ALL {
-        let label = match kind {
-            PeripheralKind::Ssd1306 => "+OLED",
-            PeripheralKind::Led => "+LED",
-            PeripheralKind::Button => "+KEY",
-            PeripheralKind::AdcPot => "+ADC",
-            PeripheralKind::UartConsole => "+UART",
-            PeripheralKind::SpiLoopback => "+SPI",
+        let status_pill = if item.conflict_count == 0 {
+            badge(
+                &format!(
+                    "{} {}",
+                    item.config.peripherals.len(),
+                    ctx.t("个外设", "parts")
+                ),
+                p.green,
+                p.green_bg,
+            )
+        } else {
+            badge(
+                &format!("{} {}", item.conflict_count, ctx.t("冲突", "conflicts")),
+                p.red,
+                p.red_bg,
+            )
         };
-        add_bar = add_bar.child(small_btn(
-            format!("add-periph-{label}"),
-            label,
-            false,
-            false,
-            p,
-            move |s: &mut AppState| s.add_peripheral(kind),
-        ));
-    }
-    add_bar = add_bar.child(spacer());
-    add_bar = add_bar.child(small_btn(
-        "btn-save-board",
-        ctx.t("保存板子 JSON", "Save Board JSON"),
-        true,
-        false,
-        p,
-        |s: &mut AppState| s.save_board_json(),
-    ));
-    add_bar = add_bar.child(small_btn(
-        "btn-apply-board",
-        ctx.t("应用并重载", "Apply & Reload"),
-        true,
-        false,
-        p,
-        |s: &mut AppState| s.reload_with_current_board(),
-    ));
 
-    let mut list = col().w_full().gap(6.0);
-    for binding in &host.board.peripherals {
-        list = list.child(binding_card(binding, &host.board.probes, &conflicts, ctx));
+        let card = col()
+            .key(format!("board-card-{name}"))
+            .w(290.0)
+            .padding(14.0)
+            .radius(10.0)
+            .fill(p.panel)
+            .border(1.0, p.border)
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        text(&item.config.name)
+                            .font(sans(13.5, 700.0))
+                            .color(p.text)
+                            .single_line(),
+                    )
+                    .child(status_pill),
+            )
+            .child(row().w_full().gap(6.0).center_y().child(badge(
+                &item.config.soc,
+                p.accent,
+                p.accent_bg,
+            )))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .pt(4.0)
+                    .child(primary_btn(
+                        format!("board-edit-{name}"),
+                        ctx.t("编辑", "Edit"),
+                        p,
+                        move |s: &mut AppState| s.open_board_editor(&path_edit),
+                    ))
+                    .child(secondary_btn(
+                        format!("board-debug-{name}"),
+                        ctx.t("调试", "Debug"),
+                        false,
+                        p,
+                        move |s: &mut AppState| s.load_board_for_debug(&path_dbg),
+                    ))
+                    .child(spacer())
+                    .child(danger_btn(
+                        format!("board-del-{name}"),
+                        if armed {
+                            ctx.t("确认", "Sure?")
+                        } else {
+                            ctx.t("删除", "Delete")
+                        },
+                        armed,
+                        p,
+                        move |s: &mut AppState| s.delete_board(&name, &path_del),
+                    )),
+            );
+        grid = grid.child(card);
     }
-
-    let summary = if conflicts.is_empty() {
-        badge(
-            ctx.t("0 引脚冲突", "0 Pin Conflicts"),
-            p.green,
-            p.green_bg,
-            p.green,
-        )
-    } else {
-        badge(
-            &format!("{} {}", conflicts.len(), ctx.t("处冲突", "Conflict(s)")),
-            p.red,
-            p.red_bg,
-            p.red,
-        )
-    };
 
     col()
         .w_full()
         .h_full()
         .min_h(0.0)
-        .padding(14.0)
-        .radius(10.0)
-        .fill(p.panel)
-        .border(1.0, p.border)
-        .gap(10.0)
+        .gap(12.0)
         .child(
             row()
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(section_title(
-                    ctx.t(
-                        "板子组合（SOC + 外设声明式引脚绑定）",
-                        "BOARD COMPOSER (SOC + DECLARATIVE PIN BINDING)",
-                    ),
+                .child(section_title(ctx.t("板子列表", "BOARDS"), p))
+                .child(primary_btn(
+                    "btn-new-board",
+                    ctx.t("+ 新建板子", "+ New Board"),
                     p,
-                ))
-                .child(summary),
+                    |s: &mut AppState| s.create_new_board(),
+                )),
         )
-        .child(soc_bar)
-        .child(add_bar)
         .child(
             col()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .child(list),
+                .child(grid),
         )
 }
 
-/// Interactive board overview card shown inside Debug Tab 1 (`工程与概览`).
-pub fn overview_board_card(s: &AppState, ctx: &UiCtx<'_>) -> El {
+fn board_editor_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
     let p = ctx.p;
-    let conflicts = s
-        .host
-        .as_ref()
-        .map(|h| detect_conflicts(&h.board.peripherals))
-        .unwrap_or_default();
+    let Some(draft) = &s.editing_board else {
+        return board_list_view(s, ctx);
+    };
+    let is_riscv = draft.soc.starts_with("esp32");
+    let conflicts = detect_conflicts(&draft.peripherals);
 
-    let led_on = s.host.as_ref().is_some_and(|h| h.telemetry.led_on);
-    let btn_held = s.host.as_ref().is_some_and(|h| h.button_pressed);
-    let adc_val = s.host.as_ref().map_or(0, |h| h.adc_value);
-    let is_riscv = s.host.as_ref().is_some_and(|h| h.is_riscv);
-    let led_pin = find_pin(
-        s,
-        PeripheralKind::Led,
-        if is_riscv { "GPIO8" } else { "PA1" },
-    );
-    let btn_pin = find_pin(
-        s,
-        PeripheralKind::Button,
-        if is_riscv { "GPIO3" } else { "PA2" },
-    );
+    // Top bar: Back | Name | SoC Dropdown | Conflicts | Save | Save & Exit
+    let soc_opts: Vec<(String, Option<String>)> = [
+        "stm32f407",
+        "stm32f103",
+        "stm32g431cb",
+        "esp32c3",
+        "esp32c6",
+    ]
+    .into_iter()
+    .map(|x| (x.to_string(), None))
+    .collect();
 
-    let led_card = col()
-        .grow(1.0)
-        .min_w(0.0)
+    let top_bar = row()
+        .w_full()
         .padding(10.0)
-        .radius(8.0)
-        .fill(p.elevated)
-        .border(
-            1.0,
-            if conflicts.contains_key(&led_pin) {
-                p.red
-            } else {
-                p.border
-            },
-        )
-        .gap(5.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(text("LED1").font(sans(12.0, 600.0)).color(p.text))
-                .child(
-                    row()
-                        .center_y()
-                        .gap(6.0)
-                        .child(
-                            el().key("led-dot")
-                                .size(11.0, 11.0)
-                                .radius(5.5)
-                                .fill(if led_on { p.green } else { p.border })
-                                .motion(motion::SNAPPY),
-                        )
-                        .child(
-                            text(if led_on { "ON" } else { "OFF" })
-                                .font(mono(10.5, 600.0))
-                                .color(if led_on { p.green } else { p.text_muted }),
-                        ),
-                ),
-        )
-        .child(pin_probe_row(&led_pin, s, &conflicts, p));
-
-    let btn_card = col()
-        .key("btn-user-io")
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(10.0)
-        .radius(8.0)
-        .cursor(Cursor::Pointer)
-        .focusable(true)
-        .fill(if btn_held { p.amber_bg } else { p.elevated })
-        .border(1.0, if btn_held { p.amber } else { p.border })
-        .on_press(|s: &mut AppState| s.toggle_button())
-        .gap(5.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(text("KEY1").font(sans(12.0, 600.0)).color(p.text))
-                .child(
-                    text(if btn_held { "HELD" } else { "UP" })
-                        .font(mono(10.5, 600.0))
-                        .color(if btn_held { p.amber } else { p.text_muted }),
-                ),
-        )
-        .child(pin_probe_row(&btn_pin, s, &conflicts, p));
-
-    let adc_card = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(10.0)
-        .radius(8.0)
-        .fill(p.elevated)
+        .radius(10.0)
+        .fill(p.panel)
         .border(1.0, p.border)
-        .gap(5.0)
+        .center_y()
+        .gap(8.0)
+        .child(secondary_btn(
+            "board-back",
+            ctx.t("← 返回列表", "← Back"),
+            false,
+            p,
+            |s: &mut AppState| s.close_board_editor(),
+        ))
         .child(
             row()
-                .w_full()
+                .w(170.0)
+                .h(28.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(p.elevated)
+                .border(1.0, p.border)
                 .center_y()
-                .justify_between()
-                .child(text("ADC0").font(sans(12.0, 600.0)).color(p.text))
                 .child(
-                    text(format!("{adc_val}"))
-                        .font(mono(10.5, 600.0))
-                        .color(p.accent),
+                    text_input(&s.board_name_input, mono(11.0, 600.0).lh(18.0))
+                        .key("board-name-input")
+                        .label("Board Name")
+                        .single_line()
+                        .grow(1.0)
+                        .color(p.text)
+                        .on_edit(|s: &mut AppState| &mut s.board_name_input),
                 ),
         )
+        .child(badge(&draft.soc, p.accent, p.accent_bg))
+        .child(if conflicts.is_empty() {
+            badge(ctx.t("0 冲突", "0 Conflicts"), p.green, p.green_bg)
+        } else {
+            badge(
+                &format!("{} {}", conflicts.len(), ctx.t("冲突", "Conflicts")),
+                p.red,
+                p.red_bg,
+            )
+        })
+        .child(spacer())
+        .child(secondary_btn(
+            "board-save",
+            ctx.t("保存", "Save"),
+            false,
+            p,
+            |s: &mut AppState| s.save_editing_board(false),
+        ))
+        .child(primary_btn(
+            "board-save-exit",
+            ctx.t("保存并返回", "Save & Exit"),
+            p,
+            |s: &mut AppState| s.save_editing_board(true),
+        ));
+
+    // Left Column: Categorized Peripheral Library (all 10 real peripherals)
+    let mut lib_list = col().w_full().gap(8.0);
+    // SoC switcher dropdown right at top of left palette
+    lib_list = lib_list.child(dropdown_select(
+        "editor-soc",
+        ctx.t("主控芯片", "Base SoC"),
+        &draft.soc,
+        &soc_opts,
+        s.open_dropdown.as_deref() == Some("editor-soc"),
+        p,
+        |s, soc| s.set_editor_soc(soc),
+    ));
+
+    for cat in PeripheralCategory::ALL {
+        let cat_title = match cat {
+            PeripheralCategory::Display => ctx.t("显示与灯珠", "Display"),
+            PeripheralCategory::Input => ctx.t("输入控件", "Input"),
+            PeripheralCategory::SensorStorage => ctx.t("传感器与存储", "Sensors & Storage"),
+            PeripheralCategory::Communication => ctx.t("通信接口", "Communication"),
+        };
+        let mut group = col().w_full().gap(4.0).child(section_title(cat_title, p));
+        for kind in PeripheralKind::ALL
+            .into_iter()
+            .filter(|k| k.category() == cat)
+        {
+            let label = ctx.t(kind.title_zh(), kind.title_en());
+            group = group.child(
+                row()
+                    .key(format!("lib-add-{:?}", kind))
+                    .w_full()
+                    .h(28.0)
+                    .px(9.0)
+                    .center_y()
+                    .justify_between()
+                    .radius(6.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(p.elevated)
+                    .hover_fill(p.hover)
+                    .on_press(move |s: &mut AppState| s.add_editor_peripheral(kind))
+                    .child(
+                        text(label)
+                            .font(sans(11.5, 500.0))
+                            .color(p.text)
+                            .single_line(),
+                    )
+                    .child(text("+").font(mono(12.0, 700.0)).color(p.accent)),
+            );
+        }
+        lib_list = lib_list.child(group);
+    }
+
+    let left_palette = col()
+        .w(196.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .gap(8.0)
+        .child(section_title(ctx.t("外设库", "PERIPHERALS"), p))
         .child(
-            row()
+            col()
                 .w_full()
-                .gap(4.0)
-                .child(small_btn(
-                    "adc-dn",
-                    "−512",
-                    false,
-                    false,
-                    p,
-                    |s: &mut AppState| s.adjust_adc(-512),
-                ))
-                .child(small_btn(
-                    "adc-up",
-                    "+512",
-                    false,
-                    false,
-                    p,
-                    |s: &mut AppState| s.adjust_adc(512),
-                )),
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(lib_list),
         );
 
-    card(
-        p,
-        ctx.t("板载外设交互", "BOARD INTERACTION"),
-        col().w_full().gap(10.0).child(oled_hero(s, ctx)).child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(led_card)
-                .child(btn_card)
-                .child(adc_card),
-        ),
-    )
-}
-
-fn binding_card(
-    b: &PeripheralBinding,
-    probes: &[String],
-    conflicts: &HashMap<String, Vec<String>>,
-    ctx: &UiCtx<'_>,
-) -> El {
-    let p = ctx.p;
-    let claimed = b.claimed_pins();
-    let has_conflict = claimed.iter().any(|(pin, _)| conflicts.contains_key(pin));
-    let id = b.id;
-
-    let mut controls = row().w_full().gap(6.0).center_y().flex_wrap();
-    if let Some(bus) = &b.bus {
-        controls = controls.child(small_btn(
-            format!("periph-bus-{id}"),
-            &format!("{}: {bus} ▾", ctx.t("总线", "Bus")),
-            true,
-            false,
+    // Center Column: Visual Board Canvas (same visual cards as Debug Overview!)
+    let center_canvas = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(12.0)
+        .radius(10.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .gap(10.0)
+        .child(section_title(
+            ctx.t(
+                "板子画布（点击元器件配置）",
+                "BOARD CANVAS (CLICK TO CONFIGURE)",
+            ),
             p,
-            move |s: &mut AppState| s.cycle_peripheral_bus(id),
-        ));
-    }
-    if let Some(pin) = &b.pin {
-        let pin_conflict = conflicts.contains_key(pin);
-        let probed = probes.iter().any(|x| x == pin);
-        let pin_owned = pin.clone();
-        controls = controls.child(small_btn(
-            format!("periph-pin-{id}"),
-            &format!("{}: {pin} ▾", ctx.t("引脚", "Pin")),
-            !pin_conflict,
-            pin_conflict,
-            p,
-            move |s: &mut AppState| s.cycle_peripheral_pin(id),
-        ));
-        controls = controls.child(small_btn(
-            format!("periph-probe-{id}"),
-            if probed {
-                ctx.t("◎ 已采波形", "◎ Probed")
-            } else {
-                ctx.t("○ 挂探头", "○ Probe")
-            },
-            probed,
-            false,
-            p,
-            move |s: &mut AppState| s.toggle_probe(&pin_owned),
-        ));
-    }
-    if let Some(pin2) = &b.secondary_pin {
-        let pin2_conflict = conflicts.contains_key(pin2);
-        let probed = probes.iter().any(|x| x == pin2);
-        let pin2_owned = pin2.clone();
-        controls = controls.child(small_btn(
-            format!("periph-pin2-probe-{id}"),
-            &format!("{pin2} {}", if probed { "◎" } else { "○" }),
-            probed && !pin2_conflict,
-            pin2_conflict,
-            p,
-            move |s: &mut AppState| s.toggle_probe(&pin2_owned),
-        ));
-    }
-    if let Some(addr) = b.address {
-        controls = controls.child(badge(
-            &format!("0x{addr:02X}"),
-            p.text_dim,
-            p.elevated,
-            p.border,
-        ));
-    }
-
-    let mut card_col = col()
-        .key(format!("periph-card-{id}"))
-        .w_full()
-        .padding(9.0)
-        .radius(8.0)
-        .fill(p.elevated)
-        .border(1.0, if has_conflict { p.red } else { p.border })
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(
-                    row()
-                        .center_y()
-                        .gap(8.0)
-                        .child(text(&b.name).font(mono(11.5, 700.0)).color(p.text))
-                        .child(
-                            text(b.kind.title())
-                                .font(sans(11.0, 400.0))
-                                .color(p.text_muted),
-                        ),
-                )
-                .child(small_btn(
-                    format!("periph-rm-{id}"),
-                    ctx.t("移除", "Remove"),
-                    false,
-                    true,
-                    p,
-                    move |s: &mut AppState| s.remove_peripheral(id),
-                )),
-        )
-        .child(controls);
-
-    if has_conflict {
-        let msg = claimed
-            .iter()
-            .filter_map(|(pin, _)| {
-                conflicts
-                    .get(pin)
-                    .map(|list| format!("{pin}: {}", list.join(" vs ")))
-            })
-            .collect::<Vec<_>>()
-            .join(" | ");
-        card_col = card_col.child(text(msg).font(mono(10.0, 600.0)).color(p.red));
-    }
-    card_col
-}
-
-fn oled_hero(s: &AppState, ctx: &UiCtx<'_>) -> El {
-    let p = ctx.p;
-    let has_oled = s.host.as_ref().is_some_and(|h| {
-        h.board
-            .peripherals
-            .iter()
-            .any(|x| x.kind == PeripheralKind::Ssd1306)
-    });
-    let scale = 2.4_f32;
-    let disp_w = OLED_WIDTH as f32 * scale;
-    let disp_h = OLED_HEIGHT as f32 * scale;
-
-    let screen = if has_oled {
-        el().key("oled-screen")
-            .size(disp_w, disp_h)
-            .radius(4.0)
-            .pixels(&s.oled_pixels)
-            .image_filter(ImageFilter::Nearest)
-    } else {
-        col()
-            .size(disp_w, disp_h)
-            .center()
-            .radius(4.0)
-            .fill(p.bezel)
-            .child(
-                text(ctx.t("未挂载 SSD1306", "No SSD1306 bound"))
-                    .font(sans(12.0, 600.0))
-                    .color(Color::srgb(0x94A3B8)),
-            )
-    };
-
-    let sub = match &s.host {
-        Some(h) if has_oled => {
-            let bus = h
-                .board
-                .peripherals
-                .iter()
-                .find(|x| x.kind == PeripheralKind::Ssd1306)
-                .and_then(|x| x.bus.as_deref())
-                .unwrap_or("I2C");
-            format!(
-                "{bus} · 0x3C · 128×64 · {} {}",
-                h.telemetry.oled_nonzero_bytes,
-                ctx.t("字节非零", "non-zero B")
-            )
-        }
-        _ => ctx
-            .t("可在“板子”栏目添加 SSD1306", "Add SSD1306 in Board section")
-            .to_string(),
-    };
-
-    row()
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            col()
-                .padding(7.0)
-                .radius(8.0)
-                .fill(p.bezel)
-                .border(1.0, p.border)
-                .child(screen),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(6.0)
-                .child(text("SSD1306 OLED").font(sans(13.0, 600.0)).color(p.text))
-                .child(text(sub).font(mono(10.5, 400.0)).color(p.text_muted).wrap())
-                .child(
-                    row()
-                        .gap(6.0)
-                        .child(small_btn(
-                            "btn-run-pass",
-                            ctx.t("跑至 PASS", "Run to PASS"),
-                            true,
-                            false,
-                            p,
-                            |s: &mut AppState| s.run_demo(),
-                        ))
-                        .child(small_btn(
-                            "btn-uart-ok",
-                            ctx.t("发送 \"OK\"", "Send \"OK\""),
-                            false,
-                            false,
-                            p,
-                            |s: &mut AppState| {
-                                if let Some(h) = &mut s.host {
-                                    h.send_uart_rx(b"OK");
-                                }
-                            },
-                        )),
-                ),
-        )
-}
-
-fn pin_probe_row(
-    pin: &str,
-    s: &AppState,
-    conflicts: &HashMap<String, Vec<String>>,
-    p: &crate::view::theme::Palette,
-) -> El {
-    let probed = s
-        .host
-        .as_ref()
-        .is_some_and(|h| h.board.probes.iter().any(|x| x == pin));
-    let conflict = conflicts.contains_key(pin);
-    let pin_owned = pin.to_string();
-    row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .child(
-            text(pin)
-                .font(mono(10.0, 600.0))
-                .color(if conflict { p.red } else { p.text_muted }),
-        )
-        .child(small_btn(
-            format!("wb-probe-{pin}"),
-            if probed { "◎" } else { "○" },
-            probed,
-            conflict,
-            p,
-            move |s: &mut AppState| s.toggle_probe(&pin_owned),
         ))
-}
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(render_board_canvas(draft, s, ctx, true)),
+        );
 
-fn find_pin(s: &AppState, kind: PeripheralKind, fallback: &str) -> String {
-    s.host
-        .as_ref()
-        .and_then(|h| {
-            h.board
-                .peripherals
-                .iter()
-                .find(|p| p.kind == kind)
-                .and_then(|p| p.pin.clone())
-        })
-        .unwrap_or_else(|| fallback.to_string())
+    // Right Column: Selected Component Property Inspector (with real dropdowns!)
+    let right_props = col()
+        .w(246.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(12.0)
+        .radius(10.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .gap(8.0)
+        .child(section_title(ctx.t("元器件属性", "PROPERTIES"), p))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(render_selected_properties(draft, is_riscv, s, ctx)),
+        );
+
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(10.0)
+        .child(top_bar)
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(10.0)
+                .child(left_palette)
+                .child(center_canvas)
+                .child(right_props),
+        )
 }

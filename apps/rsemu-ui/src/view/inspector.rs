@@ -120,15 +120,13 @@ fn svd_panel(s: &AppState, ctx: &UiCtx<'_>) -> El {
             &format!("● R {}", ctx.t("读", "Read")),
             p.green,
             p.green_bg,
-            p.green,
         ))
         .child(badge(
             &format!("● W {}", ctx.t("写", "Write")),
             p.amber,
             p.amber_bg,
-            p.amber,
         ))
-        .child(badge("● RW", p.accent, p.accent_bg, p.border_active));
+        .child(badge("● RW", p.accent, p.accent_bg));
 
     // Peripheral list (accessed peripherals float visually with live glowing dots)
     let mut periph_list = col().w_full().gap(3.0);

@@ -1,10 +1,12 @@
-//! `rsemu-ui`: Rune hardware workbench (`SoC` JSON manager, `Board` composer, `Debug` dual-tab
-//! IDE with live SVD MMIO heatmap, SVG transport icons, collapsible rails, Dark/Light & Zh/En).
+//! `rsemu-ui`: Rune hardware workbench (`SoC` JSON manager, 2-layer `Board` composer with
+//! per-component visual cards & real dropdowns, `Debug` dual-tab IDE with live SVD MMIO heatmap,
+//! SVG transport icons, collapsible rails, Dark/Light & Zh/En).
 
 #![forbid(unsafe_code)]
 
 mod board;
 mod catalog;
+mod components;
 mod elf_info;
 mod i18n;
 mod icons;
@@ -14,14 +16,15 @@ mod settings;
 mod sim_host;
 mod view;
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rune::{AppSpec, Pixels, TextEdit, Tx};
 
-use crate::board::{BoardConfig, PeripheralKind, cycle_bus, cycle_pin};
+use crate::board::{BoardConfig, BoardListItem, PeripheralKind, delete_board_file, list_boards};
 use crate::catalog::{
-    SocEntry, delete_soc_json, new_soc_template, read_soc_json, save_soc_json, scan_soc_catalog,
+    SocEntry, delete_soc_json, import_soc_json_file, read_soc_json, save_soc_json, scan_soc_catalog,
 };
 use crate::elf_info::find_symbol_addr;
 use crate::i18n::Language;
@@ -41,6 +44,13 @@ pub enum Section {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoardSubPage {
+    #[default]
+    List,
+    Editor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DebugTab {
     #[default]
     Overview,
@@ -56,6 +66,7 @@ pub enum RightTab {
 
 pub struct AppState {
     pub section: Section,
+    pub board_subpage: BoardSubPage,
     pub debug_tab: DebugTab,
     pub right_tab: RightTab,
     pub settings: UiSettings,
@@ -64,6 +75,7 @@ pub struct AppState {
     pub running: bool,
     pub host: Option<SimHost>,
     pub catalog: Vec<SocEntry>,
+    pub boards: Vec<BoardListItem>,
     pub oled_pixels: Pixels,
     oled_rev: u64,
     pub status_banner: Option<String>,
@@ -73,14 +85,24 @@ pub struct AppState {
     pub uart_input: TextEdit,
     pub fw_path_input: TextEdit,
     pub soc_search_input: TextEdit,
+    pub soc_import_path_input: TextEdit,
     pub mem_addr_input: TextEdit,
     pub soc_name_input: TextEdit,
     pub soc_family_input: TextEdit,
     pub soc_json_input: TextEdit,
+    pub board_name_input: TextEdit,
 
     // SoC editor state
     pub selected_soc_edit_name: String,
     pub confirm_delete_soc: bool,
+    pub collapsed_vendors: HashSet<String>,
+
+    // Board editor state
+    pub editing_board: Option<BoardConfig>,
+    pub editing_board_path: Option<PathBuf>,
+    pub selected_component_id: Option<u32>,
+    pub open_dropdown: Option<String>,
+    pub confirm_delete_board: Option<String>,
 
     // Cached SVD & memory state
     pub selected_svd_periph: String,
@@ -101,8 +123,10 @@ impl AppState {
         let root = repo_root();
         let settings = UiSettings::load(&root.join("configs/ui_settings.json"));
         let catalog = scan_soc_catalog(&root);
+        let boards = list_boards(&root);
         let mut s = Self {
             section: Section::Debug,
+            board_subpage: BoardSubPage::List,
             debug_tab: DebugTab::Overview,
             right_tab: RightTab::Svd,
             settings,
@@ -111,6 +135,7 @@ impl AppState {
             running: false,
             host: None,
             catalog,
+            boards,
             oled_pixels: Pixels::new(),
             oled_rev: 0,
             status_banner: None,
@@ -118,12 +143,20 @@ impl AppState {
             uart_input: TextEdit::new(""),
             fw_path_input: TextEdit::new(""),
             soc_search_input: TextEdit::new(""),
+            soc_import_path_input: TextEdit::new(""),
             mem_addr_input: TextEdit::new(""),
             soc_name_input: TextEdit::new(""),
             soc_family_input: TextEdit::new("stm32f4"),
             soc_json_input: TextEdit::new(""),
+            board_name_input: TextEdit::new(""),
             selected_soc_edit_name: String::new(),
             confirm_delete_soc: false,
+            collapsed_vendors: HashSet::new(),
+            editing_board: None,
+            editing_board_path: None,
+            selected_component_id: None,
+            open_dropdown: None,
+            confirm_delete_board: None,
             selected_svd_periph: String::new(),
             selected_svd_reg: String::new(),
             cached_svd_val: 0,
@@ -138,6 +171,25 @@ impl AppState {
     pub fn set_section(&mut self, section: Section) {
         self.section = section;
         self.confirm_delete_soc = false;
+        self.confirm_delete_board = None;
+        self.open_dropdown = None;
+        if section == Section::Board {
+            self.boards = list_boards(&repo_root());
+        }
+    }
+
+    pub fn toggle_dropdown(&mut self, id: &str) {
+        if self.open_dropdown.as_deref() == Some(id) {
+            self.open_dropdown = None;
+        } else {
+            self.open_dropdown = Some(id.to_string());
+        }
+    }
+
+    pub fn toggle_vendor_group(&mut self, vendor: &str) {
+        if !self.collapsed_vendors.remove(vendor) {
+            self.collapsed_vendors.insert(vendor.to_string());
+        }
     }
 
     pub fn set_debug_tab_debugger(&mut self) {
@@ -200,6 +252,8 @@ impl AppState {
         }
     }
 
+    // ── SoC JSON management ─────────────────────────────────────────────────
+
     pub fn open_soc_in_editor(&mut self, soc_name: &str) {
         self.confirm_delete_soc = false;
         let Some(entry) = self.catalog.iter().find(|e| e.name == soc_name).cloned() else {
@@ -216,13 +270,25 @@ impl AppState {
         }
     }
 
-    pub fn new_soc_draft(&mut self) {
-        self.confirm_delete_soc = false;
-        self.selected_soc_edit_name.clear();
-        let name = "stm32f4_custom";
-        self.soc_name_input = TextEdit::new(name);
-        self.soc_family_input = TextEdit::new("stm32f4");
-        self.soc_json_input = TextEdit::new(new_soc_template(name));
+    pub fn import_soc_from_input(&mut self) {
+        let raw = self.soc_import_path_input.text.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        self.import_soc_path(PathBuf::from(raw));
+    }
+
+    pub fn import_soc_path(&mut self, path: PathBuf) {
+        let root = repo_root();
+        match import_soc_json_file(&root, &path) {
+            Ok((name, _family, _dest)) => {
+                self.catalog = scan_soc_catalog(&root);
+                self.soc_import_path_input = TextEdit::new("");
+                self.open_soc_in_editor(&name);
+                self.show_info(format!("Imported {name}"));
+            }
+            Err(err) => self.show_error(err),
+        }
     }
 
     pub fn save_soc_draft(&mut self) {
@@ -264,6 +330,278 @@ impl AppState {
             Err(err) => self.show_error(err),
         }
     }
+
+    // ── Two-layer Board List & Board Editor ─────────────────────────────────
+
+    pub fn create_new_board(&mut self) {
+        let idx = self.boards.len() + 1;
+        let name = format!("custom-board-{idx}");
+        let mut cfg =
+            BoardConfig::default_for("stm32f407", BoardPreset::Stm32f4.fw_rel_path(), false);
+        cfg.name = name.clone();
+        self.selected_component_id = cfg.peripherals.first().map(|p| p.id);
+        self.board_name_input = TextEdit::new(name);
+        self.editing_board = Some(cfg);
+        self.editing_board_path = None;
+        self.open_dropdown = None;
+        self.confirm_delete_board = None;
+        self.board_subpage = BoardSubPage::Editor;
+    }
+
+    pub fn open_board_editor(&mut self, path: &Path) {
+        match BoardConfig::load_json(path) {
+            Ok(cfg) => {
+                self.selected_component_id = cfg.peripherals.first().map(|p| p.id);
+                self.board_name_input = TextEdit::new(cfg.name.clone());
+                self.editing_board = Some(cfg);
+                self.editing_board_path = Some(path.to_path_buf());
+                self.open_dropdown = None;
+                self.confirm_delete_board = None;
+                self.board_subpage = BoardSubPage::Editor;
+            }
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub fn close_board_editor(&mut self) {
+        self.board_subpage = BoardSubPage::List;
+        self.editing_board = None;
+        self.editing_board_path = None;
+        self.selected_component_id = None;
+        self.open_dropdown = None;
+        self.boards = list_boards(&repo_root());
+    }
+
+    pub fn save_editing_board(&mut self, exit_after: bool) {
+        let Some(mut cfg) = self.editing_board.clone() else {
+            return;
+        };
+        let raw_name = self.board_name_input.text.trim().to_string();
+        if raw_name.is_empty() {
+            self.show_error("Board name cannot be empty");
+            return;
+        }
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        cfg.name = safe_name.clone();
+        let root = repo_root();
+        let dest = root
+            .join("configs/boards")
+            .join(format!("{safe_name}.json"));
+        match cfg.save_json(&dest) {
+            Ok(()) => {
+                // Remove old file if renamed
+                if let Some(old) = &self.editing_board_path
+                    && old != &dest
+                {
+                    let _ = delete_board_file(old);
+                }
+                self.editing_board = Some(cfg.clone());
+                self.editing_board_path = Some(dest.clone());
+                self.board_name_input = TextEdit::new(safe_name);
+                self.boards = list_boards(&root);
+                self.show_info(format!("Saved board {}", dest.display()));
+                if exit_after {
+                    self.close_board_editor();
+                }
+            }
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub fn load_board_for_debug(&mut self, path: &Path) {
+        match BoardConfig::load_json(path) {
+            Ok(cfg) => {
+                let root = repo_root();
+                let fw_path = if cfg.firmware.is_empty() {
+                    let preset = if cfg.is_riscv() {
+                        BoardPreset::Esp32c3
+                    } else {
+                        BoardPreset::Stm32f4
+                    };
+                    root.join(preset.fw_rel_path())
+                } else {
+                    let p = PathBuf::from(&cfg.firmware);
+                    if p.is_absolute() { p } else { root.join(p) }
+                };
+                self.running = false;
+                self.project_name = cfg.name.clone();
+                match SimHost::load_custom(&cfg.soc, &fw_path, cfg.clone()) {
+                    Ok(host) => {
+                        self.install_host(host);
+                        self.section = Section::Debug;
+                        self.debug_tab = DebugTab::Overview;
+                        self.show_info(format!("Loaded board {}", cfg.name));
+                    }
+                    Err(err) => self.show_error(err),
+                }
+            }
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub fn delete_board(&mut self, name: &str, path: &Path) {
+        if self.confirm_delete_board.as_deref() != Some(name) {
+            self.confirm_delete_board = Some(name.to_string());
+            return;
+        }
+        match delete_board_file(path) {
+            Ok(()) => {
+                self.confirm_delete_board = None;
+                self.boards = list_boards(&repo_root());
+                self.show_info(format!("Deleted board {name}"));
+            }
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub fn set_editor_soc(&mut self, soc: String) {
+        if let Some(board) = &mut self.editing_board {
+            let was_riscv = board.is_riscv();
+            board.soc = soc.clone();
+            let now_riscv = board.is_riscv();
+            if was_riscv != now_riscv {
+                let fw = if now_riscv {
+                    BoardPreset::Esp32c3.fw_rel_path()
+                } else {
+                    BoardPreset::Stm32f4.fw_rel_path()
+                };
+                let name = board.name.clone();
+                let mut rebuilt = BoardConfig::default_for(&soc, fw, now_riscv);
+                rebuilt.name = name;
+                self.selected_component_id = rebuilt.peripherals.first().map(|p| p.id);
+                *board = rebuilt;
+            }
+        }
+    }
+
+    pub fn add_editor_peripheral(&mut self, kind: PeripheralKind) {
+        if let Some(board) = &mut self.editing_board {
+            let is_riscv = board.is_riscv();
+            let id = board.add_peripheral(kind, is_riscv);
+            self.selected_component_id = Some(id);
+            self.open_dropdown = None;
+        }
+    }
+
+    pub fn remove_editor_peripheral(&mut self, id: u32) {
+        if let Some(board) = &mut self.editing_board {
+            board.remove_peripheral(id);
+            if self.selected_component_id == Some(id) {
+                self.selected_component_id = board.peripherals.first().map(|p| p.id);
+            }
+            self.open_dropdown = None;
+        }
+    }
+
+    pub fn move_editor_peripheral(&mut self, id: u32, delta: isize) {
+        if let Some(board) = &mut self.editing_board {
+            board.move_peripheral(id, delta);
+        }
+    }
+
+    pub fn select_editor_component(&mut self, id: u32) {
+        self.selected_component_id = Some(id);
+        self.open_dropdown = None;
+    }
+
+    pub fn set_editor_pin(&mut self, id: u32, is_secondary: bool, pin: String) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            if is_secondary {
+                p.secondary_pin = Some(pin);
+            } else {
+                p.pin = Some(pin);
+            }
+        }
+    }
+
+    pub fn set_editor_bus(&mut self, id: u32, bus: String, pin: String, secondary: Option<String>) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.bus = Some(bus);
+            p.pin = Some(pin);
+            p.secondary_pin = secondary;
+        }
+    }
+
+    pub fn set_editor_address(&mut self, id: u32, addr: u8) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.address = Some(addr);
+        }
+    }
+
+    pub fn set_editor_color(&mut self, id: u32, color: String) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.color = color;
+        }
+    }
+
+    pub fn set_editor_active_high(&mut self, id: u32, active_high: bool) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.active_high = active_high;
+        }
+    }
+
+    pub fn set_editor_pull_up(&mut self, id: u32, pull_up: bool) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.pull_up = pull_up;
+        }
+    }
+
+    pub fn set_editor_baud(&mut self, id: u32, baud: u32) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.baud = baud;
+        }
+    }
+
+    pub fn set_editor_size_kb(&mut self, id: u32, size_kb: u32) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.size_kb = size_kb;
+        }
+    }
+
+    pub fn set_editor_xor_mask(&mut self, id: u32, mask: u8) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.xor_mask = mask;
+        }
+    }
+
+    pub fn toggle_editor_probe(&mut self, pin: &str) {
+        if let Some(board) = &mut self.editing_board {
+            if let Some(idx) = board.probes.iter().position(|p| p == pin) {
+                board.probes.remove(idx);
+            } else {
+                board.probes.push(pin.to_string());
+            }
+        }
+    }
+
+    // ── Project & Firmware ──────────────────────────────────────────────────
 
     pub fn save_project(&mut self) {
         let Some(host) = &self.host else {
@@ -355,34 +693,7 @@ impl AppState {
         }
     }
 
-    pub fn reload_with_current_board(&mut self) {
-        let Some(host) = &self.host else {
-            return;
-        };
-        let soc = host.soc_name.clone();
-        let fw = host.fw_path.clone();
-        let board = host.board.clone();
-        match SimHost::load_custom(&soc, &fw, board) {
-            Ok(next) => {
-                self.install_host(next);
-                self.show_info("Reloaded board bindings");
-            }
-            Err(err) => self.show_error(err),
-        }
-    }
-
-    pub fn save_board_json(&mut self) {
-        let Some(host) = &self.host else {
-            return;
-        };
-        let path = repo_root()
-            .join("configs/boards")
-            .join(format!("{}.json", host.board.name));
-        match host.board.save_json(&path) {
-            Ok(()) => self.show_info(format!("Saved board {}", path.display())),
-            Err(err) => self.show_error(err),
-        }
-    }
+    // ── Runtime interaction ─────────────────────────────────────────────────
 
     pub fn step_once(&mut self, insns: u64) {
         if let Some(host) = &mut self.host {
@@ -413,6 +724,13 @@ impl AppState {
         }
     }
 
+    pub fn adjust_temp(&mut self, delta: f32) {
+        if let Some(host) = &mut self.host {
+            let next = host.tmp102_temp_c + delta;
+            host.set_temp_c(next);
+        }
+    }
+
     pub fn send_uart_input(&mut self) {
         let text = self.uart_input.text.clone();
         if text.is_empty() {
@@ -424,36 +742,6 @@ impl AppState {
             host.send_uart_rx(&payload);
         }
         self.uart_input = TextEdit::new("");
-    }
-
-    pub fn add_peripheral(&mut self, kind: PeripheralKind) {
-        if let Some(host) = &mut self.host {
-            host.board.add_peripheral(kind, host.is_riscv);
-        }
-    }
-
-    pub fn remove_peripheral(&mut self, id: u32) {
-        if let Some(host) = &mut self.host {
-            host.board.remove_peripheral(id);
-        }
-    }
-
-    pub fn cycle_peripheral_pin(&mut self, id: u32) {
-        if let Some(host) = &mut self.host {
-            let is_riscv = host.is_riscv;
-            if let Some(p) = host.board.peripherals.iter_mut().find(|x| x.id == id) {
-                p.pin = Some(cycle_pin(p.pin.as_deref(), is_riscv));
-            }
-        }
-    }
-
-    pub fn cycle_peripheral_bus(&mut self, id: u32) {
-        if let Some(host) = &mut self.host {
-            let is_riscv = host.is_riscv;
-            if let Some(p) = host.board.peripherals.iter_mut().find(|x| x.id == id) {
-                cycle_bus(p, is_riscv);
-            }
-        }
     }
 
     pub fn toggle_probe(&mut self, pin: &str) {
@@ -638,16 +926,35 @@ fn scene_debugger(s: &mut AppState) {
     s.set_debug_tab_debugger();
 }
 
-fn scene_soc(s: &mut AppState) {
-    s.settings.theme = ThemeMode::Dark;
+fn scene_soc_light(s: &mut AppState) {
+    s.settings.theme = ThemeMode::Light;
     s.settings.lang = Language::Zh;
+    s.settings.left_collapsed = false;
     s.section = Section::Soc;
 }
 
-fn scene_board(s: &mut AppState) {
+fn scene_board_list(s: &mut AppState) {
     s.settings.theme = ThemeMode::Dark;
     s.settings.lang = Language::Zh;
-    s.section = Section::Board;
+    s.settings.left_collapsed = false;
+    s.set_section(Section::Board);
+    s.board_subpage = BoardSubPage::List;
+}
+
+fn scene_board_editor(s: &mut AppState) {
+    s.settings.theme = ThemeMode::Dark;
+    s.settings.lang = Language::Zh;
+    s.settings.left_collapsed = false;
+    s.set_section(Section::Board);
+    if let Some(first) = s.boards.first().cloned() {
+        s.open_board_editor(&first.path);
+    } else {
+        s.create_new_board();
+    }
+    // Open the I2C address dropdown on the selected OLED component to showcase real dropdowns.
+    if let Some(id) = s.selected_component_id {
+        s.open_dropdown = Some(format!("oled-addr-{id}"));
+    }
 }
 
 fn scene_settings_light_en(s: &mut AppState) {
@@ -663,8 +970,9 @@ fn main() {
         scenes: &[
             ("overview", scene_overview),
             ("debugger", scene_debugger),
-            ("soc", scene_soc),
-            ("board", scene_board),
+            ("soc-light", scene_soc_light),
+            ("board-list", scene_board_list),
+            ("board-editor", scene_board_editor),
             ("settings-light", scene_settings_light_en),
         ],
         ..AppSpec::new(

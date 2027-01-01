@@ -1,6 +1,6 @@
 //! Top-level shell: collapsible left nav rail (`SoC / Board / Debug / Settings`),
-//! colored SVG transport icon toolbar (`▶` green, `⏸` orange, `■` red), tabbed `Debug` view
-//! (`Project & Overview` + `Debugger & Logic`), and collapsible right SVD heatmap sidebar.
+//! SVG transport controls (`▶` green, `⏸` orange, `■` red, `▶|` cyan), tabbed `Debug` view
+//! (reusing `components::render_board_canvas`), and collapsible right SVD heatmap sidebar.
 
 mod debug_view;
 mod inspector;
@@ -8,15 +8,15 @@ mod logic_view;
 mod peripherals_view;
 mod settings_view;
 mod soc_view;
-mod theme;
+pub mod theme;
 
 use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text, text_input};
 
-use crate::sim_host::BoardPreset;
+use crate::components::render_board_canvas;
 use crate::{AppState, DebugTab, Section, icons};
 use theme::{
-    UiCtx, action_btn, badge, format_count, format_time_us, icon_btn, mono, palette, sans,
-    section_title, small_btn, status_color,
+    UiCtx, badge, card, format_count, format_time_us, icon_btn, mono, palette, primary_btn, sans,
+    secondary_btn, section_title, small_btn, status_color,
 };
 
 pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
@@ -28,7 +28,7 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
 
     let main_content = match s.section {
         Section::Soc => soc_view::soc_library_view(s, &ctx),
-        Section::Board => peripherals_view::board_composer_view(s, &ctx),
+        Section::Board => peripherals_view::board_section_view(s, &ctx),
         Section::Debug => debug_section_view(s, &ctx),
         Section::Settings => settings_view::settings_view(s, &ctx),
     };
@@ -53,14 +53,6 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
                 } else {
                     p.accent_bg
                 })
-                .border(
-                    1.0,
-                    if s.banner_is_error {
-                        p.red
-                    } else {
-                        p.border_active
-                    },
-                )
                 .justify_between()
                 .center_y()
                 .child(
@@ -99,7 +91,6 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
         .child(left_nav_rail(s, &ctx))
         .child(center_col);
 
-    // Right SVD heatmap sidebar is visible in `Debug` (and collapsible anytime).
     if s.section == Section::Debug {
         body = body.child(inspector::right_sidebar(s, &ctx));
     }
@@ -111,7 +102,13 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
         .fill(p.bg)
         .on_drop_files(|s: &mut AppState, files, _tx| {
             if let Some(first) = files.first() {
-                s.load_firmware_path(first.clone());
+                if first.extension().and_then(|e| e.to_str()) == Some("json")
+                    && s.section == Section::Soc
+                {
+                    s.import_soc_path(first.clone());
+                } else {
+                    s.load_firmware_path(first.clone());
+                }
             }
         })
         .child(toolbar(s, &ctx))
@@ -131,13 +128,11 @@ fn toolbar(s: &AppState, ctx: &UiCtx<'_>) -> El {
     };
     let dot_c = status_color(p, status_label);
 
-    // Colored SVG transport buttons: Green Play, Orange Pause, Red Stop, Cyan Step
     let play_btn = icon_btn(
         "btn-run",
         ctx.t("运行", "Run"),
         icons::play(15.0, p.green),
-        if s.running { p.green_bg } else { p.elevated },
-        if s.running { p.green } else { p.border },
+        if s.running { p.green_bg } else { p.control },
         p,
         |s: &mut AppState, tx: &mut Tx| {
             if s.host.is_some() {
@@ -154,37 +149,26 @@ fn toolbar(s: &AppState, ctx: &UiCtx<'_>) -> El {
         if !s.running && status_label == "PAUSED" {
             p.amber_bg
         } else {
-            p.elevated
-        },
-        if !s.running && status_label == "PAUSED" {
-            p.amber
-        } else {
-            p.border
+            p.control
         },
         p,
-        |s: &mut AppState| {
-            s.pause_machine();
-        },
+        |s: &mut AppState| s.pause_machine(),
     );
 
     let stop_btn = icon_btn(
         "btn-stop",
         ctx.t("停止并复位", "Stop and Reset"),
         icons::stop(14.0, p.red),
-        p.elevated,
-        p.border,
+        p.control,
         p,
-        |s: &mut AppState| {
-            s.stop_and_reset();
-        },
+        |s: &mut AppState| s.stop_and_reset(),
     );
 
     let step_btn = icon_btn(
         "btn-step",
         ctx.t("单步", "Step"),
         icons::step(15.0, p.accent),
-        p.elevated,
-        p.border,
+        p.control,
         p,
         |s: &mut AppState| {
             s.running = false;
@@ -202,18 +186,17 @@ fn toolbar(s: &AppState, ctx: &UiCtx<'_>) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
         .child(el().size(8.0, 8.0).radius(4.0).fill(p.accent))
         .child(text("rsemu").font(sans(14.5, 700.0)).color(p.text))
-        .child(badge(soc_label, p.accent, p.accent_bg, p.border_active))
-        .child(badge(arch_label, p.text_dim, p.elevated, p.border))
+        .child(badge(soc_label, p.accent, p.accent_bg))
+        .child(badge(arch_label, p.text_dim, p.control))
         .child(spacer())
         .child(
             row()
                 .center_y()
                 .gap(5.0)
-                .px(8.0)
-                .h(26.0)
-                .radius(13.0)
+                .px(9.0)
+                .h(24.0)
+                .radius(12.0)
                 .fill(p.elevated)
-                .border(1.0, p.border)
                 .child(el().size(6.0, 6.0).radius(3.0).fill(dot_c))
                 .child(
                     text(status_label)
@@ -222,7 +205,7 @@ fn toolbar(s: &AppState, ctx: &UiCtx<'_>) -> El {
                         .single_line(),
                 ),
         )
-        .child(action_btn(
+        .child(secondary_btn(
             "btn-speed",
             s.speed.label(),
             false,
@@ -235,18 +218,19 @@ fn toolbar(s: &AppState, ctx: &UiCtx<'_>) -> El {
         .child(pause_btn)
         .child(stop_btn)
         .child(step_btn)
-        .child(badge("GDB :3333", p.text_muted, p.elevated, p.border))
+        .child(badge("GDB :3333", p.text_muted, p.elevated))
 }
 
 fn left_nav_rail(s: &AppState, ctx: &UiCtx<'_>) -> El {
     let p = ctx.p;
     let collapsed = s.settings.left_collapsed;
-    let width = if collapsed { 48.0 } else { 132.0 };
+    let width = if collapsed { 48.0 } else { 126.0 };
 
     let nav_item = |key: &'static str, target: Section, label: &'static str, icon_el: El| -> El {
         let active = s.section == target;
         let mut r = row()
             .key(key)
+            .label(label)
             .w_full()
             .h(36.0)
             .px(if collapsed { 0.0 } else { 10.0 })
@@ -255,8 +239,7 @@ fn left_nav_rail(s: &AppState, ctx: &UiCtx<'_>) -> El {
             .radius(7.0)
             .cursor(Cursor::Pointer)
             .focusable(true)
-            .fill(if active { p.accent_bg } else { p.elevated })
-            .border(1.0, if active { p.border_active } else { p.border })
+            .fill(if active { p.accent_bg } else { p.sidebar })
             .hover_fill(if active { p.accent_bg } else { p.hover })
             .on_press(move |s: &mut AppState| s.set_section(target));
         if collapsed {
@@ -315,19 +298,18 @@ fn left_nav_rail(s: &AppState, ctx: &UiCtx<'_>) -> El {
         .padding(7.0)
         .radius(10.0)
         .fill(p.sidebar)
-        .border(1.0, p.border)
-        .gap(6.0)
+        .gap(5.0)
         .child(collapse_btn)
         .child(nav_item(
             "nav-soc",
             Section::Soc,
-            ctx.t("SoC", "SoC"),
+            "SoC",
             icons::chip(16.0, c_soc),
         ))
         .child(nav_item(
             "nav-board",
             Section::Board,
-            ctx.t("板子", "Board"),
+            ctx.t("板子", "Boards"),
             icons::board(16.0, c_board),
         ))
         .child(nav_item(
@@ -352,14 +334,14 @@ fn debug_section_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(action_btn(
+        .child(secondary_btn(
             "dbg-tab-overview",
             ctx.t("工程与概览", "Project & Overview"),
             s.debug_tab == DebugTab::Overview,
             p,
             |s: &mut AppState| s.debug_tab = DebugTab::Overview,
         ))
-        .child(action_btn(
+        .child(secondary_btn(
             "dbg-tab-debugger",
             ctx.t("调试与波形", "Debug & Logic"),
             s.debug_tab == DebugTab::Debugger,
@@ -393,23 +375,6 @@ fn debug_section_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
 fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
     let p = ctx.p;
 
-    // Project save / load & firmware card
-    let mut presets = row().w_full().gap(5.0).flex_wrap();
-    for preset in BoardPreset::ALL {
-        let active = s
-            .host
-            .as_ref()
-            .is_some_and(|h| h.soc_name == preset.soc_name());
-        presets = presets.child(small_btn(
-            format!("preset-{}", preset.soc_name()),
-            preset.label(),
-            active,
-            false,
-            p,
-            move |s: &mut AppState| s.select_preset(preset),
-        ));
-    }
-
     let (insns, vtime, clk, syms) = match &s.host {
         Some(h) => (
             format_count(h.telemetry.total_insns),
@@ -436,25 +401,28 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                 .child(
                     row()
                         .gap(6.0)
-                        .child(small_btn(
-                            "btn-save-project",
-                            ctx.t("保存工程", "Save Project"),
-                            true,
+                        .child(secondary_btn(
+                            "btn-run-pass",
+                            ctx.t("跑至 PASS", "Run to PASS"),
                             false,
                             p,
-                            |s: &mut AppState| s.save_project(),
+                            |s: &mut AppState| s.run_demo(),
                         ))
-                        .child(small_btn(
+                        .child(secondary_btn(
                             "btn-load-project",
                             ctx.t("打开上次工程", "Load Last"),
                             false,
-                            false,
                             p,
                             |s: &mut AppState| s.load_last_project(),
+                        ))
+                        .child(primary_btn(
+                            "btn-save-project",
+                            ctx.t("保存工程", "Save Project"),
+                            p,
+                            |s: &mut AppState| s.save_project(),
                         )),
                 ),
         )
-        .child(presets)
         .child(
             row()
                 .w_full()
@@ -464,9 +432,9 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                     row()
                         .grow(1.0)
                         .min_w(0.0)
-                        .h(26.0)
+                        .h(28.0)
                         .px(8.0)
-                        .radius(5.0)
+                        .radius(6.0)
                         .fill(p.elevated)
                         .border(1.0, p.border)
                         .center_y()
@@ -479,8 +447,8 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                                 .color(p.text)
                                 .placeholder(
                                     ctx.t(
-                                        "拖放 .elf/.bin 到窗口或粘贴路径...",
-                                        "Drop .elf/.bin or paste path...",
+                                        "拖放 .elf/.bin 到窗口或输入路径...",
+                                        "Drop .elf/.bin or enter path...",
                                     ),
                                     p.text_muted,
                                 )
@@ -488,10 +456,9 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                                 .on_submit(|s: &mut AppState, _| s.load_firmware_from_input()),
                         ),
                 )
-                .child(small_btn(
+                .child(secondary_btn(
                     "btn-load-fw",
                     ctx.t("加载固件", "Load"),
-                    true,
                     false,
                     p,
                     |s: &mut AppState| {
@@ -509,6 +476,15 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                 .child(stat_inline(ctx.t("符号", "SYMS"), &syms, p)),
         );
 
+    let board_panel = match &s.host {
+        Some(h) => card(
+            p,
+            ctx.t("板载外设面板", "BOARD PANEL"),
+            render_board_canvas(&h.board, s, ctx, false),
+        ),
+        None => card(p, ctx.t("板载外设面板", "BOARD PANEL"), col()),
+    };
+
     let uart_text = s
         .host
         .as_ref()
@@ -519,7 +495,7 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
     let uart_card = col()
         .w_full()
         .grow(1.0)
-        .min_h(120.0)
+        .min_h(110.0)
         .padding(12.0)
         .radius(10.0)
         .fill(p.panel)
@@ -530,7 +506,7 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(section_title(ctx.t("UART 双向终端", "UART TERMINAL"), p))
+                .child(section_title(ctx.t("UART 终端", "UART TERMINAL"), p))
                 .child(small_btn(
                     "btn-clear-uart",
                     ctx.t("清空", "Clear"),
@@ -552,7 +528,6 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                 .padding(8.0)
                 .radius(6.0)
                 .fill(p.terminal)
-                .border(1.0, p.border)
                 .scroll(ScrollSpec { stick_bottom: true })
                 .child(
                     text(uart_text)
@@ -570,9 +545,9 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                     row()
                         .grow(1.0)
                         .min_w(0.0)
-                        .h(26.0)
+                        .h(28.0)
                         .px(8.0)
-                        .radius(5.0)
+                        .radius(6.0)
                         .fill(p.elevated)
                         .border(1.0, p.border)
                         .center_y()
@@ -591,10 +566,9 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                                 .on_submit(|s: &mut AppState, _| s.send_uart_input()),
                         ),
                 )
-                .child(action_btn(
+                .child(primary_btn(
                     "btn-uart-send",
                     ctx.t("发送", "Send"),
-                    true,
                     p,
                     |s: &mut AppState| {
                         s.send_uart_input();
@@ -608,7 +582,7 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
         .min_h(0.0)
         .gap(8.0)
         .child(project_card)
-        .child(peripherals_view::overview_board_card(s, ctx))
+        .child(board_panel)
         .child(uart_card)
 }
 

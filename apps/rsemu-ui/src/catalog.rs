@@ -14,6 +14,19 @@ pub struct SocEntry {
     pub is_riscv: bool,
 }
 
+impl SocEntry {
+    /// Vendor display group used for collapsible tree headers in the `SoC` section.
+    pub fn vendor(&self) -> &'static str {
+        if self.name.starts_with("stm32") || self.family.starts_with("stm32") {
+            "ST (STM32)"
+        } else if self.name.starts_with("esp32") || self.family.starts_with("esp32") {
+            "Espressif (ESP32)"
+        } else {
+            "Other"
+        }
+    }
+}
+
 /// Scans `configs/soc/` recursively and returns a sorted catalog of SoC manifests.
 pub fn scan_soc_catalog(repo_root: &Path) -> Vec<SocEntry> {
     let soc_root = repo_root.join("configs/soc");
@@ -125,6 +138,30 @@ pub fn save_soc_json(
     Ok(path)
 }
 
+/// Imports an external SoC JSON file, validates its schema, and copies it into `configs/soc/`.
+pub fn import_soc_json_file(
+    repo_root: &Path,
+    src_path: &Path,
+) -> Result<(String, String, PathBuf), String> {
+    let raw = read_soc_json(src_path)?;
+    let parsed = SocBuilder::load_config_str(&raw)?;
+    let name = parsed.id.trim().to_string();
+    let family = if name.starts_with("stm32f1") {
+        "stm32f1"
+    } else if name.starts_with("stm32f4") {
+        "stm32f4"
+    } else if name.starts_with("stm32g4") {
+        "stm32g4"
+    } else if name.starts_with("esp32") {
+        "esp32"
+    } else {
+        "core"
+    }
+    .to_string();
+    let dst = save_soc_json(repo_root, &family, &name, &raw)?;
+    Ok((name, family, dst))
+}
+
 /// Deletes an SoC JSON manifest file from disk.
 pub fn delete_soc_json(path: &Path) -> Result<(), String> {
     if !path.exists() {
@@ -134,6 +171,7 @@ pub fn delete_soc_json(path: &Path) -> Result<(), String> {
 }
 
 /// Minimal valid STM32-style JSON template for adding a brand new chip definition.
+#[cfg(test)]
 pub fn new_soc_template(name: &str) -> String {
     format!(
         r#"{{
