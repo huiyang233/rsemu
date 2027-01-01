@@ -11,7 +11,9 @@ pub mod sim;
 pub mod target;
 pub mod time;
 
-pub use address_space::{AddressSpace, AliasRegion, BitBandRegion, DispatchEnv, MemorySegment};
+pub use address_space::{
+    AddressSpace, AliasRegion, BitBandRegion, DispatchEnv, MemorySegment, MmioAccessEntry,
+};
 pub use bus::traits::{
     AnalogSink, AnalogSource, FrameUpdate, GpioListener, I2cSlave, ParallelDevice, SpiSlave,
     UartDevice,

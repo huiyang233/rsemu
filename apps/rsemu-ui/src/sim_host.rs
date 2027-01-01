@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rsemu_core::{
-    AccessWidth, FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, SimMachine, SpiSlave,
-    StopReason, UartDevice,
+    AccessWidth, FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, MmioAccessEntry, SimMachine,
+    SpiSlave, StopReason, UartDevice,
 };
 use rsemu_peripherals::ssd1306::Ssd1306I2c;
 use rsemu_soc::schema::parse_u64_addr;
@@ -171,6 +171,27 @@ pub struct MemRegionInfo {
     pub name: String,
     pub start: u32,
     pub size: usize,
+}
+
+/// Live MMIO access heat state displayed in the SVD sidebar ("lights up where accessed").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MmioHeat {
+    #[default]
+    Idle,
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl MmioHeat {
+    pub fn from_flags(read: bool, write: bool) -> Self {
+        match (read, write) {
+            (true, true) => Self::ReadWrite,
+            (true, false) => Self::Read,
+            (false, true) => Self::Write,
+            (false, false) => Self::Idle,
+        }
+    }
 }
 
 /// Diagnostic card displayed when execution hits a fatal fault.
@@ -581,6 +602,7 @@ impl SimHost {
 
         let (mut machine, handles) =
             SocBuilder::build_with_engine(&config, svd_xml.as_deref(), devices, CpuEngine::Interp)?;
+        machine.address_space_mut().enable_mmio_trace(true);
 
         let default_load = parse_u64_addr(&config.entry_addr)?;
         let image = FirmwareLoader::load_file(fw_path, default_load)?;
@@ -849,6 +871,37 @@ impl SimHost {
     /// Reads a live 32-bit MMIO register value (used by the SVD Register Browser).
     pub fn read_mmio_u32(&mut self, addr: u64) -> Option<u32> {
         self.machine.read_mmio(addr, AccessWidth::Word).ok()
+    }
+
+    /// Returns recorded MMIO access info for a single SVD register address.
+    pub fn mmio_access(&self, addr: u64) -> Option<MmioAccessEntry> {
+        self.machine.address_space().mmio_access(addr)
+    }
+
+    /// Returns live MMIO heat status for a single SVD register address.
+    pub fn mmio_reg_heat(&self, addr: u64) -> (MmioHeat, u64) {
+        match self.mmio_access(addr) {
+            Some(entry) => {
+                let latest = entry.last_read_seq.max(entry.last_write_seq);
+                (
+                    MmioHeat::from_flags(entry.read_count > 0, entry.write_count > 0),
+                    latest,
+                )
+            }
+            None => (MmioHeat::Idle, 0),
+        }
+    }
+
+    /// Returns live MMIO heat status across an entire peripheral's `[base, base + 0x400)` range.
+    pub fn mmio_periph_heat(&self, base: u64, span: u64) -> (MmioHeat, u64) {
+        match self
+            .machine
+            .address_space()
+            .mmio_range_summary(base, base.saturating_add(span.max(0x400)))
+        {
+            Some((latest, read, write)) => (MmioHeat::from_flags(read, write), latest),
+            None => (MmioHeat::Idle, 0),
+        }
     }
 
     /// Flips a single bit in a live 32-bit MMIO register via `write_mmio`.

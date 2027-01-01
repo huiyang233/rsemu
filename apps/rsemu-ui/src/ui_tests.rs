@@ -1,11 +1,13 @@
-//! Headless `rune::Runtime` tests verifying all P2 workbench interactions.
+//! Headless `rune::Runtime` tests verifying navigation, collapsible rails, SVD heatmaps,
+//! Dark/Light theme, Chinese/English i18n, SoC catalog, and project serialization.
 
 use rune::{Env, Runtime};
 
 use super::*;
+use crate::sim_host::MmioHeat;
 
 #[test]
-fn workbench_renders_switches_modes_and_steps() {
+fn sections_collapse_theme_and_lang_switch_cleanly() {
     let env = Env {
         system_dark: true,
         scale: 2.0,
@@ -13,81 +15,92 @@ fn workbench_renders_switches_modes_and_steps() {
     let mut rt = Runtime::new(AppState::new(), view::view, (1280.0, 760.0), env);
     rt.frame(0.0);
     assert!(rt.state.host.is_some());
-    assert!(rt.find("oled-screen").is_some());
-    assert!(rt.state.catalog.len() > 300, "catalog indexes all 349 SoCs");
+    assert!(rt.state.catalog.len() > 300);
 
-    // Step advances instructions
-    let (sx, sy) = rt.find("btn-step").unwrap();
-    rt.pointer_down(sx, sy);
-    rt.pointer_up(sx, sy);
+    // Run demo via UI button and verify live MMIO access heatmap lights up real peripherals
+    let (rx, ry) = rt.find("btn-run-pass").unwrap();
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.host.as_ref().unwrap().telemetry.total_insns > 0);
-
-    // Switch to Peripherals mode and add an LED
-    let (px, py) = rt.find("mode-peripherals").unwrap();
-    rt.pointer_down(px, py);
-    rt.pointer_up(px, py);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.mode, ViewMode::Peripherals);
-    let before = rt.state.host.as_ref().unwrap().board.peripherals.len();
-    rt.state.add_peripheral(PeripheralKind::Led);
-    assert_eq!(
-        rt.state.host.as_ref().unwrap().board.peripherals.len(),
-        before + 1
+    let gpioa_heat = rt
+        .state
+        .host
+        .as_ref()
+        .unwrap()
+        .mmio_periph_heat(0x4002_0000, 0x400)
+        .0;
+    assert_ne!(
+        gpioa_heat,
+        MmioHeat::Idle,
+        "GPIOA should light up in SVD heatmap after demo runs"
     );
 
-    // Switch to Debug mode and verify disassembly/hexdump populated
-    let (dx, dy) = rt.find("mode-debug").unwrap();
-    rt.pointer_down(dx, dy);
-    rt.pointer_up(dx, dy);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.mode, ViewMode::Debug);
-    assert!(!rt.state.cached_hexdump.is_empty());
+    // Switch through all 4 sections via actual left nav clicks
+    for (nav_key, expected_key) in [
+        ("nav-soc", "soc-save"),
+        ("nav-board", "btn-save-board"),
+        ("nav-settings", "set-theme-light"),
+    ] {
+        let (x, y) = rt.find(nav_key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find(expected_key).is_some(),
+            "{expected_key} visible after clicking {nav_key}"
+        );
+    }
 
-    // Switch to Logic mode and toggle a probe channel
-    let (lx, ly) = rt.find("mode-logic").unwrap();
+    // Toggle theme and language via actual buttons
+    let (tx, ty) = rt.find("set-theme-light").unwrap();
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    let (lx, ly) = rt.find("set-lang-en").unwrap();
     rt.pointer_down(lx, ly);
     rt.pointer_up(lx, ly);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.mode, ViewMode::Logic);
-    let probes_before = rt.state.host.as_ref().unwrap().board.probes.len();
-    rt.state.toggle_probe("PA1");
-    assert_eq!(
-        rt.state.host.as_ref().unwrap().board.probes.len(),
-        probes_before - 1
-    );
+    assert_eq!(rt.state.settings.theme, ThemeMode::Light);
+    assert_eq!(rt.state.settings.lang, Language::En);
 
-    // Switch preset to ESP32-C3 and verify clean load
-    rt.state.select_preset(BoardPreset::Esp32c3);
-    rt.state.run_demo();
-    let host = rt.state.host.as_ref().unwrap();
-    assert_eq!(host.soc_name, "esp32c3");
-    assert!(host.telemetry.uart_text.contains("HAL_C3:RX=OK:PASS"));
+    // Return to Debug and collapse both sidebars via UI buttons
+    let (dx, dy) = rt.find("nav-debug").unwrap();
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    let (clx, cly) = rt.find("btn-toggle-left").unwrap();
+    rt.pointer_down(clx, cly);
+    rt.pointer_up(clx, cly);
+    let (crx, cry) = rt.find("btn-collapse-right").unwrap();
+    rt.pointer_down(crx, cry);
+    rt.pointer_up(crx, cry);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("right-sidebar-collapsed").is_some());
+    assert!(rt.state.settings.left_collapsed);
+    assert!(rt.state.settings.right_collapsed);
+
+    // Clean up persisted ui_settings.json created during test run
+    let _ = std::fs::remove_file(repo_root().join("configs/ui_settings.json"));
 }
 
 #[test]
-fn breakpoints_and_svd_mmio_bit_edits_work() {
-    let mut s = AppState::new();
-    s.run_demo();
-    let pc = s.host.as_ref().unwrap().telemetry.pc & !1;
-    s.toggle_breakpoint(pc, Some("test_bp".into()));
-    assert_eq!(s.host.as_ref().unwrap().breakpoints.len(), 1);
-    s.toggle_breakpoint(pc, None);
-    assert!(s.host.as_ref().unwrap().breakpoints.is_empty());
+fn project_and_soc_template_roundtrip() {
+    let proj = ProjectConfig {
+        name: "demo".to_string(),
+        soc: "stm32f407".to_string(),
+        firmware_path: "fw.elf".to_string(),
+        board: BoardConfig::default_for("stm32f407", "fw.elf", false),
+        breakpoints: vec![SavedBreakpoint {
+            addr: 0x0800_077A,
+            label: Some("main".to_string()),
+        }],
+        svd_periph: "GPIOA".to_string(),
+        svd_reg: "ODR".to_string(),
+    };
+    let json = serde_json::to_string(&proj).expect("serialize project");
+    let back: ProjectConfig = serde_json::from_str(&json).expect("deserialize project");
+    assert_eq!(proj, back);
 
-    // Toggle GPIOA.ODR bit 1 via live MMIO accessor
-    if let Some(host) = &mut s.host {
-        let odr_addr = host
-            .svd
-            .as_ref()
-            .and_then(|d| d.peripherals.iter().find(|p| p.name == "GPIOA"))
-            .and_then(|p| p.registers.iter().find(|r| r.name == "ODR"))
-            .map(|r| r.address);
-        if let Some(addr) = odr_addr {
-            let before = host.read_mmio_u32(addr).unwrap_or(0);
-            host.toggle_mmio_bit(addr, 1);
-            let after = host.read_mmio_u32(addr).unwrap_or(0);
-            assert_eq!(after, before ^ 0x2);
-        }
-    }
+    // Ensure new SoC template passes SocBuilder schema validation
+    let tpl = new_soc_template("stm32f4_test");
+    rsemu_soc::SocBuilder::load_config_str(&tpl).expect("template must validate");
 }

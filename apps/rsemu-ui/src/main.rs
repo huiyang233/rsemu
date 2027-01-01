@@ -1,14 +1,16 @@
-//! `rsemu-ui`: P2-standard Rune hardware workbench wired directly to `rsemu-soc` (`CpuEngine::Interp`).
-//!
-//! Run interactively with `cargo run -p rsemu-ui`, or headlessly with:
-//! `cargo run -p rsemu-ui -- --snap out.png --scene demo --settle --size 1280x760 --scale 2`
+//! `rsemu-ui`: Rune hardware workbench (`SoC` JSON manager, `Board` composer, `Debug` dual-tab
+//! IDE with live SVD MMIO heatmap, SVG transport icons, collapsible rails, Dark/Light & Zh/En).
 
 #![forbid(unsafe_code)]
 
 mod board;
 mod catalog;
 mod elf_info;
+mod i18n;
+mod icons;
 mod logic;
+mod project;
+mod settings;
 mod sim_host;
 mod view;
 
@@ -18,41 +20,46 @@ use std::time::Duration;
 use rune::{AppSpec, Pixels, TextEdit, Tx};
 
 use crate::board::{BoardConfig, PeripheralKind, cycle_bus, cycle_pin};
-use crate::catalog::{SocEntry, scan_soc_catalog};
+use crate::catalog::{
+    SocEntry, delete_soc_json, new_soc_template, read_soc_json, save_soc_json, scan_soc_catalog,
+};
 use crate::elf_info::find_symbol_addr;
+use crate::i18n::Language;
+use crate::project::{ProjectConfig, SavedBreakpoint};
+use crate::settings::{ThemeMode, UiSettings};
 use crate::sim_host::{BoardPreset, OLED_HEIGHT, OLED_WIDTH, SimHost, SpeedMode, repo_root};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ViewMode {
+pub enum Section {
+    Soc,
+    Board,
     #[default]
-    Workbench,
-    Peripherals,
     Debug,
-    Logic,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SideTab {
+pub enum DebugTab {
     #[default]
-    Project,
-    SocSearch,
-    SvdTree,
+    Overview,
+    Debugger,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BottomTab {
+pub enum RightTab {
     #[default]
-    Uart,
-    Bus,
-    Breakpoints,
+    Svd,
+    Regs,
 }
 
 pub struct AppState {
-    pub mode: ViewMode,
-    pub side_tab: SideTab,
-    pub bottom_tab: BottomTab,
+    pub section: Section,
+    pub debug_tab: DebugTab,
+    pub right_tab: RightTab,
+    pub settings: UiSettings,
+    pub project_name: String,
     pub speed: SpeedMode,
     pub running: bool,
     pub host: Option<SimHost>,
@@ -67,9 +74,15 @@ pub struct AppState {
     pub fw_path_input: TextEdit,
     pub soc_search_input: TextEdit,
     pub mem_addr_input: TextEdit,
-    pub bp_input: TextEdit,
+    pub soc_name_input: TextEdit,
+    pub soc_family_input: TextEdit,
+    pub soc_json_input: TextEdit,
 
-    // Cached inspector / debugger state
+    // SoC editor state
+    pub selected_soc_edit_name: String,
+    pub confirm_delete_soc: bool,
+
+    // Cached SVD & memory state
     pub selected_svd_periph: String,
     pub selected_svd_reg: String,
     pub cached_svd_val: u32,
@@ -85,11 +98,15 @@ impl Default for AppState {
 
 impl AppState {
     pub fn new() -> Self {
-        let catalog = scan_soc_catalog(&repo_root());
+        let root = repo_root();
+        let settings = UiSettings::load(&root.join("configs/ui_settings.json"));
+        let catalog = scan_soc_catalog(&root);
         let mut s = Self {
-            mode: ViewMode::Workbench,
-            side_tab: SideTab::Project,
-            bottom_tab: BottomTab::Uart,
+            section: Section::Debug,
+            debug_tab: DebugTab::Overview,
+            right_tab: RightTab::Svd,
+            settings,
+            project_name: "stm32f407-demo".to_string(),
             speed: SpeedMode::RealTime,
             running: false,
             host: None,
@@ -102,7 +119,11 @@ impl AppState {
             fw_path_input: TextEdit::new(""),
             soc_search_input: TextEdit::new(""),
             mem_addr_input: TextEdit::new(""),
-            bp_input: TextEdit::new(""),
+            soc_name_input: TextEdit::new(""),
+            soc_family_input: TextEdit::new("stm32f4"),
+            soc_json_input: TextEdit::new(""),
+            selected_soc_edit_name: String::new(),
+            confirm_delete_soc: false,
             selected_svd_periph: String::new(),
             selected_svd_reg: String::new(),
             cached_svd_val: 0,
@@ -110,33 +131,196 @@ impl AppState {
             cached_hexdump: String::new(),
         };
         s.select_preset(BoardPreset::Stm32f4);
+        s.open_soc_in_editor("stm32f407");
         s
+    }
+
+    pub fn set_section(&mut self, section: Section) {
+        self.section = section;
+        self.confirm_delete_soc = false;
+    }
+
+    pub fn set_debug_tab_debugger(&mut self) {
+        self.debug_tab = DebugTab::Debugger;
+        self.refresh_hexdump();
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeMode) {
+        self.settings.theme = theme;
+        self.persist_settings();
+    }
+
+    pub fn set_language(&mut self, lang: Language) {
+        self.settings.lang = lang;
+        self.persist_settings();
+    }
+
+    pub fn toggle_left_sidebar(&mut self) {
+        self.settings.left_collapsed = !self.settings.left_collapsed;
+        self.persist_settings();
+    }
+
+    pub fn toggle_right_sidebar(&mut self) {
+        self.settings.right_collapsed = !self.settings.right_collapsed;
+        self.persist_settings();
+    }
+
+    fn persist_settings(&self) {
+        let _ = self
+            .settings
+            .save(&repo_root().join("configs/ui_settings.json"));
+    }
+
+    pub fn pause_machine(&mut self) {
+        self.running = false;
+        if let Some(host) = &mut self.host {
+            host.telemetry.stop_label = "PAUSED".to_string();
+        }
+    }
+
+    pub fn stop_and_reset(&mut self) {
+        self.running = false;
+        if let Some(host) = &mut self.host {
+            match host.reset() {
+                Ok(()) => {
+                    self.status_banner = None;
+                    self.sync_caches();
+                }
+                Err(err) => self.show_error(err),
+            }
+        }
     }
 
     pub fn select_preset(&mut self, preset: BoardPreset) {
         self.running = false;
+        self.project_name = format!("{}-demo", preset.soc_name());
         match SimHost::load_preset(preset) {
             Ok(host) => self.install_host(host),
             Err(err) => self.show_error(err),
         }
     }
 
-    pub fn select_soc_by_name(&mut self, soc_name: &str) {
+    pub fn open_soc_in_editor(&mut self, soc_name: &str) {
+        self.confirm_delete_soc = false;
+        let Some(entry) = self.catalog.iter().find(|e| e.name == soc_name).cloned() else {
+            return;
+        };
+        match read_soc_json(&entry.path) {
+            Ok(raw) => {
+                self.selected_soc_edit_name = entry.name.clone();
+                self.soc_name_input = TextEdit::new(entry.name);
+                self.soc_family_input = TextEdit::new(entry.family);
+                self.soc_json_input = TextEdit::new(raw);
+            }
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub fn new_soc_draft(&mut self) {
+        self.confirm_delete_soc = false;
+        self.selected_soc_edit_name.clear();
+        let name = "stm32f4_custom";
+        self.soc_name_input = TextEdit::new(name);
+        self.soc_family_input = TextEdit::new("stm32f4");
+        self.soc_json_input = TextEdit::new(new_soc_template(name));
+    }
+
+    pub fn save_soc_draft(&mut self) {
+        let name = self.soc_name_input.text.clone();
+        let family = self.soc_family_input.text.clone();
+        let raw = self.soc_json_input.text.clone();
+        let root = repo_root();
+        match save_soc_json(&root, &family, &name, &raw) {
+            Ok(path) => {
+                self.catalog = scan_soc_catalog(&root);
+                self.selected_soc_edit_name = name.trim().to_string();
+                self.confirm_delete_soc = false;
+                self.show_info(format!("Saved {}", path.display()));
+            }
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub fn delete_selected_soc(&mut self) {
+        if self.selected_soc_edit_name.is_empty() {
+            return;
+        }
+        if !self.confirm_delete_soc {
+            self.confirm_delete_soc = true;
+            return;
+        }
+        let target = self.selected_soc_edit_name.clone();
+        let Some(entry) = self.catalog.iter().find(|e| e.name == target).cloned() else {
+            self.confirm_delete_soc = false;
+            return;
+        };
+        match delete_soc_json(&entry.path) {
+            Ok(()) => {
+                self.catalog = scan_soc_catalog(&repo_root());
+                self.selected_soc_edit_name.clear();
+                self.confirm_delete_soc = false;
+                self.show_info(format!("Deleted {target}.json"));
+            }
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub fn save_project(&mut self) {
         let Some(host) = &self.host else {
             return;
         };
-        let fw = host.fw_path.clone();
-        let is_riscv = self
-            .catalog
-            .iter()
-            .find(|e| e.name == soc_name)
-            .is_some_and(|e| e.is_riscv);
-        let board = BoardConfig::default_for(soc_name, &fw.to_string_lossy(), is_riscv);
-        self.running = false;
-        match SimHost::load_custom(soc_name, &fw, board) {
-            Ok(next) => {
-                self.install_host(next);
-                self.show_info(format!("Switched SoC to {soc_name}"));
+        let proj = ProjectConfig {
+            name: self.project_name.clone(),
+            soc: host.soc_name.clone(),
+            firmware_path: host.fw_path.to_string_lossy().into_owned(),
+            board: host.board.clone(),
+            breakpoints: host
+                .breakpoints
+                .iter()
+                .map(|b| SavedBreakpoint {
+                    addr: b.addr,
+                    label: b.label.clone(),
+                })
+                .collect(),
+            svd_periph: self.selected_svd_periph.clone(),
+            svd_reg: self.selected_svd_reg.clone(),
+        };
+        let path = repo_root()
+            .join("configs/projects")
+            .join(format!("{}.rsemu.json", self.project_name));
+        match proj.save(&path) {
+            Ok(()) => {
+                self.settings.last_project = Some(path.to_string_lossy().into_owned());
+                self.persist_settings();
+                self.show_info(format!("Saved project {}", path.display()));
+            }
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub fn load_last_project(&mut self) {
+        let Some(raw_path) = self.settings.last_project.clone() else {
+            self.show_error("No previous project recorded");
+            return;
+        };
+        let path = PathBuf::from(&raw_path);
+        match ProjectConfig::load(&path) {
+            Ok(proj) => {
+                let fw = PathBuf::from(&proj.firmware_path);
+                match SimHost::load_custom(&proj.soc, &fw, proj.board) {
+                    Ok(mut host) => {
+                        for bp in proj.breakpoints {
+                            host.toggle_breakpoint(bp.addr, bp.label);
+                        }
+                        self.project_name = proj.name;
+                        self.install_host(host);
+                        if !proj.svd_periph.is_empty() {
+                            self.select_svd_register(&proj.svd_periph, &proj.svd_reg);
+                        }
+                        self.show_info(format!("Loaded project {}", path.display()));
+                    }
+                    Err(err) => self.show_error(err),
+                }
             }
             Err(err) => self.show_error(err),
         }
@@ -144,10 +328,9 @@ impl AppState {
 
     pub fn load_firmware_from_input(&mut self) {
         let raw = self.fw_path_input.text.trim().to_string();
-        if raw.is_empty() {
-            return;
+        if !raw.is_empty() {
+            self.load_firmware_path(PathBuf::from(raw));
         }
-        self.load_firmware_path(PathBuf::from(raw));
     }
 
     pub fn load_firmware_path(&mut self, path: PathBuf) {
@@ -196,7 +379,7 @@ impl AppState {
             .join("configs/boards")
             .join(format!("{}.json", host.board.name));
         match host.board.save_json(&path) {
-            Ok(()) => self.show_info(format!("Saved board config to {}", path.display())),
+            Ok(()) => self.show_info(format!("Saved board {}", path.display())),
             Err(err) => self.show_error(err),
         }
     }
@@ -213,19 +396,6 @@ impl AppState {
         if let Some(host) = &mut self.host {
             host.run_demo_to_pass();
             self.sync_caches();
-        }
-    }
-
-    pub fn reset_machine(&mut self) {
-        self.running = false;
-        if let Some(host) = &mut self.host {
-            match host.reset() {
-                Ok(()) => {
-                    self.status_banner = None;
-                    self.sync_caches();
-                }
-                Err(err) => self.show_error(err),
-            }
         }
     }
 
@@ -321,11 +491,6 @@ impl AppState {
         }
     }
 
-    pub fn set_mode_debug(&mut self) {
-        self.mode = ViewMode::Debug;
-        self.refresh_hexdump();
-    }
-
     pub fn set_mem_addr(&mut self, addr: u32) {
         self.mem_view_addr = addr;
         self.mem_addr_input = TextEdit::new(format!("0x{addr:08X}"));
@@ -353,26 +518,6 @@ impl AppState {
         }
     }
 
-    pub fn add_bp_from_input(&mut self) {
-        let raw = self.bp_input.text.trim().to_string();
-        if raw.is_empty() {
-            return;
-        }
-        let cleaned = raw
-            .strip_prefix("0x")
-            .or_else(|| raw.strip_prefix("0X"))
-            .unwrap_or(&raw);
-        if let Ok(addr) = u32::from_str_radix(cleaned, 16) {
-            self.toggle_breakpoint(addr, None);
-            self.bp_input = TextEdit::new("");
-        } else if let Some(host) = &mut self.host
-            && let Some(addr) = find_symbol_addr(&host.symbols, &raw)
-        {
-            host.toggle_breakpoint(addr, Some(raw));
-            self.bp_input = TextEdit::new("");
-        }
-    }
-
     fn install_host(&mut self, host: SimHost) {
         self.oled_rev = u64::MAX;
         self.status_banner = None;
@@ -381,7 +526,6 @@ impl AppState {
         self.mem_addr_input = TextEdit::new(format!("0x{:08X}", self.mem_view_addr));
         self.fw_path_input = TextEdit::new(host.fw_path.to_string_lossy().into_owned());
 
-        // Default SVD selection to GPIOA (STM32) or GPIO (ESP32) -> ODR/OUT register.
         if let Some(svd) = &host.svd {
             let preferred = svd
                 .peripherals
@@ -473,28 +617,43 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
     true
 }
 
-fn scene_demo(s: &mut AppState) {
-    s.select_preset(BoardPreset::Stm32f4);
-    s.mode = ViewMode::Workbench;
+fn scene_overview(s: &mut AppState) {
+    s.settings.theme = ThemeMode::Dark;
+    s.settings.lang = Language::Zh;
+    s.settings.left_collapsed = false;
+    s.settings.right_collapsed = false;
+    s.section = Section::Debug;
+    s.debug_tab = DebugTab::Overview;
+    s.right_tab = RightTab::Svd;
     s.run_demo();
 }
 
-fn scene_peripherals(s: &mut AppState) {
-    s.select_preset(BoardPreset::Stm32f4);
-    s.mode = ViewMode::Peripherals;
+fn scene_debugger(s: &mut AppState) {
+    s.settings.theme = ThemeMode::Dark;
+    s.settings.lang = Language::Zh;
+    s.settings.left_collapsed = false;
+    s.settings.right_collapsed = false;
+    s.section = Section::Debug;
     s.run_demo();
+    s.set_debug_tab_debugger();
 }
 
-fn scene_debug(s: &mut AppState) {
-    s.select_preset(BoardPreset::Stm32f4);
-    s.run_demo();
-    s.set_mode_debug();
+fn scene_soc(s: &mut AppState) {
+    s.settings.theme = ThemeMode::Dark;
+    s.settings.lang = Language::Zh;
+    s.section = Section::Soc;
 }
 
-fn scene_logic(s: &mut AppState) {
-    s.select_preset(BoardPreset::Stm32f4);
-    s.run_demo();
-    s.mode = ViewMode::Logic;
+fn scene_board(s: &mut AppState) {
+    s.settings.theme = ThemeMode::Dark;
+    s.settings.lang = Language::Zh;
+    s.section = Section::Board;
+}
+
+fn scene_settings_light_en(s: &mut AppState) {
+    s.settings.theme = ThemeMode::Light;
+    s.settings.lang = Language::En;
+    s.section = Section::Settings;
 }
 
 fn main() {
@@ -502,10 +661,11 @@ fn main() {
         min_size: Some((960.0, 640.0)),
         poll: Some(poll),
         scenes: &[
-            ("demo", scene_demo),
-            ("peripherals", scene_peripherals),
-            ("debug", scene_debug),
-            ("logic", scene_logic),
+            ("overview", scene_overview),
+            ("debugger", scene_debugger),
+            ("soc", scene_soc),
+            ("board", scene_board),
+            ("settings-light", scene_settings_light_en),
         ],
         ..AppSpec::new(
             "rsemu — Hardware Workbench",

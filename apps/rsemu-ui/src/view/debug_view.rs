@@ -1,14 +1,14 @@
-//! Debugger view: live disassembly with clickable breakpoints, memory hexdump, and fault card.
+//! Debugger sub-views: disassembly with breakpoints, memory hexdump, and fault diagnostic card.
 
 use rune::{Cursor, El, ScrollSpec, col, el, row, spacer, text, text_input};
 
 use crate::AppState;
-use crate::view::theme::{Palette, mono, sans, section_title, small_btn};
+use crate::view::theme::{UiCtx, mono, sans, section_title, small_btn};
 
-pub fn debug_panel(s: &AppState, p: &Palette) -> El {
-    let mut root = col().w_full().grow(1.0).min_h(0.0).gap(10.0);
+pub fn debug_tab_body(s: &AppState, ctx: &UiCtx<'_>, logic_el: El) -> El {
+    let p = ctx.p;
+    let mut root = col().w_full().grow(1.0).min_h(0.0).gap(8.0);
 
-    // Fault diagnostic banner when execution faults
     if let Some(fault) = s.host.as_ref().and_then(|h| h.telemetry.fault.as_ref()) {
         root = root.child(
             col()
@@ -23,46 +23,57 @@ pub fn debug_panel(s: &AppState, p: &Palette) -> El {
                         "FAULT @ 0x{:08X} (SP 0x{:08X})",
                         fault.pc, fault.sp
                     ))
-                    .font(mono(11.5, 700.0))
+                    .font(mono(11.0, 700.0))
                     .color(p.red),
                 )
                 .child(
                     text(&fault.message)
-                        .font(mono(10.5, 500.0))
+                        .font(mono(10.0, 500.0))
                         .color(p.text)
                         .wrap(),
                 )
                 .child(
                     text(&fault.hint)
-                        .font(sans(11.0, 400.0))
+                        .font(sans(10.5, 400.0))
                         .color(p.text_dim)
                         .wrap(),
                 ),
         );
     }
 
-    root = root.child(disasm_card(s, p));
-    root = root.child(memory_card(s, p));
-    root
+    let upper = row()
+        .w_full()
+        .grow(1.1)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(disasm_card(s, ctx))
+        .child(memory_card(s, ctx));
+
+    root.child(upper)
+        .child(col().w_full().grow(0.9).min_h(0.0).child(logic_el))
 }
 
-fn disasm_card(s: &AppState, p: &Palette) -> El {
+fn disasm_card(s: &AppState, ctx: &UiCtx<'_>) -> El {
+    let p = ctx.p;
     let pc = s.host.as_ref().map_or(0, |h| h.telemetry.pc & !1);
     let sym_raw = s
         .host
         .as_ref()
         .and_then(|h| h.telemetry.active_symbol.as_deref())
-        .unwrap_or("(no symbol)");
-    let sym = short_symbol(sym_raw, 34);
+        .unwrap_or("-");
+    let sym = short_symbol(sym_raw, 26);
 
     let mut rows = col().w_full().gap(2.0);
     if let Some(host) = &s.host {
-        let lines = host.disassembly(12);
+        let lines = host.disassembly(10);
         if lines.is_empty() {
             rows = rows.child(
-                text("(unable to read instructions at PC)")
-                    .font(mono(11.0, 400.0))
-                    .color(p.text_muted),
+                text(ctx.t(
+                    "(无法读取 PC 处指令)",
+                    "(unable to read instructions at PC)",
+                ))
+                .font(mono(10.5, 400.0))
+                .color(p.text_muted),
             );
         }
         for line in lines {
@@ -73,70 +84,62 @@ fn disasm_card(s: &AppState, p: &Palette) -> El {
                 .any(|b| b.addr == line.addr && b.enabled);
             let addr = line.addr;
             let label = line.symbol.clone();
-            let row_el = row()
-                .key(format!("disasm-{addr:08x}"))
-                .w_full()
-                .h(23.0)
-                .px(8.0)
-                .center_y()
-                .gap(8.0)
-                .radius(4.0)
-                .cursor(Cursor::Pointer)
-                .fill(if is_pc { p.accent_bg } else { p.terminal })
-                .hover_fill(if is_pc { p.accent_bg } else { p.hover })
-                .on_press(move |s: &mut AppState| s.toggle_breakpoint(addr, label.clone()))
-                .child(
-                    el().size(8.0, 8.0)
-                        .radius(4.0)
-                        .fill(if has_bp { p.red } else { p.elevated })
-                        .border(1.0, if has_bp { p.red } else { p.border }),
-                )
-                .child(
-                    text(format!("0x{:08X}", line.addr))
-                        .font(mono(10.5, 600.0))
-                        .color(if is_pc { p.accent } else { p.text_muted }),
-                )
-                .child(
-                    text(format!("{:<11}", line.bytes_hex))
-                        .font(mono(10.0, 400.0))
-                        .color(p.text_muted)
-                        .single_line(),
-                )
-                .child(
-                    text(&line.mnemonic)
-                        .font(mono(10.5, if is_pc { 700.0 } else { 400.0 }))
-                        .color(if is_pc { p.text } else { p.text_dim })
-                        .single_line(),
-                )
-                .child(spacer())
-                .child(
-                    text(line.symbol.as_deref().unwrap_or(""))
-                        .font(mono(10.0, 600.0))
-                        .color(p.green)
-                        .single_line(),
-                );
-            rows = rows.child(row_el);
+            rows = rows.child(
+                row()
+                    .key(format!("disasm-{addr:08x}"))
+                    .w_full()
+                    .h(22.0)
+                    .px(6.0)
+                    .center_y()
+                    .gap(6.0)
+                    .radius(4.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(if is_pc { p.accent_bg } else { p.elevated })
+                    .hover_fill(if is_pc { p.accent_bg } else { p.hover })
+                    .on_press(move |s: &mut AppState| s.toggle_breakpoint(addr, label.clone()))
+                    .child(el().size(7.0, 7.0).radius(3.5).fill(if has_bp {
+                        p.red
+                    } else {
+                        p.border
+                    }))
+                    .child(
+                        text(format!("{:08X}", line.addr))
+                            .font(mono(10.0, 600.0))
+                            .color(if is_pc { p.accent } else { p.text_muted }),
+                    )
+                    .child(
+                        text(&line.mnemonic)
+                            .font(mono(10.0, if is_pc { 700.0 } else { 400.0 }))
+                            .color(if is_pc { p.text } else { p.text_dim })
+                            .single_line(),
+                    )
+                    .child(spacer()),
+            );
         }
     }
 
     col()
-        .w_full()
-        .grow(1.1)
+        .grow(0.85)
+        .min_w(0.0)
+        .h_full()
         .min_h(0.0)
-        .padding(12.0)
+        .padding(10.0)
         .radius(10.0)
         .fill(p.panel)
         .border(1.0, p.border)
-        .gap(8.0)
+        .gap(6.0)
         .child(
             row()
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(section_title("DISASSEMBLY (CLICK LINE FOR BREAKPOINT)", p))
+                .child(section_title(
+                    ctx.t("反汇编（点击设断点）", "DISASSEMBLY (CLICK BP)"),
+                    p,
+                ))
                 .child(
                     text(sym)
-                        .font(mono(10.5, 600.0))
+                        .font(mono(9.5, 600.0))
                         .color(p.accent)
                         .single_line(),
                 ),
@@ -151,15 +154,16 @@ fn disasm_card(s: &AppState, p: &Palette) -> El {
         )
 }
 
-fn memory_card(s: &AppState, p: &Palette) -> El {
-    let mut jumps = row().w_full().gap(5.0).center_y().flex_wrap();
+fn memory_card(s: &AppState, ctx: &UiCtx<'_>) -> El {
+    let p = ctx.p;
+    let mut jumps = row().w_full().gap(4.0).center_y().flex_wrap();
     if let Some(host) = &s.host {
-        for reg in host.mem_regions.iter().take(4) {
+        for reg in host.mem_regions.iter().take(3) {
             let start = reg.start;
             let active = s.mem_view_addr == start;
             jumps = jumps.child(small_btn(
                 format!("mem-jump-{}", reg.name),
-                &format!("{} 0x{:X}", reg.name, start >> 16),
+                &reg.name,
                 active,
                 false,
                 p,
@@ -170,15 +174,15 @@ fn memory_card(s: &AppState, p: &Palette) -> El {
     jumps = jumps.child(spacer());
     jumps = jumps.child(
         row()
-            .w(150.0)
-            .h(24.0)
+            .w(118.0)
+            .h(22.0)
             .px(6.0)
             .radius(5.0)
-            .fill(p.terminal)
+            .fill(p.elevated)
             .border(1.0, p.border)
             .center_y()
             .child(
-                text_input(&s.mem_addr_input, mono(10.5, 400.0).lh(18.0))
+                text_input(&s.mem_addr_input, mono(10.0, 400.0).lh(16.0))
                     .key("mem-addr-input")
                     .label("Memory address hex")
                     .single_line()
@@ -201,15 +205,16 @@ fn memory_card(s: &AppState, p: &Palette) -> El {
     ));
 
     col()
-        .w_full()
-        .grow(0.9)
+        .grow(1.15)
+        .min_w(0.0)
+        .h_full()
         .min_h(0.0)
-        .padding(12.0)
+        .padding(10.0)
         .radius(10.0)
         .fill(p.panel)
         .border(1.0, p.border)
-        .gap(8.0)
-        .child(section_title("MEMORY HEX VIEW", p))
+        .gap(6.0)
+        .child(section_title(ctx.t("内存 HEX", "MEMORY HEX"), p))
         .child(jumps)
         .child(
             col()
@@ -223,8 +228,8 @@ fn memory_card(s: &AppState, p: &Palette) -> El {
                 .scroll(ScrollSpec::default())
                 .child(
                     text(&s.cached_hexdump)
-                        .font(mono(10.5, 400.0))
-                        .color(p.text_dim),
+                        .font(mono(8.8, 400.0))
+                        .color(p.terminal_text),
                 ),
         )
 }

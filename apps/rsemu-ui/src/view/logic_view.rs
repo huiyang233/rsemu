@@ -4,22 +4,27 @@ use rune::{Color, El, ScrollSpec, canvas_with, col, row, spacer, text};
 
 use crate::AppState;
 use crate::board::gpio_options;
-use crate::logic::{LaneStyle, LogicAnalyzer};
-use crate::view::theme::{Palette, mono, sans, section_title, small_btn};
+use crate::logic::{LaneStyle, LogicAnalyzer, TriggerMode};
+use crate::view::theme::{UiCtx, mono, sans, section_title, small_btn};
 
-pub fn logic_panel(s: &AppState, p: &Palette) -> El {
+pub fn logic_panel(s: &AppState, ctx: &UiCtx<'_>) -> El {
+    let p = ctx.p;
     let Some(host) = &s.host else {
         return col().child(
-            text("No active target.")
+            text(ctx.t("无活动芯片。", "No active target."))
                 .font(sans(12.0, 400.0))
                 .color(p.text_muted),
         );
     };
 
     let options = gpio_options(host.is_riscv);
-    let mut picker = row().w_full().gap(5.0).center_y().flex_wrap();
-    picker = picker.child(text("Probes:").font(mono(10.5, 600.0)).color(p.text_muted));
-    for &pin in options.iter().take(10) {
+    let mut picker = row().w_full().gap(4.0).center_y().flex_wrap();
+    picker = picker.child(
+        text(ctx.t("探头:", "Probes:"))
+            .font(mono(10.0, 600.0))
+            .color(p.text_muted),
+    );
+    for &pin in options.iter().take(9) {
         let active = host.board.probes.iter().any(|x| x == pin);
         let pin_owned = pin.to_string();
         picker = picker.child(small_btn(
@@ -35,9 +40,9 @@ pub fn logic_panel(s: &AppState, p: &Palette) -> El {
     let overlay_btn = small_btn(
         "logic-toggle-proto",
         if host.logic.show_proto_overlay {
-            "Proto Overlay: ON"
+            ctx.t("协议事件: 开", "Proto: ON")
         } else {
-            "Proto Overlay: OFF"
+            ctx.t("协议事件: 关", "Proto: OFF")
         },
         host.logic.show_proto_overlay,
         false,
@@ -45,24 +50,27 @@ pub fn logic_panel(s: &AppState, p: &Palette) -> El {
         |s: &mut AppState| s.toggle_proto_overlay(),
     );
 
-    let mut lanes = col().w_full().gap(4.0);
+    let mut lanes = col().w_full().gap(3.0);
     if host.board.probes.is_empty() {
         lanes = lanes.child(
             col()
                 .w_full()
-                .h(120.0)
+                .h(80.0)
                 .center()
                 .radius(6.0)
-                .fill(p.terminal)
+                .fill(p.elevated)
                 .border(1.0, p.border)
                 .child(
-                    text("No probe channels selected. Click a pin chip above to attach a probe.")
-                        .font(sans(12.0, 400.0))
-                        .color(p.text_muted),
+                    text(ctx.t(
+                        "点击上方引脚添加波形通道",
+                        "Click a pin chip above to attach a probe",
+                    ))
+                    .font(sans(11.0, 400.0))
+                    .color(p.text_muted),
                 ),
         );
     } else {
-        let colors = [p.green, p.amber, p.purple, p.accent, Color::srgb(0xF472B6)];
+        let colors = [p.green, p.amber, p.purple, p.accent, Color::srgb(0xEC4899)];
         let seq = host.logic.sample_seq;
         let show_proto = host.logic.show_proto_overlay;
         for (idx, pin) in host.board.probes.iter().enumerate() {
@@ -88,86 +96,87 @@ pub fn logic_panel(s: &AppState, p: &Palette) -> El {
             let pin_trig = pin.clone();
             let pin_rm = pin.clone();
             let grid_c = p.border;
-            let ev_c = stroke.alpha(0.22);
+            let ev_c = stroke.alpha(0.24);
 
-            let lane = row()
-                .key(format!("lane-{pin}"))
-                .w_full()
-                .h(52.0)
-                .radius(6.0)
-                .fill(p.terminal)
-                .border(1.0, p.border)
-                .center_y()
-                .child(
-                    row()
-                        .w(128.0)
-                        .h_full()
-                        .px(8.0)
-                        .gap(6.0)
-                        .center_y()
-                        .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
-                        .child(small_btn(
-                            format!("trig-{pin}"),
-                            trig.glyph(),
-                            trig != crate::logic::TriggerMode::None,
-                            false,
-                            p,
-                            move |s: &mut AppState| s.cycle_trigger(&pin_trig),
-                        ))
-                        .child(
-                            text(pin)
-                                .font(mono(11.0, 700.0))
-                                .color(stroke)
-                                .single_line(),
-                        )
-                        .child(spacer())
-                        .child(small_btn(
-                            format!("rm-probe-{pin}"),
-                            "×",
-                            false,
-                            false,
-                            p,
-                            move |s: &mut AppState| s.toggle_probe(&pin_rm),
-                        )),
-                )
-                .child(
-                    canvas_with(move |size, _scale| {
-                        LogicAnalyzer::build_lane_shape(
-                            &samples,
-                            &event_positions,
-                            size,
-                            LaneStyle {
-                                stroke,
-                                grid: grid_c,
-                                event: ev_c,
-                                is_analog,
-                                show_events: show_proto,
-                            },
-                        )
-                    })
-                    .grow(1.0)
-                    .h_full(),
-                );
-            lanes = lanes.child(lane);
+            lanes = lanes.child(
+                row()
+                    .key(format!("lane-{pin}"))
+                    .w_full()
+                    .h(38.0)
+                    .radius(5.0)
+                    .fill(p.terminal)
+                    .border(1.0, p.border)
+                    .center_y()
+                    .child(
+                        row()
+                            .w(116.0)
+                            .h_full()
+                            .px(6.0)
+                            .gap(5.0)
+                            .center_y()
+                            .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
+                            .child(small_btn(
+                                format!("trig-{pin}"),
+                                trig.glyph(),
+                                trig != TriggerMode::None,
+                                false,
+                                p,
+                                move |s: &mut AppState| s.cycle_trigger(&pin_trig),
+                            ))
+                            .child(
+                                text(pin)
+                                    .font(mono(10.0, 700.0))
+                                    .color(stroke)
+                                    .single_line(),
+                            )
+                            .child(spacer())
+                            .child(small_btn(
+                                format!("rm-probe-{pin}"),
+                                "×",
+                                false,
+                                false,
+                                p,
+                                move |s: &mut AppState| s.toggle_probe(&pin_rm),
+                            )),
+                    )
+                    .child(
+                        canvas_with(move |size, _scale| {
+                            LogicAnalyzer::build_lane_shape(
+                                &samples,
+                                &event_positions,
+                                size,
+                                LaneStyle {
+                                    stroke,
+                                    grid: grid_c,
+                                    event: ev_c,
+                                    is_analog,
+                                    show_events: show_proto,
+                                },
+                            )
+                        })
+                        .grow(1.0)
+                        .h_full(),
+                    ),
+            );
         }
     }
 
     col()
         .w_full()
-        .grow(1.0)
+        .h_full()
         .min_h(0.0)
-        .padding(12.0)
+        .padding(10.0)
         .radius(10.0)
         .fill(p.panel)
         .border(1.0, p.border)
-        .gap(8.0)
+        .gap(6.0)
         .child(
             row()
                 .w_full()
                 .center_y()
                 .justify_between()
                 .child(section_title(
-                    "LOGIC ANALYZER (PIN LEVELS + PROTOCOL EVENTS)",
+                    ctx.t("逻辑分析仪 / 波形", "LOGIC ANALYZER"),
                     p,
                 ))
                 .child(overlay_btn),

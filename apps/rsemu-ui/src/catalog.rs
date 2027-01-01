@@ -3,6 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rsemu_soc::SocBuilder;
+
 /// Entry describing one discoverable SoC JSON manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SocEntry {
@@ -80,4 +82,86 @@ pub fn resolve_soc_path(repo_root: &Path, soc: &str) -> Result<PathBuf, String> 
         "SoC manifest '{soc}' not found under '{}'",
         root.display()
     ))
+}
+
+/// Reads the raw JSON manifest for an SoC entry.
+pub fn read_soc_json(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))
+}
+
+/// Validates JSON against `SocConfig` schema and writes it to `configs/soc/<family>/<name>.json`.
+pub fn save_soc_json(
+    repo_root: &Path,
+    family: &str,
+    name: &str,
+    raw_json: &str,
+) -> Result<PathBuf, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty()
+        || !clean_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("SoC name must use letters, digits, '_' or '-'".to_string());
+    }
+    let clean_family = family.trim();
+    if clean_family.is_empty()
+        || !clean_family
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("SoC family must use letters, digits, '_' or '-'".to_string());
+    }
+    // Validate JSON schema strictly before persisting to disk.
+    let _parsed = SocBuilder::load_config_str(raw_json)?;
+    let dir = if clean_family == "core" {
+        repo_root.join("configs/soc")
+    } else {
+        repo_root.join("configs/soc").join(clean_family)
+    };
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
+    let path = dir.join(format!("{clean_name}.json"));
+    fs::write(&path, raw_json).map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Deletes an SoC JSON manifest file from disk.
+pub fn delete_soc_json(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("SoC file '{}' does not exist", path.display()));
+    }
+    fs::remove_file(path).map_err(|e| format!("failed to delete '{}': {e}", path.display()))
+}
+
+/// Minimal valid STM32-style JSON template for adding a brand new chip definition.
+pub fn new_soc_template(name: &str) -> String {
+    format!(
+        r#"{{
+  "id": "{name}",
+  "name": "{name}",
+  "arch": "arm_m",
+  "cpu_profile": "cortex_m4",
+  "intc": "arm_nvic",
+  "entry_addr": "0x08000000",
+  "cpu_clock_domain": "cpu",
+  "default_clocks": {{
+    "sysclk": 168000000,
+    "cpu": 168000000,
+    "hclk": 168000000,
+    "pclk1": 42000000,
+    "pclk2": 84000000
+  }},
+  "memory_regions": [
+    {{ "name": "flash", "start": "0x08000000", "size": "0x100000", "writable": false, "executable": true }},
+    {{ "name": "sram",  "start": "0x20000000", "size": "0x20000",  "writable": true,  "executable": true }}
+  ],
+  "aliases": [],
+  "bitbands": [],
+  "fallback_ranges": [
+    {{ "start": "0x40000000", "end": "0x40030000" }}
+  ],
+  "peripherals": []
+}}
+"#
+    )
 }

@@ -1,5 +1,6 @@
 //! Declarative, vendor-agnostic address space routing for RAM/ROM, aliases, bit-bands, and MMIO.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::bus::AccessWidth;
@@ -281,6 +282,52 @@ pub struct DispatchEnv<'a> {
 }
 
 /// Vendor-agnostic physical address space router.
+/// Per-register MMIO access summary recorded when `AddressSpace` tracing is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MmioAccessEntry {
+    pub last_read_seq: u64,
+    pub last_write_seq: u64,
+    pub read_count: u64,
+    pub write_count: u64,
+    pub last_value: u32,
+}
+
+#[derive(Debug, Default)]
+struct MmioTrace {
+    enabled: bool,
+    seq: u64,
+    entries: HashMap<u64, MmioAccessEntry>,
+}
+
+impl MmioTrace {
+    fn record_read(&mut self, addr: u64, value: u32) {
+        if !self.enabled {
+            return;
+        }
+        self.seq = self.seq.saturating_add(1);
+        let entry = self.entries.entry(addr & !3).or_default();
+        entry.last_read_seq = self.seq;
+        entry.read_count = entry.read_count.saturating_add(1);
+        entry.last_value = value;
+    }
+
+    fn record_write(&mut self, addr: u64, value: u32) {
+        if !self.enabled {
+            return;
+        }
+        self.seq = self.seq.saturating_add(1);
+        let entry = self.entries.entry(addr & !3).or_default();
+        entry.last_write_seq = self.seq;
+        entry.write_count = entry.write_count.saturating_add(1);
+        entry.last_value = value;
+    }
+
+    fn clear(&mut self) {
+        self.seq = 0;
+        self.entries.clear();
+    }
+}
+
 pub struct AddressSpace {
     segments: Vec<MemorySegment>,
     aliases: Vec<AliasRegion>,
@@ -288,6 +335,7 @@ pub struct AddressSpace {
     peripherals: Vec<PeripheralSlot>,
     fallback_ranges: Vec<Range<u64>>,
     fallback_bank: FallbackMmioBank,
+    mmio_trace: Option<MmioTrace>,
 }
 
 impl Default for AddressSpace {
@@ -306,7 +354,69 @@ impl AddressSpace {
             peripherals: Vec::new(),
             fallback_ranges: Vec::new(),
             fallback_bank: FallbackMmioBank::new(),
+            mmio_trace: None,
         }
+    }
+
+    /// Enables or disables lightweight MMIO access tracking for SVD live heatmaps.
+    pub fn enable_mmio_trace(&mut self, enabled: bool) {
+        if enabled {
+            let trace = self.mmio_trace.get_or_insert_with(MmioTrace::default);
+            trace.enabled = true;
+        } else if let Some(trace) = &mut self.mmio_trace {
+            trace.enabled = false;
+        }
+    }
+
+    /// Clears recorded MMIO access history while keeping the enabled state.
+    pub fn clear_mmio_trace(&mut self) {
+        if let Some(trace) = &mut self.mmio_trace {
+            trace.clear();
+        }
+    }
+
+    /// Returns the monotonic MMIO access sequence counter (`0` when disabled/empty).
+    pub fn mmio_trace_seq(&self) -> u64 {
+        self.mmio_trace.as_ref().map_or(0, |t| t.seq)
+    }
+
+    /// Returns access statistics for a word-aligned register address.
+    pub fn mmio_access(&self, addr: u64) -> Option<MmioAccessEntry> {
+        self.mmio_trace.as_ref()?.entries.get(&(addr & !3)).copied()
+    }
+
+    /// Summarizes MMIO accesses inside `[start, end)` as `(latest_seq, read_seen, write_seen)`.
+    pub fn mmio_range_summary(&self, start: u64, end: u64) -> Option<(u64, bool, bool)> {
+        let trace = self.mmio_trace.as_ref()?;
+        let mut latest = 0u64;
+        let mut read = false;
+        let mut write = false;
+        for (&addr, entry) in &trace.entries {
+            if addr >= start && addr < end {
+                if entry.read_count > 0 {
+                    read = true;
+                    latest = latest.max(entry.last_read_seq);
+                }
+                if entry.write_count > 0 {
+                    write = true;
+                    latest = latest.max(entry.last_write_seq);
+                }
+            }
+        }
+        (latest > 0).then_some((latest, read, write))
+    }
+
+    /// Runs `f` with MMIO access tracing temporarily suppressed (for debugger/UI inspection reads).
+    pub fn with_trace_suppressed<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.mmio_trace.as_ref().is_some_and(|t| t.enabled);
+        if let Some(trace) = &mut self.mmio_trace {
+            trace.enabled = false;
+        }
+        let out = f(self);
+        if let Some(trace) = &mut self.mmio_trace {
+            trace.enabled = prev;
+        }
+        out
     }
 
     /// Registers a RAM or ROM/Flash memory segment.
@@ -467,11 +577,19 @@ impl AddressSpace {
                 periph.read(offset, width, &mut ctx)
             };
             self.peripherals[idx].periph = Some(periph);
-            return Ok(val & width.mask());
+            let masked = val & width.mask();
+            if let Some(trace) = &mut self.mmio_trace {
+                trace.record_read(resolved, masked);
+            }
+            return Ok(masked);
         }
 
         if self.in_fallback_range(resolved) {
-            return Ok(self.fallback_bank.read(resolved, width));
+            let val = self.fallback_bank.read(resolved, width);
+            if let Some(trace) = &mut self.mmio_trace {
+                trace.record_read(resolved, val);
+            }
+            return Ok(val);
         }
 
         Err(format!("read from unmapped address 0x{addr:08x}"))
@@ -536,11 +654,17 @@ impl AddressSpace {
                 periph.write(offset, width, value & width.mask(), &mut ctx);
             }
             self.peripherals[idx].periph = Some(periph);
+            if let Some(trace) = &mut self.mmio_trace {
+                trace.record_write(resolved, value & width.mask());
+            }
             return Ok(());
         }
 
         if self.in_fallback_range(resolved) {
             self.fallback_bank.write(resolved, width, value);
+            if let Some(trace) = &mut self.mmio_trace {
+                trace.record_write(resolved, value & width.mask());
+            }
             return Ok(());
         }
 
@@ -618,6 +742,7 @@ impl AddressSpace {
 
     /// Resets all registered MMIO peripherals.
     pub fn reset_peripherals(&mut self) {
+        self.clear_mmio_trace();
         for slot in &mut self.peripherals {
             if let Some(p) = slot.periph.as_mut() {
                 p.reset();

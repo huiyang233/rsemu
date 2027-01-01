@@ -164,7 +164,7 @@ impl SimMachine {
         &mut self.address_space
     }
 
-    /// Reads an MMIO register directly for debugger/SVD inspection without advancing CPU time.
+    /// Reads an MMIO register directly for debugger/SVD inspection without polluting MMIO heatmaps.
     pub fn read_mmio(&mut self, addr: u64, width: AccessWidth) -> Result<u32, String> {
         let mut stop_requested = false;
         let mut dma_adapter = CpuDmaAdapter {
@@ -178,7 +178,8 @@ impl SimMachine {
             stop_requested: &mut stop_requested,
             dma_override: Some(&mut dma_adapter),
         };
-        self.address_space.read(addr, width, &mut env)
+        self.address_space
+            .with_trace_suppressed(|space| space.read(addr, width, &mut env))
     }
 
     /// Writes an MMIO register directly for debugger/SVD bit editing.
