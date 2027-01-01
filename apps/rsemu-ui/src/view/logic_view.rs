@@ -3,7 +3,7 @@
 use rune::{Color, El, ScrollSpec, canvas_with, col, row, spacer, text};
 
 use crate::AppState;
-use crate::board::gpio_options;
+use crate::board::PeripheralKind;
 use crate::logic::{LaneStyle, LogicAnalyzer, TriggerMode};
 use crate::view::theme::{UiCtx, mono, sans, section_title, small_btn};
 
@@ -17,16 +17,30 @@ pub fn logic_panel(s: &AppState, ctx: &UiCtx<'_>) -> El {
         );
     };
 
-    let options = gpio_options(host.is_riscv);
+    // Show only pins actually bound to peripherals on the current board (plus any active probes).
+    let mut board_pins: Vec<String> = Vec::new();
+    for periph in &host.board.peripherals {
+        for (pin_name, _) in periph.claimed_pins() {
+            if !board_pins.contains(&pin_name) {
+                board_pins.push(pin_name);
+            }
+        }
+    }
+    for pin_name in &host.board.probes {
+        if !board_pins.contains(pin_name) {
+            board_pins.push(pin_name.clone());
+        }
+    }
+
     let mut picker = row().w_full().gap(4.0).center_y().flex_wrap();
     picker = picker.child(
-        text(ctx.t("探头:", "Probes:"))
+        text(ctx.t("板载引脚探头:", "Board Probes:"))
             .font(mono(10.0, 600.0))
             .color(p.text_muted),
     );
-    for &pin in options.iter().take(9) {
+    for pin in &board_pins {
         let active = host.board.probes.iter().any(|x| x == pin);
-        let pin_owned = pin.to_string();
+        let pin_owned = pin.clone();
         picker = picker.child(small_btn(
             format!("logic-pick-{pin}"),
             pin,
@@ -75,7 +89,9 @@ pub fn logic_panel(s: &AppState, ctx: &UiCtx<'_>) -> El {
         let show_proto = host.logic.show_proto_overlay;
         for (idx, pin) in host.board.probes.iter().enumerate() {
             let stroke = colors[idx % colors.len()];
-            let is_analog = pin.ends_with('0');
+            let is_analog = host.board.peripherals.iter().any(|p| {
+                p.kind == PeripheralKind::AdcPot && p.pin.as_deref() == Some(pin.as_str())
+            });
             let samples: Vec<f32> = host
                 .logic
                 .channels

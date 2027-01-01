@@ -7,7 +7,7 @@
 //!   with 0 ms UI latency, and publishes snapshots into an `Arc<Mutex<WorkerSnapshot>>`.
 //! - On pause/stop/reset, `SimWorker::stop()` joins the thread and hands `SimMachine` right back.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -74,6 +74,8 @@ impl SimWorker {
     pub fn spawn(
         mut machine: SimMachine,
         handles: Arc<BoardHandles>,
+        pin_levels: Arc<Mutex<HashMap<String, bool>>>,
+        pin_edges: Arc<Mutex<VecDeque<(String, bool)>>>,
         is_riscv: bool,
         breakpoints: Vec<u32>,
         mut speed: SpeedMode,
@@ -106,7 +108,7 @@ impl SimWorker {
                 let now_ps = machine.now_ps();
                 while pulses.front().is_some_and(|p| p.at_ps <= now_ps) {
                     if let Some(p) = pulses.pop_front() {
-                        drive_pin(&handles, &p.port, p.pin, p.high);
+                        drive_pin(&handles, &pin_levels, &pin_edges, &p.port, p.pin, p.high);
                     }
                 }
 
@@ -288,12 +290,35 @@ fn drain_commands(
     false
 }
 
-fn drive_pin(handles: &BoardHandles, port: &str, pin: u8, high: bool) {
+fn drive_pin(
+    handles: &BoardHandles,
+    pin_levels: &Arc<Mutex<HashMap<String, bool>>>,
+    pin_edges: &Arc<Mutex<VecDeque<(String, bool)>>>,
+    port: &str,
+    pin: u8,
+    high: bool,
+) {
     if let Some(h) = handles.stm32_gpio_inputs.get(port) {
         h.set_pin(pin, high);
     }
     if let Some(h) = handles.esp32_gpio_inputs.get(port) {
         h.set_pin(pin, high);
+    }
+    let label = if port == "GPIO" {
+        format!("GPIO{pin}")
+    } else if let Some(ch) = port.strip_prefix("GPIO").and_then(|s| s.chars().next()) {
+        format!("P{ch}{pin}")
+    } else {
+        format!("GPIO{pin}")
+    };
+    if let Ok(mut map) = pin_levels.lock() {
+        map.insert(label.clone(), high);
+    }
+    if let Ok(mut q) = pin_edges.lock() {
+        q.push_back((label, high));
+        if q.len() > 256 {
+            q.pop_front();
+        }
     }
 }
 

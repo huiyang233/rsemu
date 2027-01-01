@@ -33,54 +33,21 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
         Section::Settings => settings_view::settings_view(s, &ctx),
     };
 
-    let mut center_col = col()
+    let center_col = col()
         .key("center-wrap")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .gap(8.0);
-    if let Some(msg) = &s.status_banner {
-        center_col = center_col.child(
-            row()
-                .key("status-banner")
+        .gap(8.0)
+        .child(
+            col()
+                .key("center-stage")
                 .w_full()
-                .px(10.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(if s.banner_is_error {
-                    p.red_bg
-                } else {
-                    p.accent_bg
-                })
-                .justify_between()
-                .center_y()
-                .child(
-                    text(msg)
-                        .font(mono(10.5, 500.0))
-                        .color(if s.banner_is_error { p.red } else { p.accent })
-                        .single_line(),
-                )
-                .child(small_btn(
-                    "banner-dismiss",
-                    "×",
-                    false,
-                    false,
-                    &p,
-                    |s: &mut AppState| {
-                        s.status_banner = None;
-                    },
-                )),
+                .grow(1.0)
+                .min_h(0.0)
+                .child(main_content),
         );
-    }
-    center_col = center_col.child(
-        col()
-            .key("center-stage")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(main_content),
-    );
 
     let mut body = row()
         .w_full()
@@ -95,12 +62,13 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
         body = body.child(inspector::right_sidebar(s, &ctx));
     }
 
-    col()
+    let mut root = col()
         .key("rsemu-root")
+        .overlay_target("toast-layer")
         .w_full()
         .h_full()
         .fill(p.bg)
-        .on_drop_files(|s: &mut AppState, files, _tx| {
+        .on_drop_files(|s: &mut AppState, files, tx| {
             if let Some(first) = files.first() {
                 if first.extension().and_then(|e| e.to_str()) == Some("json")
                     && s.section == Section::Soc
@@ -109,10 +77,51 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
                 } else {
                     s.load_firmware_path(first.clone());
                 }
+                tx.wake_after(std::time::Duration::from_millis(120));
             }
         })
         .child(toolbar(s, &ctx))
-        .child(body)
+        .child(body);
+
+    if let Some(msg) = &s.status_banner {
+        let fg = if s.banner_is_error { p.red } else { p.accent };
+        let bg = if s.banner_is_error {
+            p.red_bg
+        } else {
+            p.elevated
+        };
+        let border = if s.banner_is_error {
+            p.red
+        } else {
+            p.border_active
+        };
+        let toast = row().w_full().pt(54.0).pr(16.0).justify_end().child(
+            row()
+                .key("floating-toast")
+                .max_w(420.0)
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .cursor(Cursor::Pointer)
+                .fill(bg)
+                .hover_fill(p.hover)
+                .border(1.0, border)
+                .on_press(|s: &mut AppState| s.dismiss_toast())
+                .child(el().size(7.0, 7.0).radius(4.0).fill(fg))
+                .child(
+                    text(msg)
+                        .font(sans(11.5, 500.0))
+                        .color(p.text)
+                        .single_line(),
+                )
+                .child(text("×").font(mono(11.0, 700.0)).color(p.text_muted)),
+        );
+        root = root.portal("toast-layer", toast);
+    }
+
+    root
 }
 
 fn toolbar(s: &AppState, ctx: &UiCtx<'_>) -> El {
@@ -413,13 +422,19 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                             ctx.t("打开上次工程", "Load Last"),
                             false,
                             p,
-                            |s: &mut AppState| s.load_last_project(),
+                            |s: &mut AppState, tx: &mut Tx| {
+                                s.load_last_project();
+                                tx.wake_after(std::time::Duration::from_millis(120));
+                            },
                         ))
                         .child(primary_btn(
                             "btn-save-project",
                             ctx.t("保存工程", "Save Project"),
                             p,
-                            |s: &mut AppState| s.save_project(),
+                            |s: &mut AppState, tx: &mut Tx| {
+                                s.save_project();
+                                tx.wake_after(std::time::Duration::from_millis(120));
+                            },
                         )),
                 ),
         )
@@ -461,8 +476,9 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                     ctx.t("加载固件", "Load"),
                     false,
                     p,
-                    |s: &mut AppState| {
+                    |s: &mut AppState, tx: &mut Tx| {
                         s.load_firmware_from_input();
+                        tx.wake_after(std::time::Duration::from_millis(120));
                     },
                 )),
         )

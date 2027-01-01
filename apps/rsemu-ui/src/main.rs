@@ -19,7 +19,7 @@ mod view;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{AppSpec, Pixels, TextEdit, Tx};
 
@@ -83,6 +83,7 @@ pub struct AppState {
     tft_rev: u64,
     pub status_banner: Option<String>,
     pub banner_is_error: bool,
+    pub toast_until: Option<Instant>,
 
     // Text inputs
     pub uart_input: TextEdit,
@@ -145,6 +146,7 @@ impl AppState {
             tft_rev: 0,
             status_banner: None,
             banner_is_error: false,
+            toast_until: None,
             uart_input: TextEdit::new(""),
             fw_path_input: TextEdit::new(""),
             soc_search_input: TextEdit::new(""),
@@ -168,7 +170,16 @@ impl AppState {
             mem_view_addr: 0x0800_0000,
             cached_hexdump: String::new(),
         };
-        s.select_preset(BoardPreset::Stm32f4);
+        // Automatically restore the last saved project if it still exists on disk.
+        let restored = s
+            .settings
+            .last_project
+            .as_deref()
+            .is_some_and(|p| Path::new(p).exists())
+            && s.try_load_last_project_silent();
+        if !restored {
+            s.select_preset(BoardPreset::Stm32f4);
+        }
         s.open_soc_in_editor("stm32f407");
         s
     }
@@ -729,10 +740,38 @@ impl AppState {
             Ok(()) => {
                 self.settings.last_project = Some(path.to_string_lossy().into_owned());
                 self.persist_settings();
-                self.show_info(format!("Saved project {}", path.display()));
+                self.show_info(format!("已保存工程: {}", self.project_name));
             }
             Err(err) => self.show_error(err),
         }
+    }
+
+    fn try_load_last_project_silent(&mut self) -> bool {
+        let Some(raw_path) = self.settings.last_project.clone() else {
+            return false;
+        };
+        let path = PathBuf::from(&raw_path);
+        let Ok(proj) = ProjectConfig::load(&path) else {
+            return false;
+        };
+        let fw = PathBuf::from(&proj.firmware_path);
+        let Ok(mut host) = SimHost::load_custom(
+            &proj.soc,
+            &fw,
+            proj.board,
+            self.settings.engine.to_soc_engine(),
+        ) else {
+            return false;
+        };
+        for bp in proj.breakpoints {
+            host.toggle_breakpoint(bp.addr, bp.label);
+        }
+        self.project_name = proj.name;
+        self.install_host(host);
+        if !proj.svd_periph.is_empty() {
+            self.select_svd_register(&proj.svd_periph, &proj.svd_reg);
+        }
+        true
     }
 
     pub fn load_last_project(&mut self) {
@@ -1020,24 +1059,47 @@ impl AppState {
         }
     }
 
+    pub fn dismiss_toast(&mut self) {
+        self.status_banner = None;
+        self.toast_until = None;
+    }
+
     fn show_info(&mut self, msg: impl Into<String>) {
         self.status_banner = Some(msg.into());
         self.banner_is_error = false;
+        self.toast_until = Some(Instant::now() + Duration::from_millis(3200));
     }
 
     fn show_error(&mut self, msg: impl Into<String>) {
         self.status_banner = Some(msg.into());
         self.banner_is_error = true;
+        self.toast_until = Some(Instant::now() + Duration::from_millis(4500));
     }
 }
 
 fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+
+    // Auto-dismiss floating toast after its timer expires.
+    if let Some(deadline) = s.toast_until {
+        let now = Instant::now();
+        if now >= deadline {
+            s.dismiss_toast();
+            changed = true;
+        } else {
+            let rem = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(200));
+            tx.wake_after(rem);
+        }
+    }
+
     if !s.running {
-        return false;
+        return changed;
     }
     let Some(host) = &mut s.host else {
         s.running = false;
-        return false;
+        return changed;
     };
     let keep = host.poll_async();
     s.sync_display_pixels();
@@ -1141,6 +1203,12 @@ fn scene_easy_ui_c6_interact(s: &mut AppState) {
     s.rotate_encoder(2, 1);
 }
 
+fn scene_easy_ui_c6_wave(s: &mut AppState) {
+    scene_easy_ui_c6_interact(s);
+    s.set_debug_tab_debugger();
+    s.show_info("已保存工程: esp32c6-tft-encoder");
+}
+
 fn main() {
     rune::run(AppSpec::<AppState> {
         min_size: Some((960.0, 640.0)),
@@ -1154,6 +1222,7 @@ fn main() {
             ("settings-light", scene_settings_light_en),
             ("easy-ui-c6", scene_easy_ui_c6),
             ("easy-ui-c6-interact", scene_easy_ui_c6_interact),
+            ("easy-ui-c6-wave", scene_easy_ui_c6_wave),
         ],
         ..AppSpec::new(
             "rsemu — Hardware Workbench",

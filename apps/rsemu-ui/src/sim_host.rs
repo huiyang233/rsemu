@@ -342,6 +342,8 @@ struct CaptureGpio {
     led_on: Arc<Mutex<bool>>,
     log: Arc<Mutex<Vec<String>>>,
     packets: Arc<Mutex<VecDeque<BusPacket>>>,
+    pin_levels: Arc<Mutex<HashMap<String, bool>>>,
+    pin_edges: Arc<Mutex<VecDeque<(String, bool)>>>,
 }
 
 impl GpioListener for CaptureGpio {
@@ -356,6 +358,15 @@ impl GpioListener for CaptureGpio {
         } else {
             format!("P{port}{pin}")
         };
+        if let Ok(mut map) = self.pin_levels.lock() {
+            map.insert(pin_label.clone(), high);
+        }
+        if let Ok(mut q) = self.pin_edges.lock() {
+            q.push_back((pin_label.clone(), high));
+            if q.len() > 256 {
+                q.pop_front();
+            }
+        }
         let entry = format!("{pin_label}={}", if high { 1 } else { 0 });
         if let Ok(mut log) = self.log.lock() {
             log.push(entry.clone());
@@ -462,6 +473,8 @@ pub struct SimHost {
     tft: Option<SharedDevice<St7789>>,
     led_on: Arc<Mutex<bool>>,
     gpio_log: Arc<Mutex<Vec<String>>>,
+    pin_levels: Arc<Mutex<HashMap<String, bool>>>,
+    pin_edges: Arc<Mutex<VecDeque<(String, bool)>>>,
     pub button_pressed: bool,
     pub button_states: HashMap<u32, bool>,
     pub encoder_pos: HashMap<u32, i32>,
@@ -525,6 +538,8 @@ impl SimHost {
         let oled_latest_frame = Arc::new(Mutex::new(None));
         let led_on = Arc::new(Mutex::new(false));
         let gpio_log = Arc::new(Mutex::new(Vec::new()));
+        let pin_levels = Arc::new(Mutex::new(HashMap::new()));
+        let pin_edges = Arc::new(Mutex::new(VecDeque::new()));
         let bus_packets = Arc::new(Mutex::new(VecDeque::new()));
 
         let mut devices = BoardDevices::default();
@@ -689,15 +704,36 @@ impl SimHost {
                 )
             });
 
-        devices.gpio_listeners.entry(led_port).or_default().push((
-            None,
-            Box::new(CaptureGpio {
-                led_pin,
-                led_on: led_on.clone(),
-                log: gpio_log.clone(),
-                packets: bus_packets.clone(),
-            }),
-        ));
+        // Register GPIO capture listeners on every port referenced by peripherals/probes
+        let mut capture_ports: Vec<String> = vec![led_port.clone()];
+        for p in &board.peripherals {
+            for (pin_name, _) in p.claimed_pins() {
+                let port = PeripheralBinding::gpio_port(&pin_name).to_string();
+                if !capture_ports.contains(&port) {
+                    capture_ports.push(port);
+                }
+            }
+        }
+        for pin_name in &board.probes {
+            let port = PeripheralBinding::gpio_port(pin_name).to_string();
+            if !capture_ports.contains(&port) {
+                capture_ports.push(port);
+            }
+        }
+        for port in capture_ports {
+            let is_led_port = port == led_port;
+            devices.gpio_listeners.entry(port).or_default().push((
+                None,
+                Box::new(CaptureGpio {
+                    led_pin: if is_led_port { led_pin } else { u8::MAX },
+                    led_on: led_on.clone(),
+                    log: gpio_log.clone(),
+                    packets: bus_packets.clone(),
+                    pin_levels: pin_levels.clone(),
+                    pin_edges: pin_edges.clone(),
+                }),
+            ));
+        }
 
         let (mut machine, handles) =
             SocBuilder::build_with_engine(&config, svd_xml.as_deref(), devices, engine)?;
@@ -752,6 +788,8 @@ impl SimHost {
             tft,
             led_on,
             gpio_log,
+            pin_levels,
+            pin_edges,
             button_pressed: true,
             button_states: HashMap::new(),
             encoder_pos: HashMap::new(),
@@ -793,6 +831,8 @@ impl SimHost {
         self.worker = Some(SimWorker::spawn(
             machine,
             Arc::clone(&self.handles),
+            Arc::clone(&self.pin_levels),
+            Arc::clone(&self.pin_edges),
             self.is_riscv,
             bps,
             speed,
@@ -857,6 +897,7 @@ impl SimHost {
                 });
             }
             self.refresh_device_telemetry();
+            self.sample_logic(None);
         }
         if snap.halted {
             self.stop_async();
@@ -886,6 +927,12 @@ impl SimHost {
         }
         if let Ok(mut log) = self.gpio_log.lock() {
             log.clear();
+        }
+        if let Ok(mut map) = self.pin_levels.lock() {
+            map.clear();
+        }
+        if let Ok(mut q) = self.pin_edges.lock() {
+            q.clear();
         }
         if let Ok(mut pkts) = self.bus_packets.lock() {
             pkts.clear();
@@ -961,6 +1008,15 @@ impl SimHost {
         }
         if let Some(h) = self.handles.esp32_gpio_inputs.get(port) {
             h.set_pin(pin, high);
+        }
+        if let Ok(mut map) = self.pin_levels.lock() {
+            map.insert(pin_name.to_string(), high);
+        }
+        if let Ok(mut q) = self.pin_edges.lock() {
+            q.push_back((pin_name.to_string(), high));
+            if q.len() > 256 {
+                q.pop_front();
+            }
         }
     }
 
@@ -1432,43 +1488,79 @@ impl SimHost {
     }
 
     fn sample_logic(&mut self, event: Option<(&str, &str)>) {
-        let led_val = if self.telemetry.led_on { 1.0 } else { 0.0 };
-        let btn_val = if self.button_pressed { 1.0 } else { 0.0 };
-        let adc_val = f32::from(self.adc_value) / 4095.0;
-        let uart_val = if self.telemetry.uart_text.is_empty() {
-            1.0
-        } else {
-            ((self.telemetry.uart_text.len() % 2) as f32).clamp(0.0, 1.0)
-        };
-        let i2c_val = if self.telemetry.oled_bytes_written > 0 {
-            1.0
-        } else {
-            0.0
-        };
-        if self.is_riscv {
-            self.logic.record(
-                &[
-                    ("GPIO8", led_val),
-                    ("GPIO3", btn_val),
-                    ("GPIO5", i2c_val),
-                    ("GPIO21", uart_val),
-                    ("GPIO0", adc_val),
-                ],
-                event,
-            );
-        } else {
-            self.logic.record(
-                &[
-                    ("PA1", led_val),
-                    ("PA2", btn_val),
-                    ("PB6", i2c_val),
-                    ("PB7", i2c_val),
-                    ("PA9", uart_val),
-                    ("PA0", adc_val),
-                ],
-                event,
-            );
+        // First collect any recent real GPIO edges from firmware outputs or external inputs.
+        let mut drained: Vec<(String, bool)> = Vec::new();
+        if let Ok(mut q) = self.pin_edges.lock() {
+            // Keep at most the latest 12 edge transitions per tick so rapid SPI CS/DC bursts
+            // show crisp square waves without overflowing the ring buffer.
+            let skip = q.len().saturating_sub(12);
+            for _ in 0..skip {
+                let _ = q.pop_front();
+            }
+            while let Some(edge) = q.pop_front() {
+                drained.push(edge);
+            }
         }
+
+        let mut levels = self
+            .pin_levels
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let adc_pins: Vec<String> = self
+            .board
+            .peripherals
+            .iter()
+            .filter(|p| p.kind == PeripheralKind::AdcPot)
+            .filter_map(|p| p.pin.clone())
+            .collect();
+        let adc_val = f32::from(self.adc_value) / 4095.0;
+
+        // Collect all pins to sample (active probes + all board-bound pins).
+        let mut pins: Vec<String> = self.board.probes.clone();
+        for p in &self.board.peripherals {
+            for (pin_name, _) in p.claimed_pins() {
+                if !pins.contains(&pin_name) {
+                    pins.push(pin_name);
+                }
+            }
+        }
+
+        // Replay drained real edges so transitions are visibly captured on the waveform.
+        for (edge_pin, high) in drained {
+            levels.insert(edge_pin.clone(), high);
+            let sample_pairs: Vec<(&str, f32)> = pins
+                .iter()
+                .map(|pin| {
+                    let v = if adc_pins.contains(pin) {
+                        adc_val
+                    } else if levels.get(pin).copied().unwrap_or(false) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    (pin.as_str(), v)
+                })
+                .collect();
+            let marker = if high { "↑" } else { "↓" };
+            self.logic.record(&sample_pairs, Some((&edge_pin, marker)));
+        }
+
+        // Always record the current steady-state snapshot for every probed/bound pin.
+        let sample_pairs: Vec<(&str, f32)> = pins
+            .iter()
+            .map(|pin| {
+                let v = if adc_pins.contains(pin) {
+                    adc_val
+                } else if levels.get(pin).copied().unwrap_or(false) {
+                    1.0
+                } else {
+                    0.0
+                };
+                (pin.as_str(), v)
+            })
+            .collect();
+        self.logic.record(&sample_pairs, event);
     }
 
     fn refresh_telemetry(&mut self, stop_label: &str, fault: Option<FaultDiagnostic>) {
