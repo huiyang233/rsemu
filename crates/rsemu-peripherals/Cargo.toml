@@ -7,12 +7,4 @@ license.workspace = true
 [dependencies]
 rsemu-core.workspace = true
 tracing.workspace = true
-log.workspace = true
 serde.workspace = true
-
-serde_yaml.workspace = true
-minifb = { workspace = true, optional = true }
-
-[features]
-default = ["gui"]
-gui = ["minifb"]

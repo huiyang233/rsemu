@@ -9,119 +9,60 @@ use std::env;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rsemu_core::{
-    FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, SpiSlave, UartDevice, ms_to_ps,
-};
-use rsemu_peripherals::PinMapping;
-use rsemu_peripherals::display::St7789;
-use rsemu_peripherals::ssd1306::Ssd1306I2c;
+use rsemu_core::{FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, ms_to_ps};
+use rsemu_peripherals::{LoopbackSpi, PinMapping, SharedDevice, Ssd1306I2c, St7789, VirtualUart};
 use rsemu_soc::schema::parse_u64_addr;
 use rsemu_soc::{BoardDevices, CpuEngine, SocBuilder};
 
-struct CaptureUart {
-    tx: Arc<Mutex<Vec<u8>>>,
-    rx: Arc<Mutex<VecDeque<u8>>>,
-}
-
-impl UartDevice for CaptureUart {
-    fn on_tx(&mut self, byte: u8) {
-        if let Ok(mut tx) = self.tx.lock() {
-            tx.push(byte);
-        }
-    }
-    fn poll_rx(&mut self) -> Option<u8> {
-        self.rx.lock().ok()?.pop_front()
-    }
-    fn reset(&mut self) {}
-}
-
-struct LoopbackSpi {
-    tx: Arc<Mutex<Vec<u8>>>,
-    xor_mask: u8,
-}
-
-impl SpiSlave for LoopbackSpi {
-    fn transfer(&mut self, mosi: u8) -> u8 {
-        if let Ok(mut tx) = self.tx.lock() {
-            tx.push(mosi);
-        }
-        mosi ^ self.xor_mask
-    }
-    fn chip_select(&mut self, _active: bool) {}
-    fn reset(&mut self) {}
-}
-
-struct SharedSt7789 {
-    inner: Arc<Mutex<St7789>>,
-}
-
-impl SpiSlave for SharedSt7789 {
-    fn transfer(&mut self, mosi: u8) -> u8 {
-        if let Ok(mut d) = self.inner.lock() {
-            return d.transfer(mosi);
-        }
-        0
-    }
-    fn chip_select(&mut self, active: bool) {
-        if let Ok(mut d) = self.inner.lock() {
-            d.chip_select(active);
-        }
-    }
-    fn reset(&mut self) {
-        if let Ok(mut d) = self.inner.lock() {
-            d.reset();
-        }
-    }
-    fn poll_frame(&mut self) -> Option<FrameUpdate> {
-        self.inner.lock().ok()?.poll_frame()
-    }
-}
-
-struct SharedSt7789Pin {
-    inner: Arc<Mutex<St7789>>,
-}
-
-impl GpioListener for SharedSt7789Pin {
-    fn pin_changed(&mut self, port: char, pin: u8, high: bool) {
-        if let Ok(mut d) = self.inner.lock() {
-            d.pin_changed(port, pin, high);
-        }
-    }
-}
-
-struct SharedSsd1306 {
-    inner: Arc<Mutex<Ssd1306I2c>>,
+struct RecordingI2c<T> {
+    inner: SharedDevice<T>,
     writes: Arc<Mutex<Vec<u8>>>,
 }
 
-impl I2cSlave for SharedSsd1306 {
+impl<T: I2cSlave> I2cSlave for RecordingI2c<T> {
     fn address(&mut self, addr7: u8, read: bool) -> bool {
-        self.inner.lock().is_ok_and(|mut d| d.address(addr7, read))
+        self.inner.address(addr7, read)
     }
     fn write_byte(&mut self, data: u8) {
         if let Ok(mut w) = self.writes.lock() {
             w.push(data);
         }
-        if let Ok(mut d) = self.inner.lock() {
-            d.write_byte(data);
+        self.inner.write_byte(data);
+    }
+    fn read_byte(&mut self) -> u8 {
+        self.inner.read_byte()
+    }
+    fn stop(&mut self) {
+        self.inner.stop();
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn poll_frame(&mut self) -> Option<FrameUpdate> {
+        self.inner.poll_frame()
+    }
+}
+
+struct SeqI2cSlave {
+    addr7: u8,
+    rx_bytes: VecDeque<u8>,
+    writes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl I2cSlave for SeqI2cSlave {
+    fn address(&mut self, addr7: u8, _read: bool) -> bool {
+        addr7 == self.addr7
+    }
+    fn write_byte(&mut self, data: u8) {
+        if let Ok(mut w) = self.writes.lock() {
+            w.push(data);
         }
     }
     fn read_byte(&mut self) -> u8 {
-        self.inner.lock().map_or(0, |mut d| d.read_byte())
+        self.rx_bytes.pop_front().unwrap_or(0xFF)
     }
-    fn stop(&mut self) {
-        if let Ok(mut d) = self.inner.lock() {
-            d.stop();
-        }
-    }
-    fn reset(&mut self) {
-        if let Ok(mut d) = self.inner.lock() {
-            d.reset();
-        }
-    }
-    fn poll_frame(&mut self) -> Option<FrameUpdate> {
-        self.inner.lock().ok()?.poll_frame()
-    }
+    fn stop(&mut self) {}
+    fn reset(&mut self) {}
 }
 
 struct CaptureGpio {
@@ -152,8 +93,10 @@ struct Args {
     st7789_dc: String,
     ssd1306_i2c: Option<String>,
     ssd1306_addr: u8,
+    i2c_read_seq: Option<(String, u8, Vec<u8>)>,
     gpio_watch: Vec<String>,
     gpio_in: Vec<(String, u8, bool)>,
+    gpio_pulse: Vec<(String, u8, bool)>,
     adc_in: Vec<(String, u8, u16)>,
     exti: Vec<(u8, bool)>,
     dump_mem: Vec<(u64, usize)>,
@@ -180,8 +123,10 @@ fn parse_args() -> Result<Args, String> {
     let mut st7789_dc = "GPIOA:3".to_string();
     let mut ssd1306_i2c = None;
     let mut ssd1306_addr = 0x3Cu8;
+    let mut i2c_read_seq = None;
     let mut gpio_watch = Vec::new();
     let mut gpio_in = Vec::new();
+    let mut gpio_pulse = Vec::new();
     let mut adc_in = Vec::new();
     let mut exti = Vec::new();
     let mut dump_mem = Vec::new();
@@ -211,6 +156,18 @@ fn parse_args() -> Result<Args, String> {
             "--st7789-dc" => st7789_dc = next()?,
             "--ssd1306-i2c" => ssd1306_i2c = Some(next()?),
             "--ssd1306-addr" => ssd1306_addr = parse_u64_addr(&next()?)? as u8,
+            "--i2c-read-seq" => {
+                let spec = next()?;
+                let parts: Vec<&str> = spec.split(':').collect();
+                if parts.len() != 3 {
+                    return Err(format!(
+                        "invalid --i2c-read-seq '{spec}', expected PERIPH:ADDR:HEX"
+                    ));
+                }
+                let addr = parse_u64_addr(parts[1])? as u8;
+                let data = parse_hex_bytes(parts[2])?;
+                i2c_read_seq = Some((parts[0].to_string(), addr, data));
+            }
             "--gpio-watch" => gpio_watch.push(next()?),
             "--gpio-in" => {
                 let spec = next()?;
@@ -223,6 +180,20 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|e| format!("gpio pin: {e}"))?;
                 let high = parts[2] == "1";
                 gpio_in.push((parts[0].to_string(), pin, high));
+            }
+            "--gpio-pulse" => {
+                let spec = next()?;
+                let parts: Vec<&str> = spec.split(':').collect();
+                if parts.len() != 3 {
+                    return Err(format!(
+                        "invalid --gpio-pulse '{spec}', expected PORT:PIN:0|1"
+                    ));
+                }
+                let pin = parts[1]
+                    .parse::<u8>()
+                    .map_err(|e| format!("gpio pin: {e}"))?;
+                let high = parts[2] == "1";
+                gpio_pulse.push((parts[0].to_string(), pin, high));
             }
             "--adc-in" => {
                 let spec = next()?;
@@ -282,8 +253,10 @@ fn parse_args() -> Result<Args, String> {
         st7789_dc,
         ssd1306_i2c,
         ssd1306_addr,
+        i2c_read_seq,
         gpio_watch,
         gpio_in,
+        gpio_pulse,
         adc_in,
         exti,
         dump_mem,
@@ -371,87 +344,67 @@ fn main() -> Result<(), String> {
     });
 
     let mut devices = BoardDevices::default();
-    let uart_tx = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let uart_dev = VirtualUart::new();
+    let uart_handle = uart_dev.handle();
     if let Some(name) = &args.uart {
-        devices.uarts.insert(
-            name.clone(),
-            Box::new(CaptureUart {
-                tx: uart_tx.clone(),
-                rx: Arc::new(Mutex::new(VecDeque::from(args.uart_rx.clone()))),
-            }),
-        );
+        devices.uarts.insert(name.clone(), Box::new(uart_dev));
     }
 
-    let spi_tx = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let spi_dev = LoopbackSpi::new(args.spi_xor);
+    let spi_handle = spi_dev.handle();
     if let Some(name) = &args.spi_loopback {
-        devices.spi_slaves.insert(
-            name.clone(),
-            Box::new(LoopbackSpi {
-                tx: spi_tx.clone(),
-                xor_mask: args.spi_xor,
-            }),
-        );
+        devices.spi_slaves.insert(name.clone(), Box::new(spi_dev));
     }
 
-    let mut st7789_ref: Option<Arc<Mutex<St7789>>> = None;
+    let mut st7789_ref: Option<SharedDevice<St7789>> = None;
     if let Some(name) = &args.st7789_spi {
         let (cs_periph, cs_port, cs_pin) = parse_pin_spec(&args.st7789_cs)?;
         let (dc_periph, dc_port, dc_pin) = parse_pin_spec(&args.st7789_dc)?;
-        let disp = Arc::new(Mutex::new(St7789::new(
+        let disp = SharedDevice::new(St7789::with_pins(
             240,
             320,
-            0,
-            PinMapping {
-                port: cs_port,
-                pin: cs_pin,
-            },
-            PinMapping {
-                port: dc_port,
-                pin: dc_pin,
-            },
+            Some(PinMapping::new(cs_port, cs_pin)),
+            PinMapping::new(dc_port, dc_pin),
             None,
-            String::new(),
-            false,
-            true,
-        )));
-        devices.spi_slaves.insert(
-            name.clone(),
-            Box::new(SharedSt7789 {
-                inner: disp.clone(),
-            }),
-        );
-        devices.gpio_listeners.entry(cs_periph).or_default().push((
-            Some(cs_pin),
-            Box::new(SharedSt7789Pin {
-                inner: disp.clone(),
-            }),
         ));
-        devices.gpio_listeners.entry(dc_periph).or_default().push((
-            Some(dc_pin),
-            Box::new(SharedSt7789Pin {
-                inner: disp.clone(),
-            }),
-        ));
+        devices
+            .spi_slaves
+            .insert(name.clone(), Box::new(disp.clone()));
+        devices
+            .gpio_listeners
+            .entry(cs_periph)
+            .or_default()
+            .push((Some(cs_pin), Box::new(disp.clone())));
+        devices
+            .gpio_listeners
+            .entry(dc_periph)
+            .or_default()
+            .push((Some(dc_pin), Box::new(disp.clone())));
         st7789_ref = Some(disp);
     }
 
-    let mut ssd1306_ref: Option<Arc<Mutex<Ssd1306I2c>>> = None;
+    let mut ssd1306_ref: Option<SharedDevice<Ssd1306I2c>> = None;
     let i2c_writes = Arc::new(Mutex::new(Vec::<u8>::new()));
     if let Some(name) = &args.ssd1306_i2c {
-        let disp = Arc::new(Mutex::new(Ssd1306I2c::new(
-            128,
-            64,
-            name.clone(),
-            args.ssd1306_addr,
-        )));
+        let disp = SharedDevice::new(Ssd1306I2c::with_address(128, 64, args.ssd1306_addr));
         devices.i2c_slaves.insert(
             name.clone(),
-            Box::new(SharedSsd1306 {
+            Box::new(RecordingI2c {
                 inner: disp.clone(),
                 writes: i2c_writes.clone(),
             }),
         );
         ssd1306_ref = Some(disp);
+    }
+    if let Some((name, addr, data)) = &args.i2c_read_seq {
+        devices.i2c_slaves.insert(
+            name.clone(),
+            Box::new(SeqI2cSlave {
+                addr7: *addr,
+                rx_bytes: VecDeque::from(data.clone()),
+                writes: i2c_writes.clone(),
+            }),
+        );
     }
 
     let gpio_log = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -508,6 +461,9 @@ fn main() -> Result<(), String> {
     }
 
     machine.reset()?;
+    if !args.uart_rx.is_empty() {
+        uart_handle.push_rx(&args.uart_rx);
+    }
 
     // Run either by virtual time or by instruction budget.
     let run_start = std::time::Instant::now();
@@ -534,8 +490,18 @@ fn main() -> Result<(), String> {
         let _ = machine.step_quantum(4_096)?;
     }
 
-    let tx_bytes = uart_tx.lock().map(|v| v.clone()).unwrap_or_default();
-    let spi_bytes = spi_tx.lock().map(|v| v.clone()).unwrap_or_default();
+    for (port, pin, high) in &args.gpio_pulse {
+        if let Some(h) = handles.stm32_gpio_inputs.get(port) {
+            h.set_pin(*pin, *high);
+        }
+        if let Some(h) = handles.esp32_gpio_inputs.get(port) {
+            h.set_pin(*pin, *high);
+        }
+        let _ = machine.run_insns_with_reason(4_096)?;
+    }
+
+    let tx_bytes = uart_handle.tx_bytes();
+    let spi_bytes = spi_handle.tx_bytes();
     let i2c_bytes = i2c_writes.lock().map(|v| v.clone()).unwrap_or_default();
     let gpios = gpio_log.lock().map(|v| v.clone()).unwrap_or_default();
 
@@ -574,7 +540,7 @@ fn main() -> Result<(), String> {
     println!("gpio_changes={}", gpios.join(","));
 
     if let Some(disp) = st7789_ref
-        && let Ok(mut d) = disp.lock()
+        && let Some(mut d) = disp.lock()
     {
         let pixels_written = d.pixels_written();
         let nonzero = d.nonzero_pixels();
@@ -584,7 +550,7 @@ fn main() -> Result<(), String> {
         println!("st7789_frame_ready={frame_ready}");
     }
     if let Some(disp) = ssd1306_ref
-        && let Ok(mut d) = disp.lock()
+        && let Some(mut d) = disp.lock()
     {
         let bytes_written = d.data_bytes_written();
         let nonzero = d.nonzero_bytes();

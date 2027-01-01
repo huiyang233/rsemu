@@ -3,15 +3,13 @@
 //! Keeps simulation state, board peripheral adapters, and the 128x64 OLED RGBA buffer
 //! strictly decoupled from Rune view rendering so the UI stays fast and idle-free.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rsemu_core::{
-    FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, SimMachine, SpiSlave, StopReason,
-    UartDevice,
+use rsemu_core::{FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, SimMachine, StopReason};
+use rsemu_peripherals::{
+    LoopbackSpi, LoopbackSpiHandle, SharedDevice, Ssd1306I2c, VirtualUart, VirtualUartHandle,
 };
-use rsemu_peripherals::ssd1306::Ssd1306I2c;
 use rsemu_soc::schema::parse_u64_addr;
 use rsemu_soc::{BoardDevices, BoardHandles, CpuEngine, SocArchConfig, SocBuilder};
 
@@ -141,90 +139,37 @@ impl BoardPreset {
     }
 }
 
-struct CaptureUart {
-    tx: Arc<Mutex<Vec<u8>>>,
-    rx: Arc<Mutex<VecDeque<u8>>>,
-}
-
-impl UartDevice for CaptureUart {
-    fn on_tx(&mut self, byte: u8) {
-        if let Ok(mut tx) = self.tx.lock() {
-            tx.push(byte);
-        }
-    }
-
-    fn poll_rx(&mut self) -> Option<u8> {
-        self.rx.lock().ok()?.pop_front()
-    }
-
-    fn reset(&mut self) {}
-}
-
-struct LoopbackSpi {
-    tx: Arc<Mutex<Vec<u8>>>,
-    xor_mask: u8,
-}
-
-impl SpiSlave for LoopbackSpi {
-    fn transfer(&mut self, mosi: u8) -> u8 {
-        if let Ok(mut tx) = self.tx.lock() {
-            tx.push(mosi);
-        }
-        mosi ^ self.xor_mask
-    }
-
-    fn chip_select(&mut self, _active: bool) {}
-    fn reset(&mut self) {}
-}
-
-struct SharedSsd1306 {
-    inner: Arc<Mutex<Ssd1306I2c>>,
+struct RecordingI2c<T> {
+    inner: SharedDevice<T>,
     writes: Arc<Mutex<Vec<u8>>>,
-    latest_frame: Arc<Mutex<Option<Vec<u32>>>>,
 }
 
-impl I2cSlave for SharedSsd1306 {
+impl<T: I2cSlave> I2cSlave for RecordingI2c<T> {
     fn address(&mut self, addr7: u8, read: bool) -> bool {
-        self.inner.lock().is_ok_and(|mut d| d.address(addr7, read))
+        self.inner.address(addr7, read)
     }
 
     fn write_byte(&mut self, data: u8) {
         if let Ok(mut w) = self.writes.lock() {
             w.push(data);
         }
-        if let Ok(mut d) = self.inner.lock() {
-            d.write_byte(data);
-        }
+        self.inner.write_byte(data);
     }
 
     fn read_byte(&mut self) -> u8 {
-        self.inner.lock().map_or(0, |mut d| d.read_byte())
+        self.inner.read_byte()
     }
 
     fn stop(&mut self) {
-        if let Ok(mut d) = self.inner.lock() {
-            d.stop();
-            // Always keep the newest frame: `Ssd1306I2c::stop()` only snapshots when empty,
-            // so a command-only init transaction would otherwise mask subsequent pixel writes.
-            if let Some(frame) = d.latest_frame()
-                && let Ok(mut slot) = self.latest_frame.lock()
-            {
-                *slot = Some(frame);
-            }
-        }
+        self.inner.stop();
     }
 
     fn reset(&mut self) {
-        if let Ok(mut d) = self.inner.lock() {
-            d.reset();
-        }
-        if let Ok(mut slot) = self.latest_frame.lock() {
-            *slot = None;
-        }
+        self.inner.reset();
     }
 
     fn poll_frame(&mut self) -> Option<FrameUpdate> {
-        self.inner.lock().ok()?.poll_frame()
+        self.inner.poll_frame()
     }
 }
 
@@ -306,12 +251,10 @@ pub struct SimHost {
     pub preset: BoardPreset,
     machine: SimMachine,
     handles: BoardHandles,
-    uart_tx: Arc<Mutex<Vec<u8>>>,
-    uart_rx: Arc<Mutex<VecDeque<u8>>>,
-    spi_tx: Arc<Mutex<Vec<u8>>>,
+    uart: VirtualUartHandle,
+    spi: LoopbackSpiHandle,
     i2c_writes: Arc<Mutex<Vec<u8>>>,
-    ssd1306: Option<Arc<Mutex<Ssd1306I2c>>>,
-    oled_latest_frame: Arc<Mutex<Option<Vec<u32>>>>,
+    ssd1306: Option<SharedDevice<Ssd1306I2c>>,
     led_on: Arc<Mutex<bool>>,
     gpio_log: Arc<Mutex<Vec<String>>>,
     pub button_pressed: bool,
@@ -328,43 +271,33 @@ impl SimHost {
             std::fs::read_to_string(p).ok()
         });
 
-        let uart_tx = Arc::new(Mutex::new(Vec::new()));
-        let uart_rx = Arc::new(Mutex::new(VecDeque::from(*b"OK")));
-        let spi_tx = Arc::new(Mutex::new(Vec::new()));
+        let uart_dev = VirtualUart::new();
+        let uart = uart_dev.handle();
+        let spi_dev = LoopbackSpi::new(0xFF);
+        let spi = spi_dev.handle();
         let i2c_writes = Arc::new(Mutex::new(Vec::new()));
-        let oled_latest_frame = Arc::new(Mutex::new(None));
         let led_on = Arc::new(Mutex::new(false));
         let gpio_log = Arc::new(Mutex::new(Vec::new()));
 
         let mut devices = BoardDevices::default();
-        devices.uarts.insert(
-            preset.uart_name().to_string(),
-            Box::new(CaptureUart {
-                tx: uart_tx.clone(),
-                rx: uart_rx.clone(),
-            }),
-        );
-        devices.spi_slaves.insert(
-            preset.spi_name().to_string(),
-            Box::new(LoopbackSpi {
-                tx: spi_tx.clone(),
-                xor_mask: 0xFF,
-            }),
-        );
+        devices
+            .uarts
+            .insert(preset.uart_name().to_string(), Box::new(uart_dev));
+        devices
+            .spi_slaves
+            .insert(preset.spi_name().to_string(), Box::new(spi_dev));
 
         let ssd1306 = preset.i2c_name().map(|name| {
-            let disp = Arc::new(Mutex::new(Ssd1306I2c::new(
+            let disp = SharedDevice::new(Ssd1306I2c::with_address(
                 OLED_WIDTH as u16,
                 OLED_HEIGHT as u16,
-                name.to_string(),
                 0x3C,
-            )));
+            ));
             devices.i2c_slaves.insert(
                 name.to_string(),
-                Box::new(SharedSsd1306 {
+                Box::new(RecordingI2c {
                     inner: disp.clone(),
                     writes: i2c_writes.clone(),
-                    latest_frame: oled_latest_frame.clone(),
                 }),
             );
             disp
@@ -404,12 +337,10 @@ impl SimHost {
             preset,
             machine,
             handles,
-            uart_tx,
-            uart_rx,
-            spi_tx,
+            uart,
+            spi,
             i2c_writes,
             ssd1306,
-            oled_latest_frame,
             led_on,
             gpio_log,
             button_pressed: true,
@@ -417,22 +348,16 @@ impl SimHost {
         };
         host.set_button(true);
         host.machine.reset()?;
+        // Seed initial "OK" after reset so `VirtualUart::reset()` does not flush it.
+        host.uart.push_rx(b"OK");
         host.refresh_telemetry("READY");
         Ok(host)
     }
 
     /// Resets the machine, clears captured bus logs, and re-seeds `"OK"` into UART RX.
     pub fn reset(&mut self) -> Result<(), String> {
-        if let Ok(mut tx) = self.uart_tx.lock() {
-            tx.clear();
-        }
-        if let Ok(mut rx) = self.uart_rx.lock() {
-            rx.clear();
-            rx.extend(b"OK");
-        }
-        if let Ok(mut spi) = self.spi_tx.lock() {
-            spi.clear();
-        }
+        self.uart.clear();
+        self.spi.clear();
         if let Ok(mut i2c) = self.i2c_writes.lock() {
             i2c.clear();
         }
@@ -443,15 +368,13 @@ impl SimHost {
             log.clear();
         }
         if let Some(disp) = &self.ssd1306
-            && let Ok(mut d) = disp.lock()
+            && let Some(mut d) = disp.lock()
         {
             d.reset();
         }
-        if let Ok(mut slot) = self.oled_latest_frame.lock() {
-            *slot = None;
-        }
         self.set_button(self.button_pressed);
         self.machine.reset()?;
+        self.uart.push_rx(b"OK");
         self.telemetry.oled_rgba = blank_oled_rgba();
         self.telemetry.oled_rev = self.telemetry.oled_rev.wrapping_add(1);
         self.refresh_telemetry("READY");
@@ -469,13 +392,13 @@ impl SimHost {
         if let Some(h) = self.handles.esp32_gpio_inputs.get(port) {
             h.set_pin(pin, pressed);
         }
+        self.machine.poll_external_inputs();
     }
 
     /// Enqueues incoming UART RX bytes for the firmware to read.
     pub fn send_uart_rx(&mut self, bytes: &[u8]) {
-        if let Ok(mut rx) = self.uart_rx.lock() {
-            rx.extend(bytes);
-        }
+        self.uart.push_rx(bytes);
+        self.machine.poll_external_inputs();
     }
 
     /// Advances the emulator by up to `max_insns` instructions and returns whether it should keep running.
@@ -527,12 +450,8 @@ impl SimHost {
         self.telemetry.cpu_hz = self.machine.clocks().hz("cpu");
         self.telemetry.stop_label = stop_label.to_string();
         self.telemetry.led_on = self.led_on.lock().map(|v| *v).unwrap_or(false);
-        self.telemetry.uart_text = self
-            .uart_tx
-            .lock()
-            .map(|v| String::from_utf8_lossy(&v).into_owned())
-            .unwrap_or_default();
-        self.telemetry.spi_hex = self.spi_tx.lock().map(|v| to_hex(&v)).unwrap_or_default();
+        self.telemetry.uart_text = self.uart.tx_string();
+        self.telemetry.spi_hex = to_hex(&self.spi.tx_bytes());
         self.telemetry.i2c_hex = self
             .i2c_writes
             .lock()
@@ -545,25 +464,19 @@ impl SimHost {
             .unwrap_or_default();
 
         if let Some(disp) = &self.ssd1306
-            && let Ok(mut d) = disp.lock()
+            && let Some(mut d) = disp.lock()
         {
             self.telemetry.oled_bytes_written = d.data_bytes_written() as usize;
             self.telemetry.oled_nonzero_bytes = d.nonzero_bytes();
-            let pending = self
-                .oled_latest_frame
-                .lock()
-                .ok()
-                .and_then(|mut s| s.take())
-                .or_else(|| d.latest_frame());
-            if let Some(frame) = pending {
+            if let Some(frame) = d.latest_frame() {
                 self.telemetry.ssd1306_ready = true;
                 let mut next = vec![0u8; (OLED_WIDTH * OLED_HEIGHT * 4) as usize];
-                for (idx, &argb) in frame
+                for (idx, &rgba) in frame
                     .iter()
                     .take((OLED_WIDTH * OLED_HEIGHT) as usize)
                     .enumerate()
                 {
-                    let on = (argb & 0x00FF_FFFF) != 0;
+                    let on = (rgba & 0x00FF_FFFF) != 0;
                     let off = idx * 4;
                     if on {
                         // Crisp cyan-tinted OLED emitter pixel.
