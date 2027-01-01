@@ -37,8 +37,14 @@ fn i2c_write_seq(control: u8, payload: &[u8]) -> (u32, u32) {
     reg_write32(I2C_COMD2, OP_STOP);
     reg_write32(I2C_CTR, CTR_TRANS_START);
 
+    let mut raw = 0u32;
+    for _ in 0..200_000u32 {
+        raw = reg_read32(I2C_INT_RAW);
+        if (raw & (INT_TRANS_COMPLETE | INT_NACK)) != 0 {
+            break;
+        }
+    }
     let comd2 = reg_read32(I2C_COMD2);
-    let raw = reg_read32(I2C_INT_RAW);
     (comd2, raw)
 }
 

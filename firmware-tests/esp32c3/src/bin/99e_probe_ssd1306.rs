@@ -15,7 +15,14 @@ fn i2c_write_seq(control: u8, payload: &[u8]) -> (u32, u32) {
     reg_write32(I2C0_BASE + 0x5C, (1 << 11) | total);
     reg_write32(I2C0_BASE + 0x60, 2 << 11);
     reg_write32(I2C0_BASE + 0x04, 1 << 5);
-    (reg_read32(I2C0_BASE + 0x60), reg_read32(I2C0_BASE + 0x20))
+    let mut raw = 0u32;
+    for _ in 0..200_000u32 {
+        raw = reg_read32(I2C0_BASE + 0x20);
+        if (raw & ((1 << 7) | (1 << 10))) != 0 {
+            break;
+        }
+    }
+    (reg_read32(I2C0_BASE + 0x60), raw)
 }
 
 #[unsafe(no_mangle)]

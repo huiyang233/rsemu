@@ -19,6 +19,9 @@ TESTS=(
     07_i2c1_ssd1306
     08_dma2_m2m
     09_adc1_swstart
+    10_usart_rx0_dma_m2p
+    11_i2c1_multibyte_read
+    12_gpio_exti_pin_irq
 )
 
 for t in "${TESTS[@]}"; do

@@ -17,6 +17,7 @@ TESTS=(
   04_spi1_v2
   05_i2c1_v2_ssd1306
   06_tim2_dma1
+  07_adc1_g4
 )
 
 for t in "${TESTS[@]}"; do
