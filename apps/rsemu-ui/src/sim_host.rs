@@ -4,7 +4,7 @@
 //! live SVD MMIO read/write, memory hexdump, ELF symbol resolution, breakpoints, fault
 //! diagnostics, timestamped bus packet capture, and logic analyzer sampling.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +13,7 @@ use rsemu_core::{
     SpiSlave, StopReason, UartDevice,
 };
 use rsemu_peripherals::ssd1306::Ssd1306I2c;
+use rsemu_peripherals::{PinMapping, SharedDevice, St7789};
 use rsemu_soc::schema::parse_u64_addr;
 use rsemu_soc::{BoardDevices, BoardHandles, CpuEngine, SocArchConfig, SocBuilder};
 use rsemu_svd::{SvdDevice, parse_svd};
@@ -392,6 +393,12 @@ pub struct Telemetry {
     pub oled_nonzero_bytes: usize,
     pub oled_rgba: Vec<u8>,
     pub oled_rev: u64,
+    pub tft_ready: bool,
+    pub tft_width: u32,
+    pub tft_height: u32,
+    pub tft_rgba: Vec<u8>,
+    pub tft_rev: u64,
+    pub tft_nonzero_pixels: usize,
     pub fault: Option<FaultDiagnostic>,
 }
 
@@ -416,6 +423,12 @@ impl Default for Telemetry {
             oled_nonzero_bytes: 0,
             oled_rgba: blank_oled_rgba(),
             oled_rev: 0,
+            tft_ready: false,
+            tft_width: 240,
+            tft_height: 320,
+            tft_rgba: blank_tft_rgba(240, 320),
+            tft_rev: 0,
+            tft_nonzero_pixels: 0,
             fault: None,
         }
     }
@@ -442,9 +455,12 @@ pub struct SimHost {
     i2c_writes: Arc<Mutex<Vec<u8>>>,
     ssd1306: Option<Arc<Mutex<Ssd1306I2c>>>,
     oled_latest_frame: Arc<Mutex<Option<Vec<u32>>>>,
+    tft: Option<SharedDevice<St7789>>,
     led_on: Arc<Mutex<bool>>,
     gpio_log: Arc<Mutex<Vec<String>>>,
     pub button_pressed: bool,
+    pub button_states: HashMap<u32, bool>,
+    pub encoder_pos: HashMap<u32, i32>,
     pub adc_value: u16,
     pub tmp102_temp_c: f32,
     prev_regs: Vec<u32>,
@@ -515,7 +531,72 @@ impl SimHost {
             }),
         );
 
-        // Wire SPI loopback
+        // Wire SPI TFT (ST7789 / ILI9341) if present
+        let mut tft_dims = (240u32, 320u32);
+        let tft = board
+            .peripherals
+            .iter()
+            .find(|p| p.kind == PeripheralKind::St7789)
+            .map(|tft_cfg| {
+                let w = if tft_cfg.width == 0 {
+                    240
+                } else {
+                    tft_cfg.width
+                };
+                let h = if tft_cfg.height == 0 {
+                    320
+                } else {
+                    tft_cfg.height
+                };
+                tft_dims = (u32::from(w), u32::from(h));
+                let spi_bus = tft_cfg
+                    .bus
+                    .clone()
+                    .unwrap_or_else(|| if is_riscv { "SPI2" } else { "SPI1" }.to_string());
+                let cs_map = tft_cfg.pin.as_deref().and_then(parse_pin_mapping);
+                let dc_map = tft_cfg
+                    .secondary_pin
+                    .as_deref()
+                    .and_then(parse_pin_mapping)
+                    .unwrap_or_else(|| {
+                        PinMapping::new(
+                            if is_riscv { "0" } else { "B" },
+                            if is_riscv { 4 } else { 1 },
+                        )
+                    });
+                let rst_map = tft_cfg.tertiary_pin.as_deref().and_then(parse_pin_mapping);
+
+                let mut display = St7789::with_pins(w, h, cs_map, dc_map, rst_map);
+                // ILI9341 240x320 portrait drivers write MADCTL=0x48 (MX+BGR) for upright RGB.
+                if h == 320 {
+                    display.set_madctl_xor(0x48);
+                }
+                let shared = SharedDevice::new(display);
+                devices.spi_slaves.insert(spi_bus, Box::new(shared.clone()));
+
+                let mut ports: Vec<&'static str> = Vec::new();
+                for pin_opt in [&tft_cfg.pin, &tft_cfg.secondary_pin, &tft_cfg.tertiary_pin] {
+                    if let Some(pin_name) = pin_opt.as_deref() {
+                        let port = PeripheralBinding::gpio_port(pin_name);
+                        if !ports.contains(&port) {
+                            ports.push(port);
+                        }
+                    }
+                }
+                if ports.is_empty() {
+                    ports.push(if is_riscv { "GPIO" } else { "GPIOB" });
+                }
+                for port in ports {
+                    devices
+                        .gpio_listeners
+                        .entry(port.to_string())
+                        .or_default()
+                        .push((None, Box::new(shared.clone())));
+                }
+                shared
+            });
+
+        // Wire SPI loopback (only if bus not already occupied by TFT)
         if let Some(spi_cfg) = board
             .peripherals
             .iter()
@@ -525,19 +606,21 @@ impl SimHost {
                 .bus
                 .clone()
                 .unwrap_or_else(|| if is_riscv { "SPI2" } else { "SPI1" }.to_string());
-            devices.spi_slaves.insert(
-                spi_bus.clone(),
-                Box::new(LoopbackSpi {
-                    tx: spi_tx.clone(),
-                    xor_mask: if spi_cfg.xor_mask == 0 {
-                        0xFF
-                    } else {
-                        spi_cfg.xor_mask
-                    },
-                    packets: bus_packets.clone(),
-                    bus_name: spi_bus,
-                }),
-            );
+            if !devices.spi_slaves.contains_key(&spi_bus) {
+                devices.spi_slaves.insert(
+                    spi_bus.clone(),
+                    Box::new(LoopbackSpi {
+                        tx: spi_tx.clone(),
+                        xor_mask: if spi_cfg.xor_mask == 0 {
+                            0xFF
+                        } else {
+                            spi_cfg.xor_mask
+                        },
+                        packets: bus_packets.clone(),
+                        bus_name: spi_bus,
+                    }),
+                );
+            }
         }
 
         // Wire SSD1306 OLED
@@ -648,15 +731,23 @@ impl SimHost {
             i2c_writes,
             ssd1306,
             oled_latest_frame,
+            tft,
             led_on,
             gpio_log,
             button_pressed: true,
+            button_states: HashMap::new(),
+            encoder_pos: HashMap::new(),
             adc_value: 2048,
             tmp102_temp_c: 25.0,
             prev_regs: Vec::new(),
-            telemetry: Telemetry::default(),
+            telemetry: Telemetry {
+                tft_width: tft_dims.0,
+                tft_height: tft_dims.1,
+                tft_rgba: blank_tft_rgba(tft_dims.0, tft_dims.1),
+                ..Telemetry::default()
+            },
         };
-        host.set_button(true);
+        host.init_input_pins();
         host.machine.reset()?;
         host.refresh_telemetry("READY", None);
         host.sample_logic(None);
@@ -695,31 +786,160 @@ impl SimHost {
         if let Ok(mut slot) = self.oled_latest_frame.lock() {
             *slot = None;
         }
+        if let Some(tft) = &self.tft
+            && let Some(mut d) = tft.lock()
+        {
+            d.reset();
+        }
         self.logic.clear();
         self.prev_regs.clear();
-        self.set_button(self.button_pressed);
+        self.init_input_pins();
         self.machine.reset()?;
         self.telemetry.oled_rgba = blank_oled_rgba();
         self.telemetry.oled_rev = self.telemetry.oled_rev.wrapping_add(1);
+        self.telemetry.tft_rgba =
+            blank_tft_rgba(self.telemetry.tft_width, self.telemetry.tft_height);
+        self.telemetry.tft_rev = self.telemetry.tft_rev.wrapping_add(1);
+        self.telemetry.tft_nonzero_pixels = 0;
         self.refresh_telemetry("READY", None);
         self.sample_logic(None);
         Ok(())
     }
 
-    /// Drives the bound button input pin (`PA2` on STM32, `GPIO3` on ESP32 by default).
-    pub fn set_button(&mut self, pressed: bool) {
-        self.button_pressed = pressed;
-        let (port, pin) = self.button_pin();
+    /// Initializes all GPIO input pins for buttons and rotary encoders to their idle states.
+    fn init_input_pins(&mut self) {
+        let bindings = self.board.peripherals.clone();
+        for b in &bindings {
+            match b.kind {
+                PeripheralKind::Button => {
+                    let pressed = if b.active_high {
+                        self.button_pressed
+                    } else {
+                        false
+                    };
+                    self.button_states.insert(b.id, pressed);
+                    let high = if b.active_high { pressed } else { !pressed };
+                    if let Some(pin_name) = b.pin.as_deref() {
+                        self.drive_gpio_pin(pin_name, high);
+                    }
+                }
+                PeripheralKind::RotaryEncoder => {
+                    self.encoder_pos.entry(b.id).or_insert(0);
+                    let idle = b.pull_up;
+                    for pin_opt in [&b.pin, &b.secondary_pin, &b.tertiary_pin] {
+                        if let Some(pin_name) = pin_opt.as_deref() {
+                            self.drive_gpio_pin(pin_name, idle);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn drive_gpio_pin(&self, pin_name: &str, high: bool) {
+        let port = PeripheralBinding::gpio_port(pin_name);
+        let Some(pin) = PeripheralBinding::pin_index(pin_name) else {
+            return;
+        };
         if let Some(h) = self.handles.stm32_gpio_inputs.get(port) {
-            h.set_pin(pin, pressed);
+            h.set_pin(pin, high);
         }
         if let Some(h) = self.handles.esp32_gpio_inputs.get(port) {
-            h.set_pin(pin, pressed);
+            h.set_pin(pin, high);
         }
-        self.sample_logic(Some((
-            if self.is_riscv { "GPIO3" } else { "PA2" },
-            if pressed { "BTN↓" } else { "BTN↑" },
-        )));
+    }
+
+    /// Drives the first bound button input pin (`PA2` on STM32, `GPIO3` on ESP32 by default).
+    pub fn set_button(&mut self, pressed: bool) {
+        self.button_pressed = pressed;
+        if let Some(id) = self
+            .board
+            .peripherals
+            .iter()
+            .find(|p| p.kind == PeripheralKind::Button)
+            .map(|p| p.id)
+        {
+            self.set_button_by_id(id, pressed);
+        } else {
+            let (port, pin) = self.button_pin();
+            if let Some(h) = self.handles.stm32_gpio_inputs.get(port) {
+                h.set_pin(pin, pressed);
+            }
+            if let Some(h) = self.handles.esp32_gpio_inputs.get(port) {
+                h.set_pin(pin, pressed);
+            }
+        }
+    }
+
+    /// Drives a specific button peripheral by `id`, honoring its `active_high` polarity.
+    pub fn set_button_by_id(&mut self, id: u32, pressed: bool) {
+        self.button_states.insert(id, pressed);
+        if let Some(b) = self.board.peripherals.iter().find(|p| p.id == id).cloned() {
+            if b.active_high {
+                self.button_pressed = pressed;
+            }
+            let high = if b.active_high { pressed } else { !pressed };
+            if let Some(pin_name) = b.pin.as_deref() {
+                self.drive_gpio_pin(pin_name, high);
+                self.sample_logic(Some((pin_name, if pressed { "BTN↓" } else { "BTN↑" })));
+            }
+        }
+    }
+
+    /// Injects one KY-040 quadrature detent (`delta > 0` CW, `delta < 0` CCW) and advances the MCU
+    /// across the falling CLK edge so polling firmware immediately observes the rotation.
+    pub fn rotate_encoder(&mut self, id: u32, delta: i32) {
+        let Some(b) = self.board.peripherals.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        let (Some(clk), Some(dt)) = (b.pin.as_deref(), b.secondary_pin.as_deref()) else {
+            return;
+        };
+        *self.encoder_pos.entry(id).or_insert(0) += delta;
+        let dt_level = delta > 0;
+        self.drive_gpio_pin(clk, true);
+        self.drive_gpio_pin(dt, dt_level);
+        self.step_virtual_ms(12);
+        self.drive_gpio_pin(clk, false);
+        self.step_virtual_ms(15);
+        self.drive_gpio_pin(clk, true);
+        self.drive_gpio_pin(dt, true);
+        self.step_virtual_ms(12);
+        self.sample_logic(Some((clk, if delta > 0 { "ENC+" } else { "ENC-" })));
+    }
+
+    /// Injects a short press pulse on a KY-040 encoder's push switch (`SW`, active-low).
+    pub fn press_encoder_sw(&mut self, id: u32) {
+        let Some(b) = self.board.peripherals.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        let Some(sw) = b.tertiary_pin.as_deref() else {
+            return;
+        };
+        self.drive_gpio_pin(sw, true);
+        self.step_virtual_ms(12);
+        self.drive_gpio_pin(sw, false);
+        self.step_virtual_ms(18);
+        self.drive_gpio_pin(sw, true);
+        self.step_virtual_ms(12);
+        self.sample_logic(Some((sw, "SW↓")));
+    }
+
+    /// Advances the emulator until at least `ms` of virtual time have elapsed (bounded for safety).
+    pub fn step_virtual_ms(&mut self, ms: u64) {
+        let target_ps = self
+            .machine
+            .now_ps()
+            .saturating_add(ms.saturating_mul(1_000_000_000));
+        for _ in 0..200 {
+            if self.machine.now_ps() >= target_ps {
+                break;
+            }
+            if !self.step_batch(500_000) {
+                break;
+            }
+        }
     }
 
     /// Updates the virtual potentiometer ADC value (`0..=4095`).
@@ -1121,6 +1341,20 @@ impl SimHost {
                 }
             }
         }
+
+        if let Some(tft) = &self.tft
+            && let Some(mut d) = tft.lock()
+        {
+            self.telemetry.tft_nonzero_pixels = d.nonzero_pixels();
+            if d.latest_frame().is_some() {
+                self.telemetry.tft_ready = true;
+                let next = d.render_rgba();
+                if next != self.telemetry.tft_rgba {
+                    self.telemetry.tft_rgba = next;
+                    self.telemetry.tft_rev = self.telemetry.tft_rev.wrapping_add(1);
+                }
+            }
+        }
     }
 
     fn read_core_regs(&mut self, pc: u32, sp: u32) -> Vec<RegEntry> {
@@ -1211,6 +1445,27 @@ fn push_packet(
 
 fn blank_oled_rgba() -> Vec<u8> {
     let mut buf = vec![0u8; (OLED_WIDTH * OLED_HEIGHT * 4) as usize];
+    for px in buf.as_chunks_mut::<4>().0 {
+        px[0] = 0x0A;
+        px[1] = 0x10;
+        px[2] = 0x1A;
+        px[3] = 0xFF;
+    }
+    buf
+}
+
+fn parse_pin_mapping(pin_name: &str) -> Option<PinMapping> {
+    let pin = PeripheralBinding::pin_index(pin_name)?;
+    let port = if let Some(rest) = pin_name.strip_prefix('P') {
+        rest.chars().next().unwrap_or('A').to_string()
+    } else {
+        "0".to_string()
+    };
+    Some(PinMapping::new(port, pin))
+}
+
+fn blank_tft_rgba(w: u32, h: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; (w * h * 4) as usize];
     for px in buf.as_chunks_mut::<4>().0 {
         px[0] = 0x0A;
         px[1] = 0x10;

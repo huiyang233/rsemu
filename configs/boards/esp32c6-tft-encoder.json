@@ -1,0 +1,43 @@
+{
+  "name": "esp32c6-tft-encoder",
+  "soc": "esp32c6",
+  "firmware": "firmware-tests/hal-esp32c6/target/riscv32imac-unknown-none-elf/release/hal-esp32c6",
+  "peripherals": [
+    {
+      "id": 1,
+      "kind": "st7789",
+      "name": "ILI9341",
+      "bus": "SPI2",
+      "pin": "GPIO10",
+      "secondary_pin": "GPIO4",
+      "tertiary_pin": "GPIO5",
+      "width": 240,
+      "height": 320
+    },
+    {
+      "id": 2,
+      "kind": "rotary_encoder",
+      "name": "ENC1",
+      "pin": "GPIO18",
+      "secondary_pin": "GPIO19",
+      "tertiary_pin": "GPIO20",
+      "pull_up": true
+    },
+    {
+      "id": 3,
+      "kind": "button",
+      "name": "BACK",
+      "pin": "GPIO21",
+      "active_high": false,
+      "pull_up": true
+    }
+  ],
+  "probes": [
+    "GPIO4",
+    "GPIO10",
+    "GPIO18",
+    "GPIO19",
+    "GPIO20",
+    "GPIO21"
+  ]
+}

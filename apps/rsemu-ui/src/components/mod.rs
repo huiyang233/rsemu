@@ -7,6 +7,7 @@ pub mod button;
 pub mod i2c_eeprom;
 pub mod led;
 pub mod potentiometer;
+pub mod rotary_encoder;
 pub mod spi_flash;
 pub mod spi_loopback;
 pub mod ssd1306;
@@ -70,6 +71,9 @@ pub fn render_board_canvas(
             PeripheralKind::Button => {
                 button::render_card(b, s, ctx, selected, !editable, has_conflict)
             }
+            PeripheralKind::RotaryEncoder => {
+                rotary_encoder::render_card(b, s, ctx, selected, !editable, has_conflict)
+            }
             PeripheralKind::AdcPot => {
                 potentiometer::render_card(b, s, ctx, selected, !editable, has_conflict)
             }
@@ -122,6 +126,9 @@ pub fn render_selected_properties(
         PeripheralKind::St7789 => st7789::render_props(b, s, ctx, is_riscv, &conflicts),
         PeripheralKind::Led => led::render_props(b, s, ctx, is_riscv, &conflicts),
         PeripheralKind::Button => button::render_props(b, s, ctx, is_riscv, &conflicts),
+        PeripheralKind::RotaryEncoder => {
+            rotary_encoder::render_props(b, s, ctx, is_riscv, &conflicts)
+        }
         PeripheralKind::AdcPot => potentiometer::render_props(b, s, ctx, is_riscv, &conflicts),
         PeripheralKind::UartConsole => uart::render_props(b, s, ctx, is_riscv, &conflicts),
         PeripheralKind::SpiFlash => spi_flash::render_props(b, s, ctx, is_riscv, &conflicts),
@@ -291,6 +298,43 @@ pub(crate) fn pin_dropdown(
         ctx.p,
         move |s, val| {
             s.set_editor_pin(id, is_secondary, val);
+        },
+    )
+}
+
+/// Builds a real GPIO pin dropdown for a peripheral's tertiary pin (`RST` / `SW`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tertiary_pin_dropdown(
+    field_key: &str,
+    label: &str,
+    b: &PeripheralBinding,
+    current: &str,
+    is_riscv: bool,
+    s: &AppState,
+    ctx: &UiCtx<'_>,
+    conflicts: &HashMap<String, Vec<String>>,
+) -> El {
+    let opts: Vec<(String, Option<String>)> = gpio_options(is_riscv)
+        .iter()
+        .map(|&pin| {
+            let warn = conflicts
+                .get(pin)
+                .map(|_| ctx.t("冲突", "Conflict").to_string());
+            (pin.to_string(), warn)
+        })
+        .collect();
+    let id = b.id;
+    let dd_key = format!("{field_key}-{id}");
+    let is_open = s.open_dropdown.as_deref() == Some(dd_key.as_str());
+    dropdown_select(
+        &dd_key,
+        label,
+        current,
+        &opts,
+        is_open,
+        ctx.p,
+        move |s, val| {
+            s.set_editor_tertiary_pin(id, val);
         },
     )
 }

@@ -59,6 +59,9 @@ pub struct St7789Core {
     pub invert: bool,
     /// Memory data access control register (`0x36`: MY=b7, MX=b6, MV=b5, BGR=b3).
     pub madctl: u8,
+    /// Optional XOR mask applied to `0x36` MADCTL writes (e.g. `0x48` for ILI9341 panels
+    /// whose native portrait RGB mode writes `MX=1, BGR=1`).
+    pub madctl_xor: u8,
     /// Active color encoding (`0x3A`).
     pub colmod: ColorMode,
     /// Dirty flag set on any framebuffer or visual state change.
@@ -111,6 +114,7 @@ impl St7789Core {
             sleep: false,
             invert: false,
             madctl: 0,
+            madctl_xor: 0,
             colmod: ColorMode::Rgb565,
             dirty: false,
             dc: false,
@@ -238,9 +242,9 @@ impl St7789Core {
                 self.on_ramwr_data(byte);
             }
             Some(0x36) if self.params_len == 0 => {
-                self.madctl = byte;
+                self.madctl = byte ^ self.madctl_xor;
                 self.params_len = 1;
-                trace!("st7789.madctl = 0x{:02x}", byte);
+                trace!("st7789.madctl = 0x{:02x}", self.madctl);
             }
             Some(0x3A) if self.params_len == 0 => {
                 self.colmod = match byte & 0x0F {
@@ -476,6 +480,11 @@ impl St7789 {
     /// Constructor for parallel FSMC/FMC usage without GPIO pin bindings.
     pub fn new_parallel(width: u16, height: u16) -> Self {
         Self::with_pins(width, height, None, PinMapping::new("", 0), None)
+    }
+
+    /// Sets an XOR mask applied to `MADCTL` (`0x36`) writes (e.g. `0x48` for ILI9341 panels).
+    pub fn set_madctl_xor(&mut self, mask: u8) {
+        self.core.madctl_xor = mask;
     }
 
     /// Returns a newly rendered frame if dirty, clearing the dirty flag.

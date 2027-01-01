@@ -78,6 +78,8 @@ pub struct AppState {
     pub boards: Vec<BoardListItem>,
     pub oled_pixels: Pixels,
     oled_rev: u64,
+    pub tft_pixels: Pixels,
+    tft_rev: u64,
     pub status_banner: Option<String>,
     pub banner_is_error: bool,
 
@@ -138,6 +140,8 @@ impl AppState {
             boards,
             oled_pixels: Pixels::new(),
             oled_rev: 0,
+            tft_pixels: Pixels::new(),
+            tft_rev: 0,
             status_banner: None,
             banner_is_error: false,
             uart_input: TextEdit::new(""),
@@ -525,6 +529,23 @@ impl AppState {
         }
     }
 
+    pub fn set_editor_tertiary_pin(&mut self, id: u32, pin: String) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.tertiary_pin = Some(pin);
+        }
+    }
+
+    pub fn set_editor_dimensions(&mut self, id: u32, width: u16, height: u16) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.width = width;
+            p.height = height;
+        }
+    }
+
     pub fn set_editor_bus(&mut self, id: u32, bus: String, pin: String, secondary: Option<String>) {
         if let Some(board) = &mut self.editing_board
             && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
@@ -710,10 +731,28 @@ impl AppState {
         }
     }
 
-    pub fn toggle_button(&mut self) {
+    pub fn toggle_button_by_id(&mut self, id: u32) {
         if let Some(host) = &mut self.host {
-            let next = !host.button_pressed;
-            host.set_button(next);
+            let cur = host
+                .button_states
+                .get(&id)
+                .copied()
+                .unwrap_or(host.button_pressed);
+            host.set_button_by_id(id, !cur);
+        }
+    }
+
+    pub fn rotate_encoder(&mut self, id: u32, delta: i32) {
+        if let Some(host) = &mut self.host {
+            host.rotate_encoder(id, delta);
+            self.sync_caches();
+        }
+    }
+
+    pub fn press_encoder_sw(&mut self, id: u32) {
+        if let Some(host) = &mut self.host {
+            host.press_encoder_sw(id);
+            self.sync_caches();
         }
     }
 
@@ -808,6 +847,7 @@ impl AppState {
 
     fn install_host(&mut self, host: SimHost) {
         self.oled_rev = u64::MAX;
+        self.tft_rev = u64::MAX;
         self.status_banner = None;
         self.banner_is_error = false;
         self.mem_view_addr = host.mem_regions.first().map_or(0x0800_0000, |r| r.start);
@@ -839,12 +879,20 @@ impl AppState {
     }
 
     fn sync_caches(&mut self) {
-        if let Some(host) = &self.host
-            && host.telemetry.oled_rev != self.oled_rev
-        {
-            self.oled_rev = host.telemetry.oled_rev;
-            self.oled_pixels
-                .set(OLED_WIDTH, OLED_HEIGHT, host.telemetry.oled_rgba.clone());
+        if let Some(host) = &self.host {
+            if host.telemetry.oled_rev != self.oled_rev {
+                self.oled_rev = host.telemetry.oled_rev;
+                self.oled_pixels
+                    .set(OLED_WIDTH, OLED_HEIGHT, host.telemetry.oled_rgba.clone());
+            }
+            if host.telemetry.tft_rev != self.tft_rev {
+                self.tft_rev = host.telemetry.tft_rev;
+                self.tft_pixels.set(
+                    host.telemetry.tft_width,
+                    host.telemetry.tft_height,
+                    host.telemetry.tft_rgba.clone(),
+                );
+            }
         }
         self.refresh_svd_value();
         self.refresh_hexdump();
@@ -963,6 +1011,37 @@ fn scene_settings_light_en(s: &mut AppState) {
     s.section = Section::Settings;
 }
 
+fn scene_easy_ui_c6(s: &mut AppState) {
+    s.settings.theme = ThemeMode::Dark;
+    s.settings.lang = Language::Zh;
+    s.settings.left_collapsed = false;
+    s.settings.right_collapsed = false;
+    let board_path = repo_root().join("configs/boards/esp32c6-tft-encoder.json");
+    if let Ok(mut cfg) = BoardConfig::load_json(&board_path) {
+        let fw_path = std::env::var("RSEMU_EASY_UI_ELF")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| repo_root().join(&cfg.firmware));
+        if fw_path.exists() {
+            cfg.firmware = fw_path.to_string_lossy().into_owned();
+            let soc = cfg.soc.clone();
+            if let Ok(mut host) = SimHost::load_custom(&soc, &fw_path, cfg) {
+                host.step_virtual_ms(280);
+                s.project_name = "easy-ui-c6".to_string();
+                s.install_host(host);
+                s.section = Section::Debug;
+                s.debug_tab = DebugTab::Overview;
+            }
+        }
+    }
+}
+
+fn scene_easy_ui_c6_interact(s: &mut AppState) {
+    scene_easy_ui_c6(s);
+    // Press encoder SW on "设备设置 →" to navigate into Settings page, then rotate CW +1.
+    s.press_encoder_sw(2);
+    s.rotate_encoder(2, 1);
+}
+
 fn main() {
     rune::run(AppSpec::<AppState> {
         min_size: Some((960.0, 640.0)),
@@ -974,6 +1053,8 @@ fn main() {
             ("board-list", scene_board_list),
             ("board-editor", scene_board_editor),
             ("settings-light", scene_settings_light_en),
+            ("easy-ui-c6", scene_easy_ui_c6),
+            ("easy-ui-c6-interact", scene_easy_ui_c6_interact),
         ],
         ..AppSpec::new(
             "rsemu — Hardware Workbench",

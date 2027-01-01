@@ -25,7 +25,7 @@ impl PeripheralCategory {
     ];
 }
 
-/// All 10 real board-level peripherals modeled in `rsemu-peripherals`.
+/// All 11 real board-level peripherals modeled in `rsemu-peripherals` / `rsemu-ui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeripheralKind {
@@ -33,6 +33,7 @@ pub enum PeripheralKind {
     St7789,
     Led,
     Button,
+    RotaryEncoder,
     AdcPot,
     UartConsole,
     SpiFlash,
@@ -42,11 +43,12 @@ pub enum PeripheralKind {
 }
 
 impl PeripheralKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Ssd1306,
         Self::St7789,
         Self::Led,
         Self::Button,
+        Self::RotaryEncoder,
         Self::AdcPot,
         Self::Tmp102,
         Self::I2cEeprom,
@@ -58,7 +60,7 @@ impl PeripheralKind {
     pub const fn category(self) -> PeripheralCategory {
         match self {
             Self::Ssd1306 | Self::St7789 | Self::Led => PeripheralCategory::Display,
-            Self::Button | Self::AdcPot => PeripheralCategory::Input,
+            Self::Button | Self::RotaryEncoder | Self::AdcPot => PeripheralCategory::Input,
             Self::Tmp102 | Self::I2cEeprom | Self::SpiFlash => PeripheralCategory::SensorStorage,
             Self::UartConsole | Self::SpiLoopback => PeripheralCategory::Communication,
         }
@@ -67,9 +69,10 @@ impl PeripheralKind {
     pub const fn title_zh(self) -> &'static str {
         match self {
             Self::Ssd1306 => "SSD1306 OLED",
-            Self::St7789 => "ST7789 彩屏",
+            Self::St7789 => "ST7789 / ILI9341 彩屏",
             Self::Led => "LED 指示灯",
             Self::Button => "按键 Button",
+            Self::RotaryEncoder => "KY-040 旋钮",
             Self::AdcPot => "ADC 电位器",
             Self::UartConsole => "UART 串口",
             Self::SpiFlash => "SPI Flash",
@@ -82,9 +85,10 @@ impl PeripheralKind {
     pub const fn title_en(self) -> &'static str {
         match self {
             Self::Ssd1306 => "SSD1306 OLED",
-            Self::St7789 => "ST7789 TFT",
+            Self::St7789 => "ST7789 / ILI9341 TFT",
             Self::Led => "LED Indicator",
             Self::Button => "Push Button",
+            Self::RotaryEncoder => "KY-040 Encoder",
             Self::AdcPot => "ADC Potentiometer",
             Self::UartConsole => "UART Console",
             Self::SpiFlash => "SPI Flash",
@@ -107,6 +111,8 @@ pub struct PeripheralBinding {
     pub pin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tertiary_pin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<u8>,
     #[serde(default)]
@@ -142,6 +148,17 @@ impl PeripheralBinding {
                     out.push((p.clone(), format!("{}.SW", self.name)));
                 }
             }
+            PeripheralKind::RotaryEncoder => {
+                if let Some(clk) = &self.pin {
+                    out.push((clk.clone(), format!("{}.CLK", self.name)));
+                }
+                if let Some(dt) = &self.secondary_pin {
+                    out.push((dt.clone(), format!("{}.DT", self.name)));
+                }
+                if let Some(sw) = &self.tertiary_pin {
+                    out.push((sw.clone(), format!("{}.SW", self.name)));
+                }
+            }
             PeripheralKind::AdcPot => {
                 if let Some(p) = &self.pin {
                     out.push((p.clone(), format!("{}.ADC", self.name)));
@@ -168,6 +185,9 @@ impl PeripheralBinding {
                 }
                 if let Some(dc) = &self.secondary_pin {
                     out.push((dc.clone(), format!("{}.DC", self.name)));
+                }
+                if let Some(rst) = &self.tertiary_pin {
+                    out.push((rst.clone(), format!("{}.RST", self.name)));
                 }
             }
             PeripheralKind::UartConsole => {
@@ -304,6 +324,7 @@ impl BoardConfig {
                 bus: Some(if is_riscv { "I2C0" } else { "I2C1" }.to_string()),
                 pin: Some(if is_riscv { "GPIO5" } else { "PB6" }.to_string()),
                 secondary_pin: Some(if is_riscv { "GPIO4" } else { "PB7" }.to_string()),
+                tertiary_pin: None,
                 address: Some(0x3C),
                 active_high: true,
                 pull_up: false,
@@ -319,8 +340,9 @@ impl BoardConfig {
                 kind,
                 name: format!("TFT{id}"),
                 bus: Some(if is_riscv { "SPI2" } else { "SPI1" }.to_string()),
-                pin: Some(if is_riscv { "GPIO7" } else { "PB0" }.to_string()),
-                secondary_pin: Some(if is_riscv { "GPIO6" } else { "PB1" }.to_string()),
+                pin: Some(if is_riscv { "GPIO10" } else { "PB0" }.to_string()),
+                secondary_pin: Some(if is_riscv { "GPIO4" } else { "PB1" }.to_string()),
+                tertiary_pin: Some(if is_riscv { "GPIO5" } else { "PB2" }.to_string()),
                 address: None,
                 active_high: true,
                 pull_up: false,
@@ -328,7 +350,7 @@ impl BoardConfig {
                 xor_mask: 0,
                 color: String::new(),
                 width: 240,
-                height: 240,
+                height: 320,
                 size_kb: 0,
             },
             PeripheralKind::Led => PeripheralBinding {
@@ -347,6 +369,7 @@ impl BoardConfig {
                     .to_string(),
                 ),
                 secondary_pin: None,
+                tertiary_pin: None,
                 address: None,
                 active_high: true,
                 pull_up: false,
@@ -364,8 +387,27 @@ impl BoardConfig {
                 bus: None,
                 pin: Some(if is_riscv { "GPIO3" } else { "PA2" }.to_string()),
                 secondary_pin: None,
+                tertiary_pin: None,
                 address: None,
                 active_high: true,
+                pull_up: true,
+                baud: 0,
+                xor_mask: 0,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 0,
+            },
+            PeripheralKind::RotaryEncoder => PeripheralBinding {
+                id,
+                kind,
+                name: format!("ENC{id}"),
+                bus: None,
+                pin: Some(if is_riscv { "GPIO18" } else { "PB0" }.to_string()),
+                secondary_pin: Some(if is_riscv { "GPIO19" } else { "PB1" }.to_string()),
+                tertiary_pin: Some(if is_riscv { "GPIO20" } else { "PB2" }.to_string()),
+                address: None,
+                active_high: false,
                 pull_up: true,
                 baud: 0,
                 xor_mask: 0,
@@ -381,6 +423,7 @@ impl BoardConfig {
                 bus: Some("ADC1".to_string()),
                 pin: Some(if is_riscv { "GPIO0" } else { "PA0" }.to_string()),
                 secondary_pin: None,
+                tertiary_pin: None,
                 address: None,
                 active_high: true,
                 pull_up: false,
@@ -398,6 +441,7 @@ impl BoardConfig {
                 bus: Some(if is_riscv { "UART0" } else { "USART1" }.to_string()),
                 pin: Some(if is_riscv { "GPIO21" } else { "PA9" }.to_string()),
                 secondary_pin: Some(if is_riscv { "GPIO20" } else { "PA10" }.to_string()),
+                tertiary_pin: None,
                 address: None,
                 active_high: true,
                 pull_up: false,
@@ -415,6 +459,7 @@ impl BoardConfig {
                 bus: Some(if is_riscv { "SPI2" } else { "SPI1" }.to_string()),
                 pin: Some(if is_riscv { "GPIO2" } else { "PB12" }.to_string()),
                 secondary_pin: Some(if is_riscv { "GPIO6" } else { "PA5" }.to_string()),
+                tertiary_pin: None,
                 address: None,
                 active_high: false,
                 pull_up: false,
@@ -432,6 +477,7 @@ impl BoardConfig {
                 bus: Some(if is_riscv { "SPI2" } else { "SPI1" }.to_string()),
                 pin: Some(if is_riscv { "GPIO10" } else { "PA4" }.to_string()),
                 secondary_pin: Some(if is_riscv { "GPIO6" } else { "PA5" }.to_string()),
+                tertiary_pin: None,
                 address: None,
                 active_high: true,
                 pull_up: false,
@@ -449,6 +495,7 @@ impl BoardConfig {
                 bus: Some(if is_riscv { "I2C0" } else { "I2C1" }.to_string()),
                 pin: Some(if is_riscv { "GPIO5" } else { "PB6" }.to_string()),
                 secondary_pin: Some(if is_riscv { "GPIO4" } else { "PB7" }.to_string()),
+                tertiary_pin: None,
                 address: Some(0x48),
                 active_high: true,
                 pull_up: false,
@@ -466,6 +513,7 @@ impl BoardConfig {
                 bus: Some(if is_riscv { "I2C0" } else { "I2C1" }.to_string()),
                 pin: Some(if is_riscv { "GPIO5" } else { "PB6" }.to_string()),
                 secondary_pin: Some(if is_riscv { "GPIO4" } else { "PB7" }.to_string()),
+                tertiary_pin: None,
                 address: Some(0x50),
                 active_high: true,
                 pull_up: false,
@@ -613,12 +661,12 @@ pub fn gpio_options(is_riscv: bool) -> &'static [&'static str] {
     if is_riscv {
         &[
             "GPIO0", "GPIO1", "GPIO2", "GPIO3", "GPIO4", "GPIO5", "GPIO6", "GPIO7", "GPIO8",
-            "GPIO9", "GPIO10", "GPIO20", "GPIO21",
+            "GPIO9", "GPIO10", "GPIO18", "GPIO19", "GPIO20", "GPIO21",
         ]
     } else {
         &[
             "PA0", "PA1", "PA2", "PA3", "PA4", "PA5", "PA6", "PA7", "PA9", "PA10", "PB0", "PB1",
-            "PB6", "PB7", "PB8", "PB9", "PB10", "PB11", "PB12", "PC13",
+            "PB2", "PB6", "PB7", "PB8", "PB9", "PB10", "PB11", "PB12", "PC13",
         ]
     }
 }

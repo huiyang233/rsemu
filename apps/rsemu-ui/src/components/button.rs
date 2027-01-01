@@ -18,7 +18,13 @@ pub fn render_card(
     has_conflict: bool,
 ) -> El {
     let p = ctx.p;
-    let held = s.host.as_ref().is_some_and(|h| h.button_pressed);
+    let id = b.id;
+    let held = s.host.as_ref().is_some_and(|h| {
+        h.button_states
+            .get(&id)
+            .copied()
+            .unwrap_or(h.button_pressed)
+    });
     let pin = b.pin.as_deref().unwrap_or("-");
 
     let mut cap = row()
@@ -40,7 +46,7 @@ pub fn render_card(
     if interactive {
         cap = cap
             .cursor(Cursor::Pointer)
-            .on_press(|s: &mut AppState| s.toggle_button());
+            .on_press(move |s: &mut AppState| s.toggle_button_by_id(id));
     }
 
     let inner = col()
