@@ -10,6 +10,7 @@ use crate::{extract_read, merge_write};
 
 const CR1_START: u32 = 1 << 8;
 const CR1_STOP: u32 = 1 << 9;
+const CR1_ACK: u32 = 1 << 10;
 const SR1_SB: u32 = 1 << 0;
 const SR1_ADDR: u32 = 1 << 1;
 const SR1_BTF: u32 = 1 << 2;
@@ -44,6 +45,9 @@ pub struct Stm32I2cV1 {
     sr2: u32,
     phase: I2cV1Phase,
     busy_until_ps: SimTimePs,
+    rx_ready_ps: SimTimePs,
+    rx_pending: bool,
+    stop_pending: bool,
     last_rx: u8,
 }
 
@@ -70,7 +74,33 @@ impl Stm32I2cV1 {
             sr2: 0,
             phase: I2cV1Phase::Idle,
             busy_until_ps: 0,
+            rx_ready_ps: 0,
+            rx_pending: false,
+            stop_pending: false,
             last_rx: 0,
+        }
+    }
+
+    fn finish_stop(&mut self) {
+        if self.phase != I2cV1Phase::Idle
+            && let Some(slave) = self.slave.as_mut()
+        {
+            slave.stop();
+        }
+        self.phase = I2cV1Phase::Idle;
+        self.rx_pending = false;
+        self.stop_pending = false;
+        self.sr1 &= !(SR1_SB | SR1_ADDR | SR1_TXE | SR1_BTF | SR1_RXNE);
+        self.sr2 &= !(SR2_MSL | SR2_BUSY | SR2_TRA);
+    }
+
+    fn update_rx_flags(&mut self, now_ps: SimTimePs) {
+        if self.phase == I2cV1Phase::MasterRead && self.rx_pending && now_ps >= self.rx_ready_ps {
+            self.rx_pending = false;
+            self.sr1 |= SR1_RXNE;
+            if (self.cr1 & CR1_ACK) != 0 {
+                self.sr1 |= SR1_BTF;
+            }
         }
     }
 
@@ -104,13 +134,23 @@ impl MmioPeripheral for Stm32I2cV1 {
                 if self.phase == I2cV1Phase::MasterRead {
                     let b = self.slave.as_mut().map_or(0xFF, |s| s.read_byte());
                     self.last_rx = b;
-                    self.sr1 &= !SR1_RXNE;
+                    self.sr1 &= !(SR1_RXNE | SR1_BTF);
+                    if self.stop_pending {
+                        self.finish_stop();
+                    } else if (self.cr1 & CR1_ACK) != 0 {
+                        // Schedule next byte lazily while master continues ACKing reads.
+                        self.rx_pending = true;
+                        self.rx_ready_ps = ctx.now_ps().saturating_add(self.byte_time_ps(ctx));
+                    } else {
+                        self.rx_pending = false;
+                    }
                     u32::from(b)
                 } else {
                     u32::from(self.last_rx)
                 }
             }
             0x14 => {
+                self.update_rx_flags(ctx.now_ps());
                 let mut sr1 = self.sr1;
                 if ctx.now_ps() < self.busy_until_ps {
                     sr1 &= !(SR1_TXE | SR1_BTF);
@@ -146,14 +186,16 @@ impl MmioPeripheral for Stm32I2cV1 {
                     }
                 }
                 if (next & CR1_STOP) != 0 {
-                    if self.phase != I2cV1Phase::Idle
-                        && let Some(slave) = self.slave.as_mut()
+                    // Per RM0090 1-byte / last-byte read sequence, firmware clears ACK and sets STOP
+                    // before reading the final byte from DR; defer STOP until DR is drained.
+                    if self.phase == I2cV1Phase::MasterRead
+                        && (self.cr1 & CR1_ACK) == 0
+                        && ((self.sr1 & SR1_RXNE) != 0 || self.rx_pending)
                     {
-                        slave.stop();
+                        self.stop_pending = true;
+                    } else {
+                        self.finish_stop();
                     }
-                    self.phase = I2cV1Phase::Idle;
-                    self.sr1 &= !(SR1_SB | SR1_ADDR | SR1_TXE | SR1_BTF | SR1_RXNE);
-                    self.sr2 &= !(SR2_MSL | SR2_BUSY | SR2_TRA);
                 }
             }
             0x04 => self.cr2 = merge_write(self.cr2, offset, width, value),
@@ -176,6 +218,11 @@ impl MmioPeripheral for Stm32I2cV1 {
                                 self.phase = I2cV1Phase::MasterRead;
                                 self.sr2 &= !SR2_TRA;
                                 self.sr1 |= SR1_RXNE;
+                                self.rx_pending = false;
+                                self.stop_pending = false;
+                                if (self.cr1 & CR1_ACK) != 0 {
+                                    self.sr1 |= SR1_BTF;
+                                }
                             } else {
                                 self.phase = I2cV1Phase::MasterWrite;
                                 self.sr2 |= SR2_TRA;
@@ -220,6 +267,9 @@ impl MmioPeripheral for Stm32I2cV1 {
         self.sr2 = 0;
         self.phase = I2cV1Phase::Idle;
         self.busy_until_ps = 0;
+        self.rx_ready_ps = 0;
+        self.rx_pending = false;
+        self.stop_pending = false;
         self.last_rx = 0;
         if let Some(slave) = self.slave.as_mut() {
             slave.reset();

@@ -19,6 +19,44 @@ pub trait DmaMemory: Send {
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), String>;
 }
 
+/// Bus-level MMIO router exposed to DMA-capable peripherals inside `SimContext`.
+///
+/// Allows DMA controllers to execute real memory-to-peripheral (M2P) and peripheral-to-memory
+/// (P2M) transfers against other registered `MmioPeripheral` slots without re-entering the active
+/// DMA controller.
+pub trait MmioBusAccess: Send {
+    /// Attempts to read `width` from `addr` if `addr` maps to an MMIO peripheral or fallback range.
+    ///
+    /// Returns `None` when `addr` does not belong to any MMIO region (so caller falls back to RAM/ROM).
+    #[allow(clippy::too_many_arguments)]
+    fn read_mmio(
+        &mut self,
+        addr: u64,
+        width: AccessWidth,
+        now_ps: SimTimePs,
+        clocks: &mut ClockTree,
+        scheduler: &mut EventScheduler,
+        intc: &mut dyn InterruptController,
+        stop_requested: &mut bool,
+    ) -> Option<Result<u32, String>>;
+
+    /// Attempts to write `value` of `width` to `addr` if `addr` maps to an MMIO peripheral or fallback range.
+    ///
+    /// Returns `None` when `addr` does not belong to any MMIO region (so caller falls back to RAM/ROM).
+    #[allow(clippy::too_many_arguments)]
+    fn write_mmio(
+        &mut self,
+        addr: u64,
+        width: AccessWidth,
+        value: u32,
+        now_ps: SimTimePs,
+        clocks: &mut ClockTree,
+        scheduler: &mut EventScheduler,
+        intc: &mut dyn InterruptController,
+        stop_requested: &mut bool,
+    ) -> Option<Result<(), String>>;
+}
+
 /// Execution context passed to every `MmioPeripheral` read, write, and event callback.
 pub struct SimContext<'a> {
     now_ps: SimTimePs,
@@ -28,6 +66,7 @@ pub struct SimContext<'a> {
     current_periph: PeriphId,
     stop_requested: &'a mut bool,
     dma_mem: Option<&'a mut dyn DmaMemory>,
+    mmio_bus: Option<&'a mut dyn MmioBusAccess>,
 }
 
 impl<'a> SimContext<'a> {
@@ -50,7 +89,14 @@ impl<'a> SimContext<'a> {
             current_periph,
             stop_requested,
             dma_mem,
+            mmio_bus: None,
         }
+    }
+
+    /// Attaches an MMIO bus router enabling M2P/P2M DMA transfers to other peripherals.
+    pub fn with_mmio_bus(mut self, mmio_bus: &'a mut dyn MmioBusAccess) -> Self {
+        self.mmio_bus = Some(mmio_bus);
+        self
     }
 
     /// Returns the current global virtual time in picoseconds.
@@ -135,6 +181,59 @@ impl<'a> SimContext<'a> {
             .ok_or_else(|| "DMA memory interface unavailable".to_string())?;
         mem.write_bytes(addr, data)
     }
+
+    /// Reads a single element of `width` from either an MMIO peripheral or RAM/ROM.
+    ///
+    /// Checks MMIO mappings first so peripheral data registers (e.g. `ADC.DR`, `SPI.DR`,
+    /// `USART.DR`) are serviced with exact access width and never touch cached RAM.
+    pub fn dma_read_width(&mut self, addr: u64, width: AccessWidth) -> Result<u32, String> {
+        if let Some(bus) = self.mmio_bus.as_deref_mut()
+            && let Some(res) = bus.read_mmio(
+                addr,
+                width,
+                self.now_ps,
+                self.clocks,
+                self.scheduler,
+                self.intc,
+                self.stop_requested,
+            )
+        {
+            return res;
+        }
+        let mut buf = [0u8; 4];
+        let len = width.byte_len();
+        self.dma_read(addr, &mut buf[..len])?;
+        Ok(u32::from_le_bytes(buf) & width.mask())
+    }
+
+    /// Writes a single element of `width` to either an MMIO peripheral or writable RAM.
+    ///
+    /// Checks MMIO mappings first so peripheral data registers (e.g. `USART.DR`, `SPI.DR`)
+    /// trigger real hardware transfers with exact access width.
+    pub fn dma_write_width(
+        &mut self,
+        addr: u64,
+        width: AccessWidth,
+        value: u32,
+    ) -> Result<(), String> {
+        if let Some(bus) = self.mmio_bus.as_deref_mut()
+            && let Some(res) = bus.write_mmio(
+                addr,
+                width,
+                value & width.mask(),
+                self.now_ps,
+                self.clocks,
+                self.scheduler,
+                self.intc,
+                self.stop_requested,
+            )
+        {
+            return res;
+        }
+        let bytes = value.to_le_bytes();
+        let len = width.byte_len();
+        self.dma_write(addr, &bytes[..len])
+    }
 }
 
 /// Uniform interface implemented by all on-chip IP blocks (timers, UARTs, SPI, GPIO, INTC views, etc.).
@@ -150,6 +249,10 @@ pub trait MmioPeripheral: Send {
 
     /// Handles a discrete event fired by `EventScheduler`.
     fn on_event(&mut self, _tag: u32, _ctx: &mut SimContext<'_>) {}
+
+    /// Polls asynchronous external inputs (e.g., UART RX bytes, GPIO pin injections)
+    /// and raises enabled interrupts so sleeping CPUs wake promptly.
+    fn poll_external(&mut self, _ctx: &mut SimContext<'_>) {}
 
     /// Resets the peripheral back to its hardware power-on defaults.
     fn reset(&mut self) {}

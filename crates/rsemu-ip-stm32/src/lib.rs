@@ -20,7 +20,7 @@ pub mod tim;
 pub mod usart_v1;
 pub mod usart_v2;
 
-pub use adc::{AdcInputHandle, Stm32Adc};
+pub use adc::{AdcInputHandle, AdcVariant, Stm32Adc};
 pub use dma::{Stm32DmaV1, Stm32DmaV2};
 pub use exti::{ExtiHandle, Stm32Exti};
 pub use gpio_v1::Stm32GpioV1;

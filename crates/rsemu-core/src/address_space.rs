@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use crate::bus::AccessWidth;
 use crate::intc::InterruptController;
-use crate::mmio::{DmaMemory, FallbackMmioBank, MmioPeripheral, SimContext};
+use crate::mmio::{DmaMemory, FallbackMmioBank, MmioBusAccess, MmioPeripheral, SimContext};
 use crate::scheduler::{EventScheduler, PeriphId};
 use crate::target::PeripheralSpec;
 use crate::time::{ClockTree, SimTimePs};
@@ -167,6 +167,105 @@ impl DmaMemory for RamRomDmaView<'_> {
         let off = (addr - seg.base()) as usize;
         seg.data[off..off + data.len()].copy_from_slice(data);
         Ok(())
+    }
+}
+
+/// Disjoint view over `AddressSpace`'s MMIO slots and fallback bank implementing `MmioBusAccess`.
+struct MmioBusRouter<'a> {
+    aliases: &'a [AliasRegion],
+    peripherals: &'a mut [PeripheralSlot],
+    fallback_ranges: &'a [Range<u64>],
+    fallback_bank: &'a mut FallbackMmioBank,
+}
+
+impl MmioBusRouter<'_> {
+    fn resolve_alias(&self, addr: u64) -> u64 {
+        for alias in self.aliases {
+            if let Some(target) = alias.translate(addr) {
+                return target;
+            }
+        }
+        addr
+    }
+}
+
+impl MmioBusAccess for MmioBusRouter<'_> {
+    fn read_mmio(
+        &mut self,
+        addr: u64,
+        width: AccessWidth,
+        now_ps: SimTimePs,
+        clocks: &mut ClockTree,
+        scheduler: &mut EventScheduler,
+        intc: &mut dyn InterruptController,
+        stop_requested: &mut bool,
+    ) -> Option<Result<u32, String>> {
+        let resolved = self.resolve_alias(addr);
+        if let Some(idx) = self.peripherals.iter().position(|s| s.contains(resolved)) {
+            let base = self.peripherals[idx].base;
+            let Some(mut periph) = self.peripherals[idx].periph.take() else {
+                return Some(Err(format!("re-entrant DMA MMIO read at 0x{addr:08x}")));
+            };
+            let offset = resolved - base;
+            let val = {
+                let mut ctx = SimContext::new(
+                    now_ps,
+                    clocks,
+                    scheduler,
+                    intc,
+                    PeriphId(idx),
+                    stop_requested,
+                    None,
+                );
+                periph.read(offset, width, &mut ctx)
+            };
+            self.peripherals[idx].periph = Some(periph);
+            return Some(Ok(val & width.mask()));
+        }
+        if self.fallback_ranges.iter().any(|r| r.contains(&resolved)) {
+            return Some(Ok(self.fallback_bank.read(resolved, width)));
+        }
+        None
+    }
+
+    fn write_mmio(
+        &mut self,
+        addr: u64,
+        width: AccessWidth,
+        value: u32,
+        now_ps: SimTimePs,
+        clocks: &mut ClockTree,
+        scheduler: &mut EventScheduler,
+        intc: &mut dyn InterruptController,
+        stop_requested: &mut bool,
+    ) -> Option<Result<(), String>> {
+        let resolved = self.resolve_alias(addr);
+        if let Some(idx) = self.peripherals.iter().position(|s| s.contains(resolved)) {
+            let base = self.peripherals[idx].base;
+            let Some(mut periph) = self.peripherals[idx].periph.take() else {
+                return Some(Err(format!("re-entrant DMA MMIO write at 0x{addr:08x}")));
+            };
+            let offset = resolved - base;
+            {
+                let mut ctx = SimContext::new(
+                    now_ps,
+                    clocks,
+                    scheduler,
+                    intc,
+                    PeriphId(idx),
+                    stop_requested,
+                    None,
+                );
+                periph.write(offset, width, value & width.mask(), &mut ctx);
+            }
+            self.peripherals[idx].periph = Some(periph);
+            return Some(Ok(()));
+        }
+        if self.fallback_ranges.iter().any(|r| r.contains(&resolved)) {
+            self.fallback_bank.write(resolved, width, value);
+            return Some(Ok(()));
+        }
+        None
     }
 }
 
@@ -349,6 +448,12 @@ impl AddressSpace {
                     Some(override_mem) => override_mem,
                     None => &mut local_dma,
                 };
+                let mut mmio_router = MmioBusRouter {
+                    aliases: &self.aliases,
+                    peripherals: &mut self.peripherals,
+                    fallback_ranges: &self.fallback_ranges,
+                    fallback_bank: &mut self.fallback_bank,
+                };
                 let mut ctx = SimContext::new(
                     env.now_ps,
                     env.clocks,
@@ -357,7 +462,8 @@ impl AddressSpace {
                     PeriphId(idx),
                     env.stop_requested,
                     Some(dma_ref),
-                );
+                )
+                .with_mmio_bus(&mut mmio_router);
                 periph.read(offset, width, &mut ctx)
             };
             self.peripherals[idx].periph = Some(periph);
@@ -411,6 +517,12 @@ impl AddressSpace {
                     Some(override_mem) => override_mem,
                     None => &mut local_dma,
                 };
+                let mut mmio_router = MmioBusRouter {
+                    aliases: &self.aliases,
+                    peripherals: &mut self.peripherals,
+                    fallback_ranges: &self.fallback_ranges,
+                    fallback_bank: &mut self.fallback_bank,
+                };
                 let mut ctx = SimContext::new(
                     env.now_ps,
                     env.clocks,
@@ -419,7 +531,8 @@ impl AddressSpace {
                     PeriphId(idx),
                     env.stop_requested,
                     Some(dma_ref),
-                );
+                )
+                .with_mmio_bus(&mut mmio_router);
                 periph.write(offset, width, value & width.mask(), &mut ctx);
             }
             self.peripherals[idx].periph = Some(periph);
@@ -436,10 +549,11 @@ impl AddressSpace {
 
     /// Dispatches a due scheduler event to its target peripheral.
     pub fn dispatch_event(&mut self, target: PeriphId, tag: u32, env: &mut DispatchEnv<'_>) {
-        let Some(slot) = self.peripherals.get_mut(target.0) else {
-            return;
-        };
-        let Some(mut periph) = slot.periph.take() else {
+        let Some(mut periph) = self
+            .peripherals
+            .get_mut(target.0)
+            .and_then(|slot| slot.periph.take())
+        else {
             return;
         };
         {
@@ -450,6 +564,12 @@ impl AddressSpace {
                 Some(override_mem) => override_mem,
                 None => &mut local_dma,
             };
+            let mut mmio_router = MmioBusRouter {
+                aliases: &self.aliases,
+                peripherals: &mut self.peripherals,
+                fallback_ranges: &self.fallback_ranges,
+                fallback_bank: &mut self.fallback_bank,
+            };
             let mut ctx = SimContext::new(
                 env.now_ps,
                 env.clocks,
@@ -458,11 +578,41 @@ impl AddressSpace {
                 target,
                 env.stop_requested,
                 Some(dma_ref),
-            );
+            )
+            .with_mmio_bus(&mut mmio_router);
             periph.on_event(tag, &mut ctx);
         }
         if let Some(slot) = self.peripherals.get_mut(target.0) {
             slot.periph = Some(periph);
+        }
+    }
+
+    /// Polls all registered peripherals for asynchronous external inputs (UART RX, GPIO edges, etc.).
+    pub fn poll_external(&mut self, env: &mut DispatchEnv<'_>) {
+        for idx in 0..self.peripherals.len() {
+            let Some(mut periph) = self.peripherals[idx].periph.take() else {
+                continue;
+            };
+            {
+                let mut local_dma = RamRomDmaView {
+                    segments: &mut self.segments,
+                };
+                let dma_ref: &mut dyn DmaMemory = match env.dma_override.as_deref_mut() {
+                    Some(override_mem) => override_mem,
+                    None => &mut local_dma,
+                };
+                let mut ctx = SimContext::new(
+                    env.now_ps,
+                    env.clocks,
+                    env.scheduler,
+                    env.intc,
+                    PeriphId(idx),
+                    env.stop_requested,
+                    Some(dma_ref),
+                );
+                periph.poll_external(&mut ctx);
+            }
+            self.peripherals[idx].periph = Some(periph);
         }
     }
 

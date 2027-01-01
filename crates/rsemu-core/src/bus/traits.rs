@@ -9,7 +9,7 @@ use crate::bus::access::{AccessWidth, CanFrame};
 pub struct FrameUpdate {
     pub width: u16,
     pub height: u16,
-    pub pixels: Vec<u32>, // ARGB, row-major
+    pub pixels: Vec<u32>, // Little-endian RGBA ([R, G, B, A]), row-major
 }
 
 /// SPI slave device — reflects full-duplex transfer timing.

@@ -444,7 +444,7 @@ fn plic_clic_pcr_lptimer_rom_and_rtccali() {
         0
     );
 
-    // I2C0 SR.RESP_REC (bit 0): 1 on ACK, 0 on NACK
+    // I2C0 SR.RESP_REC (bit 0): 0 on ACK, 1 on NACK per ESP32 TRM
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let mut i2c = Esp32C3I2c::new("I2C0", None, Some(Box::new(RecordI2c { bytes })));
     let mut ictx = SimContext::new(
@@ -465,4 +465,176 @@ fn plic_clic_pcr_lptimer_rom_and_rtccali() {
     i2c.write(0x1C, AccessWidth::Word, 0x55 << 1, &mut ictx);
     i2c.write(0x04, AccessWidth::Word, 1 << 5, &mut ictx);
     assert_eq!(i2c.read(0x08, AccessWidth::Word, &mut ictx) & 1, 0);
+}
+
+#[test]
+fn esp32_i2c_fifo_rst_and_lazy_scl_timing() {
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("apb", 40_000_000);
+    let mut sched = EventScheduler::new();
+    let mut intc = NullInterruptController;
+    let mut stop = false;
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let mut i2c = Esp32C3I2c::new("I2C0", Some(29), Some(Box::new(RecordI2c { bytes })));
+
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        // Set SCL = 100+100 = 200 APB ticks @ 40MHz -> 200kHz -> 45us/byte.
+        i2c.write(0x00, AccessWidth::Word, 100, &mut ctx);
+        i2c.write(0x38, AccessWidth::Word, 100, &mut ctx);
+        // Queue a byte, then TX_FIFO_RST clears it.
+        i2c.write(0x1C, AccessWidth::Word, 0xAA, &mut ctx);
+        assert_eq!(
+            (i2c.read(0x08, AccessWidth::Word, &mut ctx) >> 18) & 0x1F,
+            1
+        );
+        i2c.write(0x18, AccessWidth::Word, 1 << 13, &mut ctx);
+        assert_eq!(
+            (i2c.read(0x08, AccessWidth::Word, &mut ctx) >> 18) & 0x1F,
+            0
+        );
+
+        i2c.write(0x1C, AccessWidth::Word, 0x3C << 1, &mut ctx);
+        i2c.write(0x58, AccessWidth::Word, 6 << 11, &mut ctx);
+        i2c.write(0x5C, AccessWidth::Word, (1 << 11) | 1, &mut ctx);
+        i2c.write(0x60, AccessWidth::Word, 2 << 11, &mut ctx);
+        i2c.write(0x04, AccessWidth::Word, 1 << 5, &mut ctx);
+        // Immediately busy: COMMAND_DONE and INT_TRANS_COMPLETE are not yet asserted.
+        assert_ne!(i2c.read(0x08, AccessWidth::Word, &mut ctx) & (1 << 4), 0);
+        assert_eq!(i2c.read(0x60, AccessWidth::Word, &mut ctx) & (1 << 31), 0);
+        assert_eq!(i2c.read(0x20, AccessWidth::Word, &mut ctx) & (1 << 7), 0);
+    }
+    assert!(sched.next_fire_time().is_none()); // lazy polling!
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(1),
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        assert_eq!(i2c.read(0x08, AccessWidth::Word, &mut ctx) & (1 << 4), 0);
+        assert_ne!(i2c.read(0x60, AccessWidth::Word, &mut ctx) & (1 << 31), 0);
+        assert_ne!(i2c.read(0x20, AccessWidth::Word, &mut ctx) & (1 << 7), 0);
+    }
+}
+
+#[test]
+fn esp32_gpio_bank1_and_poll_external_int() {
+    let state = Esp32C3IntMatrixState::shared();
+    let mut intc = Esp32C3IntController::new(state.clone());
+    let mut mmio = Esp32C3IntMatrixMmio::new("INT_MATRIX", state);
+    let mut clocks = ClockTree::new();
+    let mut sched = EventScheduler::new();
+    let mut stop = false;
+
+    let mut gpio = Esp32C3Gpio::with_num_pins("GPIO", Some(16), 55);
+    let input = gpio.input_handle();
+    input.set_pin(40, true);
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        // Map source 16 -> CPU line 3, enable line 3, prio 2.
+        mmio.write(16 * 4, AccessWidth::Word, 3, &mut ctx);
+        mmio.write(0x104, AccessWidth::Word, 1 << 3, &mut ctx);
+        mmio.write(0x118 + 2 * 4, AccessWidth::Word, 2, &mut ctx);
+
+        // Bank 1 pin 40 = bit 8 of bank 1.
+        assert_ne!(gpio.read(0x40, AccessWidth::Word, &mut ctx) & (1 << 8), 0);
+        gpio.write(0x30, AccessWidth::Word, 1 << 8, &mut ctx); // ENABLE1_W1TS
+        gpio.write(0x14, AccessWidth::Word, 1 << 8, &mut ctx); // OUT1_W1TS
+        assert_ne!(gpio.read(0x10, AccessWidth::Word, &mut ctx) & (1 << 8), 0);
+
+        // Configure PIN54 rising edge (INT_TYPE=1 bits 9:7, INT_ENA=1 bits 17:13).
+        gpio.write(
+            0x74 + 54 * 4,
+            AccessWidth::Word,
+            (1 << 7) | (1 << 13),
+            &mut ctx,
+        );
+    }
+    input.set_pin(54, true);
+    {
+        let mut ctx = SimContext::new(
+            10,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(1),
+            &mut stop,
+            None,
+        );
+        gpio.poll_external(&mut ctx);
+        assert_ne!(
+            gpio.read(0x50, AccessWidth::Word, &mut ctx) & (1u32 << (54 - 32)),
+            0
+        );
+    }
+    assert_eq!(intc.next_pending().map(|p| p.number), Some(3));
+}
+
+#[test]
+fn esp32_uart_poll_external_rx_irq() {
+    let tx = Arc::new(Mutex::new(Vec::new()));
+    let rx = Arc::new(Mutex::new(VecDeque::new()));
+    let mut uart = Esp32C3Uart::new(
+        "UART0",
+        "apb",
+        Some(21),
+        Some(Box::new(BufUart { tx, rx: rx.clone() })),
+    );
+    let state = Esp32C3IntMatrixState::shared();
+    let mut intc = Esp32C3IntController::new(state.clone());
+    let mut mmio = Esp32C3IntMatrixMmio::new("INT_MATRIX", state);
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("apb", 80_000_000);
+    let mut sched = EventScheduler::new();
+    let mut stop = false;
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        mmio.write(21 * 4, AccessWidth::Word, 4, &mut ctx);
+        mmio.write(0x104, AccessWidth::Word, 1 << 4, &mut ctx);
+        mmio.write(0x118 + 3 * 4, AccessWidth::Word, 2, &mut ctx);
+        uart.write(0x0C, AccessWidth::Word, 1 << 0, &mut ctx); // INT_ENA RXFIFO_FULL
+    }
+    assert!(intc.next_pending().is_none());
+    rx.lock().unwrap().push_back(0x00);
+    {
+        let mut ctx = SimContext::new(
+            10,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(1),
+            &mut stop,
+            None,
+        );
+        uart.poll_external(&mut ctx);
+    }
+    assert_eq!(intc.next_pending().map(|p| p.number), Some(4));
 }

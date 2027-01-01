@@ -184,6 +184,18 @@ impl MmioPeripheral for Esp32C3Uart {
         }
     }
 
+    fn poll_external(&mut self, ctx: &mut SimContext<'_>) {
+        let was_empty = self.rx_fifo.is_empty();
+        self.pump_rx();
+        if was_empty
+            && !self.rx_fifo.is_empty()
+            && (self.int_raw & self.int_ena) != 0
+            && let Some(src) = self.irq_source
+        {
+            ctx.raise_irq(src);
+        }
+    }
+
     fn reset(&mut self) {
         self.int_raw = INT_TXFIFO_EMPTY;
         self.int_ena = 0;

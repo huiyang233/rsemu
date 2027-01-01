@@ -22,10 +22,10 @@ use rsemu_ip_esp32::{
     Esp32PlicController, Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, encode_rom_stub,
 };
 use rsemu_ip_stm32::{
-    AdcInputHandle, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle, GpioInputHandle,
-    NvicMmio, RccVariant, ScbMmio, Stm32Adc, Stm32DmaV1, Stm32DmaV2, Stm32Exti, Stm32Flash,
-    Stm32GpioV1, Stm32GpioV2, Stm32I2cV1, Stm32I2cV2, Stm32Pwr, Stm32Rcc, Stm32SpiV1, Stm32SpiV2,
-    Stm32Timer, Stm32UsartV1, Stm32UsartV2, SysTickMmio,
+    AdcInputHandle, AdcVariant, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle,
+    GpioInputHandle, NvicMmio, RccVariant, ScbMmio, Stm32Adc, Stm32DmaV1, Stm32DmaV2, Stm32Exti,
+    Stm32Flash, Stm32GpioV1, Stm32GpioV2, Stm32I2cV1, Stm32I2cV2, Stm32Pwr, Stm32Rcc, Stm32SpiV1,
+    Stm32SpiV2, Stm32Timer, Stm32UsartV1, Stm32UsartV2, SysTickMmio,
 };
 use rsemu_svd::parse_svd;
 
@@ -226,10 +226,40 @@ impl SocBuilder {
             }
         };
 
+        // Pre-build EXTI controllers so GPIO ports can always attach an ExtiHandle
+        // regardless of peripheral ordering in the SoC JSON manifest.
+        let mut default_exti: Option<ExtiHandle> = None;
         for p in &config.peripherals {
+            if p.ip == "stm32.exti" {
+                let base = parse_u64_addr(&p.base)?;
+                let size = parse_u64_addr(&p.size)?;
+                let exti = Stm32Exti::new(&p.name, Stm32Exti::default_line_irqs());
+                let h = exti.handle();
+                if default_exti.is_none() {
+                    default_exti = Some(h.clone());
+                }
+                handles.stm32_exti.insert(p.name.clone(), h);
+                space.register_peripheral(base, size, Box::new(exti));
+            }
+        }
+
+        let default_adc_variant = infer_adc_variant(config);
+        let default_esp32_pins = infer_esp32_gpio_pins(config);
+
+        for p in &config.peripherals {
+            if p.ip == "stm32.exti" {
+                continue;
+            }
             let base = parse_u64_addr(&p.base)?;
             let size = parse_u64_addr(&p.size)?;
-            let periph = build_peripheral(p, &mut devices, &mut handles)?;
+            let periph = build_peripheral(
+                p,
+                default_adc_variant,
+                default_esp32_pins,
+                default_exti.as_ref(),
+                &mut devices,
+                &mut handles,
+            )?;
             space.register_peripheral(base, size, periph);
         }
 
@@ -317,8 +347,44 @@ impl SocBuilder {
     }
 }
 
+fn infer_adc_variant(config: &SocConfig) -> AdcVariant {
+    let id = config.id.to_ascii_lowercase();
+    let name = config.name.to_ascii_lowercase();
+    if id.starts_with("stm32f1") || name.starts_with("stm32f1") {
+        AdcVariant::F1
+    } else if id.starts_with("stm32g4") || name.starts_with("stm32g4") {
+        AdcVariant::G4
+    } else {
+        AdcVariant::F4
+    }
+}
+
+fn infer_esp32_gpio_pins(config: &SocConfig) -> usize {
+    let id = config.id.to_ascii_lowercase();
+    let name = config.name.to_ascii_lowercase();
+    let s = if id.starts_with("esp32") { &id } else { &name };
+    if s.starts_with("esp32p4") || s.starts_with("esp32-p4") {
+        55
+    } else if s.starts_with("esp32c61") || s.starts_with("esp32-c61") {
+        30
+    } else if s.starts_with("esp32c6") || s.starts_with("esp32-c6") {
+        31
+    } else if s.starts_with("esp32c5") || s.starts_with("esp32-c5") {
+        29
+    } else if s.starts_with("esp32h2") || s.starts_with("esp32-h2") {
+        28
+    } else if s.starts_with("esp32c2") || s.starts_with("esp32-c2") {
+        21
+    } else {
+        22
+    }
+}
+
 fn build_peripheral(
     p: &SocPeripheralConfig,
+    default_adc_variant: AdcVariant,
+    default_esp32_pins: usize,
+    default_exti: Option<&ExtiHandle>,
     devices: &mut BoardDevices,
     handles: &mut BoardHandles,
 ) -> Result<Box<dyn MmioPeripheral>, String> {
@@ -354,6 +420,9 @@ fn build_peripheral(
                 .and_then(|s| s.chars().next())
                 .unwrap_or('A');
             let mut gpio = Stm32GpioV1::new(&p.name, port);
+            if let Some(exti) = default_exti {
+                gpio.attach_exti(exti.clone());
+            }
             if let Some(listeners) = devices.gpio_listeners.remove(&p.name) {
                 for (pin, listener) in listeners {
                     gpio.add_listener(pin, listener);
@@ -371,6 +440,9 @@ fn build_peripheral(
                 .and_then(|s| s.chars().next())
                 .unwrap_or('A');
             let mut gpio = Stm32GpioV2::new(&p.name, port);
+            if let Some(exti) = default_exti {
+                gpio.attach_exti(exti.clone());
+            }
             if let Some(listeners) = devices.gpio_listeners.remove(&p.name) {
                 for (pin, listener) in listeners {
                     gpio.add_listener(pin, listener);
@@ -437,8 +509,30 @@ fn build_peripheral(
             }
             Ok(Box::new(Stm32DmaV2::new(&p.name, clk, irqs)))
         }
-        "stm32.adc" => {
-            let adc = Stm32Adc::new(&p.name, clk, p.irq, devices.analog_sources.remove(&p.name));
+        "stm32.adc" | "stm32.adc.f1" | "stm32.adc.f4" | "stm32.adc.g4" => {
+            let variant = match p.ip.as_str() {
+                "stm32.adc.f1" => AdcVariant::F1,
+                "stm32.adc.f4" => AdcVariant::F4,
+                "stm32.adc.g4" => AdcVariant::G4,
+                _ => match p
+                    .params
+                    .get("variant")
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("f1") => AdcVariant::F1,
+                    Some("f4") => AdcVariant::F4,
+                    Some("g4") => AdcVariant::G4,
+                    _ => default_adc_variant,
+                },
+            };
+            let adc = Stm32Adc::new_with_variant(
+                &p.name,
+                clk,
+                p.irq,
+                devices.analog_sources.remove(&p.name),
+                variant,
+            );
             handles
                 .stm32_adc_inputs
                 .insert(p.name.clone(), adc.input_handle());
@@ -480,7 +574,8 @@ fn build_peripheral(
             devices.uarts.remove(&p.name),
         ))),
         "esp32c3.gpio" => {
-            let mut gpio = Esp32C3Gpio::new(&p.name, p.irq);
+            let num_pins = param_u64(p, "num_pins", default_esp32_pins as u64) as usize;
+            let mut gpio = Esp32C3Gpio::with_num_pins(&p.name, p.irq, num_pins);
             if let Some(listeners) = devices.gpio_listeners.remove(&p.name) {
                 for (pin, listener) in listeners {
                     gpio.add_listener(pin, listener);

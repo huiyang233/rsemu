@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use rsemu_core::{AccessWidth, GpioListener, MmioPeripheral, SimContext};
 
-use crate::{GpioInputHandle, extract_read, merge_write};
+use crate::{ExtiHandle, GpioInputHandle, extract_read, merge_write};
 
 /// STM32F1-style GPIO port peripheral.
 pub struct Stm32GpioV1 {
@@ -25,6 +25,8 @@ pub struct Stm32GpioV1 {
     odr: u32,
     lckr: u32,
     input_mask: Arc<Mutex<u16>>,
+    last_input_mask: u16,
+    exti: Option<ExtiHandle>,
     listeners: Vec<(Option<u8>, Box<dyn GpioListener>)>,
 }
 
@@ -39,8 +41,15 @@ impl Stm32GpioV1 {
             odr: 0,
             lckr: 0,
             input_mask: Arc::new(Mutex::new(0)),
+            last_input_mask: 0,
+            exti: None,
             listeners: Vec::new(),
         }
+    }
+
+    /// Attaches an `ExtiHandle` so external pin edges trigger EXTI interrupts.
+    pub fn attach_exti(&mut self, exti: ExtiHandle) {
+        self.exti = Some(exti);
     }
 
     /// Returns a thread-safe handle to inject external input levels onto this port.
@@ -133,10 +142,30 @@ impl MmioPeripheral for Stm32GpioV1 {
         }
     }
 
+    fn poll_external(&mut self, ctx: &mut SimContext<'_>) {
+        let cur = self.input_mask.lock().map(|m| *m).unwrap_or(0);
+        let diff = cur ^ self.last_input_mask;
+        if diff == 0 {
+            return;
+        }
+        self.last_input_mask = cur;
+        if let Some(exti) = &self.exti {
+            for pin in 0..16u8 {
+                if (diff & (1u16 << pin)) != 0 {
+                    let rising = (cur & (1u16 << pin)) != 0;
+                    if let Some(irq) = exti.trigger_edge(pin, rising) {
+                        ctx.raise_irq(irq);
+                    }
+                }
+            }
+        }
+    }
+
     fn reset(&mut self) {
         self.crl = 0x4444_4444;
         self.crh = 0x4444_4444;
         self.odr = 0;
         self.lckr = 0;
+        self.last_input_mask = self.input_mask.lock().map(|m| *m).unwrap_or(0);
     }
 }

@@ -165,6 +165,7 @@ impl SimMachine {
 
     /// Advances simulation by a single event + interrupt + CPU budget quantum.
     pub fn step_quantum(&mut self, max_insns: u64) -> Result<QuantumReport, String> {
+        let _ = self.poll_external_inputs();
         let events_fired = self.dispatch_due_events();
         let interrupts_delivered = self.try_deliver_interrupt()?;
 
@@ -272,6 +273,27 @@ impl SimMachine {
     /// Runs up to `max_insns` instructions total (or until halt/fault).
     pub fn run_insns(&mut self, max_insns: u64) -> Result<u64, String> {
         self.run_insns_with_reason(max_insns).map(|(n, _)| n)
+    }
+
+    /// Polls all peripherals for asynchronous external inputs (UART RX arrival, GPIO edge changes)
+    /// and returns `1` if any peripheral raised a wake/stop signal, else `0`.
+    pub fn poll_external_inputs(&mut self) -> u64 {
+        let had_wake = self.intc.has_wake_event();
+        let now_ps = self.clock.now_ps();
+        let mut stop_requested = false;
+        let mut dma_adapter = CpuDmaAdapter {
+            cpu: self.cpu.as_mut(),
+        };
+        let mut env = DispatchEnv {
+            now_ps,
+            clocks: &mut self.clocks,
+            scheduler: &mut self.scheduler,
+            intc: self.intc.as_mut(),
+            stop_requested: &mut stop_requested,
+            dma_override: Some(&mut dma_adapter),
+        };
+        self.address_space.poll_external(&mut env);
+        u64::from(stop_requested || (!had_wake && self.intc.has_wake_event()))
     }
 
     /// Dispatches all scheduler events due at or before the current virtual timestamp.

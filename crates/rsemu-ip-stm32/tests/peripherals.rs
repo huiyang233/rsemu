@@ -566,7 +566,12 @@ fn timer_and_dma_v1_v2_timing_and_transfer() {
         dma1.write(0x0C, AccessWidth::Word, 4, &mut ctx); // CNDTR
         dma1.write(0x10, AccessWidth::Word, 0, &mut ctx); // CPAR src
         dma1.write(0x14, AccessWidth::Word, 16, &mut ctx); // CMAR dst
-        dma1.write(0x08, AccessWidth::Word, (1 << 14) | (1 << 1) | 1, &mut ctx); // MEM2MEM | TCIE | EN
+        dma1.write(
+            0x08,
+            AccessWidth::Word,
+            (1 << 14) | (1 << 7) | (1 << 6) | (1 << 1) | 1, // MEM2MEM | MINC | PINC | TCIE | EN
+            &mut ctx,
+        );
     }
     assert_eq!(&mem.0[16..20], &[1, 2, 3, 4]);
 
@@ -591,7 +596,12 @@ fn timer_and_dma_v1_v2_timing_and_transfer() {
         dma2.write(0x14, AccessWidth::Word, 4, &mut ctx); // S0NDTR
         dma2.write(0x18, AccessWidth::Word, 0, &mut ctx); // S0PAR src
         dma2.write(0x1C, AccessWidth::Word, 32, &mut ctx); // S0M0AR dst
-        dma2.write(0x10, AccessWidth::Word, (2 << 6) | (1 << 4) | 1, &mut ctx); // M2M | TCIE | EN
+        dma2.write(
+            0x10,
+            AccessWidth::Word,
+            (2 << 6) | (1 << 10) | (1 << 9) | (1 << 4) | 1, // M2M | MINC | PINC | TCIE | EN
+            &mut ctx,
+        );
     }
     assert_eq!(&mem2.0[32..36], &[5, 6, 7, 8]);
 }
@@ -658,4 +668,482 @@ fn dwt_cyccnt_and_pwr_g4_defaults() {
     assert_eq!(pwr.read(0x00, AccessWidth::Word, &mut ctx), 0x0000_0200);
     assert_eq!(pwr.read(0x80, AccessWidth::Word, &mut ctx), 0x0000_0100);
     assert_eq!(pwr.read(0x14, AccessWidth::Word, &mut ctx), 0);
+}
+
+#[test]
+fn usart_v1_zero_byte_rx_tc_latch_and_poll_external() {
+    let tx = Arc::new(Mutex::new(Vec::new()));
+    let rx = Arc::new(Mutex::new(VecDeque::from([0x00u8, 0x5Au8])));
+    let mut u1 = Stm32UsartV1::new(
+        "USART1",
+        "pclk2",
+        Some(37),
+        Some(Box::new(BufUart { tx, rx: rx.clone() })),
+    );
+    let state = ArmNvicState::shared(0x410F_C241);
+    let mut intc = ArmNvicController::new(state.clone());
+    let mut nvic = rsemu_ip_stm32::NvicMmio::new(state);
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("pclk2", 16_000_000);
+    let mut sched = EventScheduler::new();
+    let mut stop = false;
+
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        nvic.write(0x04, AccessWidth::Word, 1 << (37 - 32), &mut ctx); // enable IRQ 37
+        // Clearing SR.TC while idle must NOT immediately re-set TC=1 on next SR read.
+        u1.write(0x00, AccessWidth::Word, !(1 << 6), &mut ctx);
+        assert_eq!(u1.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 6), 0);
+        // 0x00 byte must assert RXNE and be returned cleanly!
+        assert_ne!(u1.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 5), 0);
+        assert_eq!(u1.read(0x04, AccessWidth::Byte, &mut ctx), 0x00);
+        // Enable RXNEIE and test poll_external latching 0x5A + raising IRQ 37.
+        rx.lock().unwrap().clear();
+        u1.write(0x0C, AccessWidth::Word, 1 << 5, &mut ctx);
+    }
+    assert!(intc.next_pending().is_none());
+    rx.lock().unwrap().push_back(0x00);
+    {
+        let mut ctx = SimContext::new(
+            100,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(1),
+            &mut stop,
+            None,
+        );
+        u1.poll_external(&mut ctx);
+        assert_ne!(u1.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 5), 0);
+        assert_eq!(u1.read(0x04, AccessWidth::Byte, &mut ctx), 0x00);
+    }
+    assert!(stop);
+    assert_eq!(intc.next_pending().map(|p| p.number), Some(37 + 16));
+}
+
+#[test]
+fn i2c_v1_multibyte_and_single_byte_read() {
+    struct SeqI2c {
+        data: VecDeque<u8>,
+        stops: Arc<Mutex<u32>>,
+    }
+    impl I2cSlave for SeqI2c {
+        fn address(&mut self, addr7: u8, _read: bool) -> bool {
+            addr7 == 0x50
+        }
+        fn write_byte(&mut self, _data: u8) {}
+        fn read_byte(&mut self) -> u8 {
+            self.data.pop_front().unwrap_or(0xFF)
+        }
+        fn stop(&mut self) {
+            *self.stops.lock().unwrap() += 1;
+        }
+        fn reset(&mut self) {}
+    }
+
+    let stops = Arc::new(Mutex::new(0u32));
+    let mut i2c = Stm32I2cV1::new(
+        "I2C1",
+        "pclk1",
+        None,
+        Some(Box::new(SeqI2c {
+            data: VecDeque::from([0x11, 0x22, 0x33, 0x44]),
+            stops: stops.clone(),
+        })),
+    );
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("pclk1", 16_000_000);
+    let mut sched = EventScheduler::new();
+    let mut intc = NullInterruptController;
+    let mut stop = false;
+
+    let mut t = 0u64;
+    let mut got = Vec::new();
+    {
+        let mut ctx = SimContext::new(
+            t,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        i2c.write(0x1C, AccessWidth::Word, 80, &mut ctx); // 100kHz @ 16MHz
+        i2c.write(0x00, AccessWidth::Word, (1 << 10) | (1 << 8), &mut ctx); // ACK | START
+        i2c.write(0x10, AccessWidth::Byte, (0x50 << 1) | 1, &mut ctx);
+        let _ = i2c.read(0x18, AccessWidth::Word, &mut ctx); // clear ADDR
+        assert_ne!(i2c.read(0x14, AccessWidth::Word, &mut ctx) & (1 << 6), 0); // RXNE byte 0
+        got.push(i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8);
+        // Immediately after DR read, RXNE must be 0 until byte_time_ps elapses.
+        assert_eq!(i2c.read(0x14, AccessWidth::Word, &mut ctx) & (1 << 6), 0);
+    }
+    t += ms_to_ps(1);
+    {
+        let mut ctx = SimContext::new(
+            t,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        assert_ne!(i2c.read(0x14, AccessWidth::Word, &mut ctx) & (1 << 6), 0); // RXNE byte 1
+        assert_ne!(i2c.read(0x14, AccessWidth::Word, &mut ctx) & (1 << 2), 0); // BTF
+        got.push(i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8);
+    }
+    t += ms_to_ps(1);
+    {
+        let mut ctx = SimContext::new(
+            t,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        assert_ne!(i2c.read(0x14, AccessWidth::Word, &mut ctx) & (1 << 6), 0); // RXNE byte 2
+        // Clear ACK, set STOP before reading final byte.
+        i2c.write(0x00, AccessWidth::Word, 1 << 9, &mut ctx);
+        got.push(i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8);
+    }
+    assert_eq!(got, vec![0x11, 0x22, 0x33]);
+    assert_eq!(*stops.lock().unwrap(), 1);
+
+    // 1-byte read: ACK=0, STOP=1 right after ADDR clear, then read DR.
+    let single;
+    {
+        let mut ctx = SimContext::new(
+            t,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        i2c.write(0x00, AccessWidth::Word, 1 << 8, &mut ctx); // START (ACK=0)
+        i2c.write(0x10, AccessWidth::Byte, (0x50 << 1) | 1, &mut ctx);
+        let _ = i2c.read(0x18, AccessWidth::Word, &mut ctx); // clear ADDR
+        i2c.write(0x00, AccessWidth::Word, 1 << 9, &mut ctx); // STOP before reading DR
+        assert_ne!(i2c.read(0x14, AccessWidth::Word, &mut ctx) & (1 << 6), 0); // RXNE still set!
+        single = i2c.read(0x10, AccessWidth::Byte, &mut ctx);
+    }
+    assert_eq!(single, 0x44);
+    assert_eq!(*stops.lock().unwrap(), 2);
+}
+
+#[test]
+fn adc_f1_f4_g4_variants_and_lazy_polling() {
+    use rsemu_ip_stm32::{AdcVariant, Stm32Adc};
+
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("pclk2", 16_000_000);
+    let mut sched = EventScheduler::new();
+    let mut intc = NullInterruptController;
+    let mut stop = false;
+
+    // F1: CAL/RSTCAL self-clear, SWSTART bit 22, 2-channel scan, lazy polling.
+    let mut f1 = Stm32Adc::new_with_variant("ADC1", "pclk2", Some(18), None, AdcVariant::F1);
+    let h1 = f1.input_handle();
+    h1.set_channel(1, 1000);
+    h1.set_channel(5, 2500);
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        f1.write(
+            0x08,
+            AccessWidth::Word,
+            (1 << 0) | (1 << 2) | (1 << 3),
+            &mut ctx,
+        );
+        assert_eq!(
+            f1.read(0x08, AccessWidth::Word, &mut ctx) & ((1 << 2) | (1 << 3)),
+            0
+        );
+        f1.write(0x2C, AccessWidth::Word, 1 << 20, &mut ctx); // L=1 -> 2 conversions
+        f1.write(0x34, AccessWidth::Word, 1 | (5 << 5), &mut ctx); // SQ1=1, SQ2=5
+        f1.write(0x08, AccessWidth::Word, (1 << 0) | (1 << 22), &mut ctx); // SWSTART bit 22
+    }
+    assert!(sched.next_fire_time().is_none()); // polling mode must be lazy!
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(1),
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        assert_ne!(f1.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 1), 0); // EOC
+        assert_eq!(f1.read(0x4C, AccessWidth::Word, &mut ctx), 1000);
+    }
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(2),
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        assert_ne!(f1.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 1), 0);
+        assert_eq!(f1.read(0x4C, AccessWidth::Word, &mut ctx), 2500);
+    }
+
+    // G4 (ADCv3): ADCAL self-clears, ADEN->ADRDY, ADSTART, DR@0x40, EOS, W1C ISR.
+    let mut g4 = Stm32Adc::new_with_variant("ADC1", "pclk2", Some(18), None, AdcVariant::G4);
+    let hg4 = g4.input_handle();
+    hg4.set_channel(3, 3333);
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(1),
+            &mut stop,
+            None,
+        );
+        g4.write(0x08, AccessWidth::Word, 1 << 31, &mut ctx); // ADCAL
+        assert_eq!(g4.read(0x08, AccessWidth::Word, &mut ctx) & (1 << 31), 0);
+        g4.write(0x08, AccessWidth::Word, 1 << 0, &mut ctx); // ADEN
+        assert_ne!(g4.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 0), 0); // ADRDY
+        g4.write(0x30, AccessWidth::Word, 3 << 6, &mut ctx); // L=0, SQ1=3
+        g4.write(0x08, AccessWidth::Word, (1 << 0) | (1 << 2), &mut ctx); // ADEN | ADSTART
+    }
+    assert!(sched.next_fire_time().is_none());
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(1),
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(1),
+            &mut stop,
+            None,
+        );
+        let isr = g4.read(0x00, AccessWidth::Word, &mut ctx);
+        assert_ne!(isr & (1 << 2), 0); // EOC
+        assert_ne!(isr & (1 << 3), 0); // EOS
+        assert_eq!(g4.read(0x40, AccessWidth::Word, &mut ctx), 3333); // DR @ 0x40
+        assert_eq!(g4.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 2), 0); // EOC cleared
+        g4.write(0x00, AccessWidth::Word, 1 << 3, &mut ctx); // W1C EOS
+        assert_eq!(g4.read(0x00, AccessWidth::Word, &mut ctx) & (1 << 3), 0);
+    }
+}
+
+#[test]
+fn dma_m2p_p2m_fixed_src_and_circ_via_address_space() {
+    use rsemu_core::{AddressSpace, DispatchEnv, MemorySegment};
+    use rsemu_ip_stm32::{AdcVariant, Stm32Adc};
+
+    let mut space = AddressSpace::new();
+    space.add_segment(MemorySegment::new("ram", 0x2000_0000, 0x1000, true, false));
+    space.load_bytes(0x2000_0000, b"HI!").unwrap();
+
+    let tx = Arc::new(Mutex::new(Vec::new()));
+    let usart = Stm32UsartV1::new(
+        "USART1",
+        "pclk2",
+        None,
+        Some(Box::new(BufUart {
+            tx: tx.clone(),
+            rx: Arc::new(Mutex::new(VecDeque::new())),
+        })),
+    );
+    let adc = Stm32Adc::new_with_variant("ADC1", "pclk2", None, None, AdcVariant::F4);
+    adc.input_handle().set_channel(0, 0x0ABC);
+
+    space.register_peripheral(0x4001_1000, 0x400, Box::new(usart));
+    space.register_peripheral(0x4001_2000, 0x400, Box::new(adc));
+    space.register_peripheral(
+        0x4002_6400,
+        0x400,
+        Box::new(Stm32DmaV2::new("DMA2", "hclk", [None; 8])),
+    );
+
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("hclk", 16_000_000);
+    clocks.set_hz("pclk2", 16_000_000);
+    let mut sched = EventScheduler::new();
+    let mut intc = NullInterruptController;
+    let mut stop = false;
+    let mut env = DispatchEnv {
+        now_ps: 0,
+        clocks: &mut clocks,
+        scheduler: &mut sched,
+        intc: &mut intc,
+        stop_requested: &mut stop,
+        dma_override: None,
+    };
+
+    // M2P: RAM 0x2000_0000 -> USART1.DR 0x4001_1004 (MINC=1, PINC=0, byte, count=3)
+    space
+        .write(0x4002_6400 + 0x14, AccessWidth::Word, 3, &mut env)
+        .unwrap();
+    space
+        .write(0x4002_6400 + 0x18, AccessWidth::Word, 0x4001_1004, &mut env)
+        .unwrap();
+    space
+        .write(0x4002_6400 + 0x1C, AccessWidth::Word, 0x2000_0000, &mut env)
+        .unwrap();
+    space
+        .write(
+            0x4002_6400 + 0x10,
+            AccessWidth::Word,
+            (1 << 6) | (1 << 10) | 1, // DIR=M2P | MINC | EN
+            &mut env,
+        )
+        .unwrap();
+    assert_eq!(*tx.lock().unwrap(), b"HI!");
+
+    // Trigger ADC1 conversion so DR holds 0x0ABC, then P2M ADC1.DR -> RAM 0x2000_0100 (CIRC=1, count=2)
+    space
+        .write(0x4001_2000 + 0x08, AccessWidth::Word, 1 << 30, &mut env)
+        .unwrap();
+    env.now_ps = ms_to_ps(1);
+    let _ = space
+        .read(0x4001_2000, AccessWidth::Word, &mut env)
+        .unwrap();
+
+    space
+        .write(0x4002_6400 + 0x2C, AccessWidth::Word, 2, &mut env)
+        .unwrap(); // S1NDTR
+    space
+        .write(0x4002_6400 + 0x30, AccessWidth::Word, 0x4001_204C, &mut env)
+        .unwrap(); // S1PAR=ADC1.DR
+    space
+        .write(0x4002_6400 + 0x34, AccessWidth::Word, 0x2000_0100, &mut env)
+        .unwrap(); // S1M0AR
+    space
+        .write(
+            0x4002_6400 + 0x28,
+            AccessWidth::Word,
+            (1 << 8) | (1 << 10) | (1 << 11) | (1 << 13) | 1, // CIRC | MINC | PSIZE=16b | MSIZE=16b | EN
+            &mut env,
+        )
+        .unwrap();
+    assert_eq!(
+        space
+            .read(0x2000_0100, AccessWidth::HalfWord, &mut env)
+            .unwrap(),
+        0x0ABC
+    );
+    assert_eq!(
+        space
+            .read(0x2000_0102, AccessWidth::HalfWord, &mut env)
+            .unwrap(),
+        0x0ABC
+    );
+
+    // Fire TC event: in CIRC mode, S1NDTR reloads to 2 and EN stays 1.
+    let mut fired = false;
+    while let Some(ev) = env.scheduler.pop_due(ms_to_ps(2)) {
+        if ev.target.0 == 2 && ev.tag == 101 {
+            env.now_ps = ev.fire_at_ps;
+            space.dispatch_event(ev.target, ev.tag, &mut env);
+            fired = true;
+            break;
+        }
+    }
+    assert!(fired);
+    assert_eq!(
+        space
+            .read(0x4002_6400 + 0x2C, AccessWidth::Word, &mut env)
+            .unwrap(),
+        2
+    );
+    assert_ne!(
+        space
+            .read(0x4002_6400 + 0x28, AccessWidth::Word, &mut env)
+            .unwrap()
+            & 1,
+        0
+    );
+}
+
+#[test]
+fn gpio_exti_edge_poll_external() {
+    use rsemu_ip_stm32::{Stm32Exti, Stm32GpioV1, Stm32GpioV2};
+
+    let state = ArmNvicState::shared(0x410F_C241);
+    let mut intc = ArmNvicController::new(state.clone());
+    let mut nvic = rsemu_ip_stm32::NvicMmio::new(state);
+    let mut clocks = ClockTree::new();
+    let mut sched = EventScheduler::new();
+    let mut stop = false;
+
+    let mut exti = Stm32Exti::new("EXTI", Stm32Exti::default_line_irqs());
+    let mut gpio2 = Stm32GpioV2::new("GPIOA", 'A');
+    gpio2.attach_exti(exti.handle());
+    let in2 = gpio2.input_handle();
+
+    let mut gpio1 = Stm32GpioV1::new("GPIOA_F1", 'A');
+    gpio1.attach_exti(exti.handle());
+    let in1 = gpio1.input_handle();
+
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        nvic.write(0x00, AccessWidth::Word, (1 << 6) | (1 << 7), &mut ctx); // EXTI0=IRQ6, EXTI1=IRQ7
+        exti.write(0x00, AccessWidth::Word, (1 << 0) | (1 << 1), &mut ctx); // IMR0, IMR1
+        exti.write(0x08, AccessWidth::Word, (1 << 0) | (1 << 1), &mut ctx); // RTSR0, RTSR1
+    }
+    in2.set_pin(0, true);
+    {
+        let mut ctx = SimContext::new(
+            10,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(1),
+            &mut stop,
+            None,
+        );
+        gpio2.poll_external(&mut ctx);
+    }
+    assert_eq!(intc.next_pending().map(|p| p.number), Some(6 + 16));
+    intc.acknowledge(6 + 16);
+
+    in1.set_pin(1, true);
+    {
+        let mut ctx = SimContext::new(
+            20,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(2),
+            &mut stop,
+            None,
+        );
+        gpio1.poll_external(&mut ctx);
+    }
+    assert_eq!(intc.next_pending().map(|p| p.number), Some(7 + 16));
 }

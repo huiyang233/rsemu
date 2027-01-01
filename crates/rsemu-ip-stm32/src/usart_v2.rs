@@ -218,6 +218,20 @@ impl MmioPeripheral for Stm32UsartV2 {
         }
     }
 
+    fn poll_external(&mut self, ctx: &mut SimContext<'_>) {
+        if (self.cr1 & CR1_RXNEIE) == 0 || self.last_rx.is_some() {
+            return;
+        }
+        if let Some(dev) = self.device.as_mut()
+            && let Some(b) = dev.poll_rx()
+        {
+            self.last_rx = Some(b);
+            if let Some(irq) = self.irq {
+                ctx.raise_irq(irq);
+            }
+        }
+    }
+
     fn reset(&mut self) {
         self.cr1 = 0;
         self.cr2 = 0;

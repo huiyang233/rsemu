@@ -35,9 +35,10 @@ pub struct Stm32UsartV1 {
     cr2: u32,
     cr3: u32,
     gtpr: u32,
-    last_rx: u8,
+    last_rx: Option<u8>,
     tx_done_ps: SimTimePs,
     tx_event: Option<EventToken>,
+    tx_busy: bool,
     tc_latched: bool,
     txe_latched: bool,
 }
@@ -60,9 +61,10 @@ impl Stm32UsartV1 {
             cr2: 0,
             cr3: 0,
             gtpr: 0,
-            last_rx: 0,
+            last_rx: None,
             tx_done_ps: 0,
             tx_event: None,
+            tx_busy: false,
             tc_latched: true,
             txe_latched: true,
         }
@@ -76,8 +78,8 @@ impl Stm32UsartV1 {
     }
 
     fn status_word(&mut self, ctx: &SimContext<'_>) -> u32 {
-        let tx_idle = ctx.now_ps() >= self.tx_done_ps;
-        if tx_idle {
+        if self.tx_busy && ctx.now_ps() >= self.tx_done_ps {
+            self.tx_busy = false;
             self.txe_latched = true;
             self.tc_latched = true;
         }
@@ -88,15 +90,13 @@ impl Stm32UsartV1 {
         if self.tc_latched {
             sr |= SR_TC;
         }
-        if let Some(dev) = self.device.as_mut() {
+        if self.last_rx.is_none()
+            && let Some(dev) = self.device.as_mut()
+        {
             // Peek lazily: pull next RX byte only when none buffered yet.
-            if self.last_rx == 0
-                && let Some(b) = dev.poll_rx()
-            {
-                self.last_rx = b;
-            }
+            self.last_rx = dev.poll_rx();
         }
-        if self.last_rx != 0 {
+        if self.last_rx.is_some() {
             sr |= SR_RXNE;
         }
         sr
@@ -117,13 +117,11 @@ impl MmioPeripheral for Stm32UsartV1 {
         let word = match reg {
             0x00 => self.status_word(ctx),
             0x04 => {
-                let b = if self.last_rx != 0 {
-                    let v = self.last_rx;
-                    self.last_rx = 0;
-                    v
-                } else {
-                    self.device.as_mut().and_then(|d| d.poll_rx()).unwrap_or(0)
-                };
+                let b = self
+                    .last_rx
+                    .take()
+                    .or_else(|| self.device.as_mut().and_then(|d| d.poll_rx()))
+                    .unwrap_or(0);
                 u32::from(b)
             }
             0x08 => self.brr,
@@ -153,6 +151,7 @@ impl MmioPeripheral for Stm32UsartV1 {
                 let frame_ps = self.frame_time_ps(ctx);
                 let start = ctx.now_ps().max(self.tx_done_ps);
                 self.tx_done_ps = start.saturating_add(frame_ps);
+                self.tx_busy = true;
                 self.txe_latched = false;
                 self.tc_latched = false;
                 if self.tx_irq_enabled() {
@@ -168,7 +167,7 @@ impl MmioPeripheral for Stm32UsartV1 {
                 self.cr1 = merge_write(self.cr1, offset, width, value);
                 let _ = self.status_word(ctx);
                 if (self.cr1 & CR1_RXNEIE) != 0
-                    && self.last_rx != 0
+                    && self.last_rx.is_some()
                     && let Some(irq) = self.irq
                 {
                     ctx.raise_irq(irq);
@@ -190,11 +189,26 @@ impl MmioPeripheral for Stm32UsartV1 {
     fn on_event(&mut self, tag: u32, ctx: &mut SimContext<'_>) {
         if tag == TAG_TX_DONE {
             self.tx_event = None;
+            self.tx_busy = false;
             self.txe_latched = true;
             self.tc_latched = true;
             if self.tx_irq_enabled()
                 && let Some(irq) = self.irq
             {
+                ctx.raise_irq(irq);
+            }
+        }
+    }
+
+    fn poll_external(&mut self, ctx: &mut SimContext<'_>) {
+        if (self.cr1 & CR1_RXNEIE) == 0 || self.last_rx.is_some() {
+            return;
+        }
+        if let Some(dev) = self.device.as_mut()
+            && let Some(b) = dev.poll_rx()
+        {
+            self.last_rx = Some(b);
+            if let Some(irq) = self.irq {
                 ctx.raise_irq(irq);
             }
         }
@@ -206,9 +220,10 @@ impl MmioPeripheral for Stm32UsartV1 {
         self.cr2 = 0;
         self.cr3 = 0;
         self.gtpr = 0;
-        self.last_rx = 0;
+        self.last_rx = None;
         self.tx_done_ps = 0;
         self.tx_event = None;
+        self.tx_busy = false;
         self.tc_latched = true;
         self.txe_latched = true;
         if let Some(dev) = self.device.as_mut() {

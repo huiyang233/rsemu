@@ -134,3 +134,197 @@ fn validates_entire_generated_soc_catalog() {
             .unwrap_or_else(|e| panic!("failed to build {}: {e}", path.display()));
     }
 }
+
+#[test]
+fn infers_adc_variants_esp32_pins_and_wires_gpio_exti() {
+    use rsemu_core::{
+        AccessWidth, ClockTree, DispatchEnv, EventScheduler, NullInterruptController,
+    };
+
+    // STM32F103: ADC1 uses F1 variant (CAL bit 2 self-clears, SWSTART bit 22).
+    let f1_cfg = load_soc("stm32f1/stm32f103c8.json");
+    let (mut f1, f1_handles) = SocBuilder::build(&f1_cfg, None, BoardDevices::default()).unwrap();
+    f1_handles.stm32_adc_inputs["ADC1"].set_channel(2, 1234);
+    {
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("pclk1", 16_000_000);
+        clocks.set_hz("pclk2", 16_000_000);
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut env = DispatchEnv {
+            now_ps: 0,
+            clocks: &mut clocks,
+            scheduler: &mut sched,
+            intc: &mut intc,
+            stop_requested: &mut stop,
+            dma_override: None,
+        };
+        let space = f1.address_space_mut();
+        space
+            .write(
+                0x4001_2408,
+                AccessWidth::Word,
+                (1 << 0) | (1 << 2),
+                &mut env,
+            )
+            .unwrap();
+        assert_eq!(
+            space
+                .read(0x4001_2408, AccessWidth::Word, &mut env)
+                .unwrap()
+                & (1 << 2),
+            0
+        );
+        space
+            .write(0x4001_2434, AccessWidth::Word, 2, &mut env)
+            .unwrap(); // SQ1=2
+        space
+            .write(
+                0x4001_2408,
+                AccessWidth::Word,
+                (1 << 0) | (1 << 22),
+                &mut env,
+            )
+            .unwrap();
+        env.now_ps = rsemu_core::ms_to_ps(1);
+        assert_ne!(
+            space
+                .read(0x4001_2400, AccessWidth::Word, &mut env)
+                .unwrap()
+                & (1 << 1),
+            0
+        );
+        assert_eq!(
+            space
+                .read(0x4001_244C, AccessWidth::Word, &mut env)
+                .unwrap(),
+            1234
+        );
+    }
+
+    // STM32G431: ADC1 uses G4 ADCv3 variant (ADCAL bit 31, ADEN->ADRDY, DR@0x40).
+    let g4_cfg = load_soc("stm32g4/stm32g431cb.json");
+    let (mut g4, g4_handles) = SocBuilder::build(&g4_cfg, None, BoardDevices::default()).unwrap();
+    g4_handles.stm32_adc_inputs["ADC1"].set_channel(1, 2345);
+    {
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("pclk1", 16_000_000);
+        clocks.set_hz("pclk2", 16_000_000);
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut env = DispatchEnv {
+            now_ps: 0,
+            clocks: &mut clocks,
+            scheduler: &mut sched,
+            intc: &mut intc,
+            stop_requested: &mut stop,
+            dma_override: None,
+        };
+        let space = g4.address_space_mut();
+        space
+            .write(0x5000_0008, AccessWidth::Word, 1 << 31, &mut env)
+            .unwrap(); // ADCAL
+        assert_eq!(
+            space
+                .read(0x5000_0008, AccessWidth::Word, &mut env)
+                .unwrap()
+                & (1 << 31),
+            0
+        );
+        space
+            .write(0x5000_0008, AccessWidth::Word, 1 << 0, &mut env)
+            .unwrap(); // ADEN
+        assert_ne!(
+            space
+                .read(0x5000_0000, AccessWidth::Word, &mut env)
+                .unwrap()
+                & (1 << 0),
+            0
+        );
+        space
+            .write(0x5000_0030, AccessWidth::Word, 1 << 6, &mut env)
+            .unwrap(); // SQ1=1
+        space
+            .write(
+                0x5000_0008,
+                AccessWidth::Word,
+                (1 << 0) | (1 << 2),
+                &mut env,
+            )
+            .unwrap();
+        env.now_ps = rsemu_core::ms_to_ps(1);
+        assert_ne!(
+            space
+                .read(0x5000_0000, AccessWidth::Word, &mut env)
+                .unwrap()
+                & (1 << 2),
+            0
+        );
+        assert_eq!(
+            space
+                .read(0x5000_0040, AccessWidth::Word, &mut env)
+                .unwrap(),
+            2345
+        );
+    }
+
+    // ESP32-P4 GPIO supports up to pin 54 (55 pins), ESP32-C6 supports pin 30 (31 pins).
+    let p4_cfg = load_soc("esp32/esp32p4.json");
+    let (_p4, p4_handles) = SocBuilder::build(&p4_cfg, None, BoardDevices::default()).unwrap();
+    p4_handles.esp32_gpio_inputs["GPIO"].set_pin(54, true);
+    assert_ne!(
+        p4_handles.esp32_gpio_inputs["GPIO"].get_mask() & (1u64 << 54),
+        0
+    );
+
+    let c6_cfg = load_soc("esp32/esp32c6.json");
+    let (_c6, c6_handles) = SocBuilder::build(&c6_cfg, None, BoardDevices::default()).unwrap();
+    c6_handles.esp32_gpio_inputs["GPIO"].set_pin(30, true);
+    assert_ne!(
+        c6_handles.esp32_gpio_inputs["GPIO"].get_mask() & (1u64 << 30),
+        0
+    );
+
+    // STM32F407: GPIOA external pin edge drives EXTI line 0 -> NVIC IRQ 6.
+    let f4_cfg = load_soc("stm32f4/stm32f407vg.json");
+    let (mut f4, f4_handles) =
+        SocBuilder::build_with_engine(&f4_cfg, None, BoardDevices::default(), CpuEngine::Interp)
+            .unwrap();
+    let mut flash = vec![0u8; 32];
+    flash[0..4].copy_from_slice(&0x2000_2000u32.to_le_bytes());
+    flash[4..8].copy_from_slice(&0x0800_0009u32.to_le_bytes());
+    flash[8..10].copy_from_slice(&0xBF30u16.to_le_bytes()); // wfi
+    f4.address_space_mut()
+        .load_bytes(0x0800_0000, &flash)
+        .unwrap();
+    f4.reset().unwrap();
+    {
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut env = DispatchEnv {
+            now_ps: 0,
+            clocks: &mut clocks,
+            scheduler: &mut sched,
+            intc: &mut intc,
+            stop_requested: &mut stop,
+            dma_override: None,
+        };
+        let space = f4.address_space_mut();
+        space
+            .write(0xE000_E100, AccessWidth::Word, 1 << 6, &mut env)
+            .unwrap(); // NVIC ISER0 IRQ 6
+        space
+            .write(0x4001_3C00, AccessWidth::Word, 1 << 0, &mut env)
+            .unwrap(); // EXTI IMR0
+        space
+            .write(0x4001_3C08, AccessWidth::Word, 1 << 0, &mut env)
+            .unwrap(); // EXTI RTSR0
+    }
+    f4_handles.stm32_gpio_inputs["GPIOA"].set_pin(0, true);
+    assert_eq!(f4.poll_external_inputs(), 1);
+    assert_eq!(f4.intc_mut().next_pending().map(|p| p.number), Some(6 + 16));
+}

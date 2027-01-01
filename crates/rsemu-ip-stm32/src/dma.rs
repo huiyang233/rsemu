@@ -1,9 +1,10 @@
 //! STM32 DMA v1 (channel model: F1/G4) and DMA v2 (stream model: F2/F4/F7).
 //!
 //! References: RM0008 Section 13.4 (v1), RM0090 Section 10.5 (v2).
-//! Executes bulk RAM-to-RAM transfers directly through `SimContext::dma_read` / `dma_write`
-//! and schedules half-transfer (HT) and transfer-complete (TC) interrupt events via
-//! `EventScheduler`.
+//! Supports M2M, M2P, and P2M transfers through `SimContext::dma_read_width` /
+//! `dma_write_width` (with a bulk fast-path for contiguous equal-width M2M copies),
+//! `PINC`/`MINC` address increment flags, `PSIZE`/`MSIZE` widths, `CIRC` circular reload,
+//! and scheduled half-transfer (HT) / transfer-complete (TC) interrupt events.
 
 use rsemu_core::{AccessWidth, MmioPeripheral, SimContext, cycles_to_ps};
 
@@ -12,11 +13,67 @@ use crate::{extract_read, merge_write};
 const TAG_CH_TC_BASE: u32 = 100;
 const TAG_CH_HT_BASE: u32 = 200;
 
+fn width_from_size_bits(bits: u32) -> AccessWidth {
+    match bits & 0x3 {
+        1 => AccessWidth::HalfWord,
+        2 => AccessWidth::Word,
+        _ => AccessWidth::Byte,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dma_transfer(
+    ctx: &mut SimContext<'_>,
+    src_base: u64,
+    dst_base: u64,
+    src_inc: bool,
+    dst_inc: bool,
+    src_width: AccessWidth,
+    dst_width: AccessWidth,
+    count: usize,
+    use_bulk_fast_path: bool,
+) {
+    if count == 0 {
+        return;
+    }
+    if use_bulk_fast_path && src_inc && dst_inc && src_width == dst_width {
+        let total_bytes = count.saturating_mul(src_width.byte_len());
+        let mut buf = vec![0u8; total_bytes];
+        if ctx.dma_read(src_base, &mut buf).is_ok() {
+            let _ = ctx.dma_write(dst_base, &buf);
+            return;
+        }
+    }
+    let src_step = if src_inc {
+        src_width.byte_len() as u64
+    } else {
+        0
+    };
+    let dst_step = if dst_inc {
+        dst_width.byte_len() as u64
+    } else {
+        0
+    };
+    let mut src = src_base;
+    let mut dst = dst_base;
+    for _ in 0..count {
+        let Ok(val) = ctx.dma_read_width(src, src_width) else {
+            break;
+        };
+        if ctx.dma_write_width(dst, dst_width, val).is_err() {
+            break;
+        }
+        src = src.wrapping_add(src_step);
+        dst = dst.wrapping_add(dst_step);
+    }
+}
+
 /// Single DMA v1 channel register state.
 #[derive(Debug, Default, Clone, Copy)]
 struct DmaChannel {
     ccr: u32,
     cndtr: u32,
+    initial_cndtr: u32,
     cpar: u32,
     cmar: u32,
 }
@@ -46,37 +103,51 @@ impl Stm32DmaV1 {
         }
     }
 
-    fn start_channel(&mut self, idx: usize, ctx: &mut SimContext<'_>) {
+    fn execute_channel(&mut self, idx: usize, ctx: &mut SimContext<'_>) {
         let ch = self.channels[idx];
         let count = ch.cndtr as usize;
         if count == 0 {
             return;
         }
+        let dir_m2p = (ch.ccr & (1 << 4)) != 0;
+        let pinc = (ch.ccr & (1 << 6)) != 0;
+        let minc = (ch.ccr & (1 << 7)) != 0;
+        let pwidth = width_from_size_bits(ch.ccr >> 8);
+        let mwidth = width_from_size_bits(ch.ccr >> 10);
         let m2m = (ch.ccr & (1 << 14)) != 0;
-        let elem_bytes = match (ch.ccr >> 8) & 0x3 {
-            1 => 2,
-            2 => 4,
-            _ => 1,
+
+        let (src, dst, src_inc, dst_inc, src_w, dst_w) = if dir_m2p {
+            (
+                u64::from(ch.cmar),
+                u64::from(ch.cpar),
+                minc,
+                pinc,
+                mwidth,
+                pwidth,
+            )
+        } else {
+            (
+                u64::from(ch.cpar),
+                u64::from(ch.cmar),
+                pinc,
+                minc,
+                pwidth,
+                mwidth,
+            )
         };
-        let total_bytes = count.saturating_mul(elem_bytes);
-        if m2m {
-            let dir_m2p = (ch.ccr & (1 << 4)) != 0;
-            let (src, dst) = if dir_m2p {
-                (u64::from(ch.cmar), u64::from(ch.cpar))
-            } else {
-                (u64::from(ch.cpar), u64::from(ch.cmar))
-            };
-            let mut buf = vec![0u8; total_bytes];
-            if ctx.dma_read(src, &mut buf).is_ok() {
-                let _ = ctx.dma_write(dst, &buf);
-            }
-        }
+        run_dma_transfer(ctx, src, dst, src_inc, dst_inc, src_w, dst_w, count, m2m);
+
         let hclk = ctx.clock_hz(&self.clock_domain).max(1);
         let dur_ps = cycles_to_ps(count as u64, hclk).max(1);
         if (ch.ccr & (1 << 2)) != 0 {
             ctx.schedule_after((dur_ps / 2).max(1), TAG_CH_HT_BASE + idx as u32);
         }
         ctx.schedule_after(dur_ps, TAG_CH_TC_BASE + idx as u32);
+    }
+
+    fn start_channel(&mut self, idx: usize, ctx: &mut SimContext<'_>) {
+        self.channels[idx].initial_cndtr = self.channels[idx].cndtr;
+        self.execute_channel(idx, ctx);
     }
 }
 
@@ -135,8 +206,10 @@ impl MmioPeripheral for Stm32DmaV1 {
                         }
                     }
                     0x04 => {
-                        self.channels[idx].cndtr =
+                        let v =
                             merge_write(self.channels[idx].cndtr, offset, width, value) & 0xFFFF;
+                        self.channels[idx].cndtr = v;
+                        self.channels[idx].initial_cndtr = v;
                     }
                     0x08 => {
                         self.channels[idx].cpar =
@@ -156,6 +229,9 @@ impl MmioPeripheral for Stm32DmaV1 {
     fn on_event(&mut self, tag: u32, ctx: &mut SimContext<'_>) {
         if (TAG_CH_HT_BASE..TAG_CH_HT_BASE + 7).contains(&tag) {
             let idx = (tag - TAG_CH_HT_BASE) as usize;
+            if (self.channels[idx].ccr & 1) == 0 {
+                return;
+            }
             self.isr |= 1u32 << (idx * 4 + 2); // HTIF
             if (self.channels[idx].ccr & (1 << 2)) != 0
                 && let Some(irq) = self.irqs[idx]
@@ -164,13 +240,25 @@ impl MmioPeripheral for Stm32DmaV1 {
             }
         } else if (TAG_CH_TC_BASE..TAG_CH_TC_BASE + 7).contains(&tag) {
             let idx = (tag - TAG_CH_TC_BASE) as usize;
-            self.channels[idx].cndtr = 0;
-            self.channels[idx].ccr &= !1;
+            let ccr = self.channels[idx].ccr;
+            if (ccr & 1) == 0 {
+                return;
+            }
+            let circ = (ccr & (1 << 5)) != 0;
             self.isr |= (1u32 << (idx * 4)) | (1u32 << (idx * 4 + 1)); // GIF + TCIF
-            if (self.channels[idx].ccr & (1 << 1)) != 0
+            if circ && self.channels[idx].initial_cndtr > 0 {
+                self.channels[idx].cndtr = self.channels[idx].initial_cndtr;
+            } else {
+                self.channels[idx].cndtr = 0;
+                self.channels[idx].ccr &= !1;
+            }
+            if (ccr & (1 << 1)) != 0
                 && let Some(irq) = self.irqs[idx]
             {
                 ctx.raise_irq(irq);
+            }
+            if circ && self.channels[idx].initial_cndtr > 0 && (self.channels[idx].ccr & 1) != 0 {
+                self.execute_channel(idx, ctx);
             }
         }
     }
@@ -186,6 +274,7 @@ impl MmioPeripheral for Stm32DmaV1 {
 struct DmaStream {
     cr: u32,
     ndtr: u32,
+    initial_ndtr: u32,
     par: u32,
     m0ar: u32,
     m1ar: u32,
@@ -233,31 +322,62 @@ impl Stm32DmaV2 {
         }
     }
 
-    fn start_stream(&mut self, idx: usize, ctx: &mut SimContext<'_>) {
+    fn execute_stream(&mut self, idx: usize, ctx: &mut SimContext<'_>) {
         let st = self.streams[idx];
         let count = st.ndtr as usize;
         if count == 0 {
             return;
         }
         let dir = (st.cr >> 6) & 0x3; // 0=P2M, 1=M2P, 2=M2M
-        let psize = match (st.cr >> 11) & 0x3 {
-            1 => 2,
-            2 => 4,
-            _ => 1,
+        let pinc = (st.cr & (1 << 9)) != 0;
+        let minc = (st.cr & (1 << 10)) != 0;
+        let pwidth = width_from_size_bits(st.cr >> 11);
+        let mwidth = width_from_size_bits(st.cr >> 13);
+
+        let (src, dst, src_inc, dst_inc, src_w, dst_w, bulk_ok) = match dir {
+            1 => (
+                u64::from(st.m0ar),
+                u64::from(st.par),
+                minc,
+                pinc,
+                mwidth,
+                pwidth,
+                false,
+            ),
+            2 => (
+                u64::from(st.par),
+                u64::from(st.m0ar),
+                pinc,
+                minc,
+                pwidth,
+                mwidth,
+                true,
+            ),
+            _ => (
+                u64::from(st.par),
+                u64::from(st.m0ar),
+                pinc,
+                minc,
+                pwidth,
+                mwidth,
+                false,
+            ),
         };
-        let total_bytes = count.saturating_mul(psize);
-        if dir == 2 {
-            let mut buf = vec![0u8; total_bytes];
-            if ctx.dma_read(u64::from(st.par), &mut buf).is_ok() {
-                let _ = ctx.dma_write(u64::from(st.m0ar), &buf);
-            }
-        }
+        run_dma_transfer(
+            ctx, src, dst, src_inc, dst_inc, src_w, dst_w, count, bulk_ok,
+        );
+
         let hclk = ctx.clock_hz(&self.clock_domain).max(1);
         let dur_ps = cycles_to_ps(count as u64, hclk).max(1);
         if (st.cr & (1 << 3)) != 0 {
             ctx.schedule_after((dur_ps / 2).max(1), TAG_CH_HT_BASE + idx as u32);
         }
         ctx.schedule_after(dur_ps, TAG_CH_TC_BASE + idx as u32);
+    }
+
+    fn start_stream(&mut self, idx: usize, ctx: &mut SimContext<'_>) {
+        self.streams[idx].initial_ndtr = self.streams[idx].ndtr;
+        self.execute_stream(idx, ctx);
     }
 }
 
@@ -316,8 +436,9 @@ impl MmioPeripheral for Stm32DmaV2 {
                         }
                     }
                     0x04 => {
-                        self.streams[idx].ndtr =
-                            merge_write(self.streams[idx].ndtr, offset, width, value) & 0xFFFF;
+                        let v = merge_write(self.streams[idx].ndtr, offset, width, value) & 0xFFFF;
+                        self.streams[idx].ndtr = v;
+                        self.streams[idx].initial_ndtr = v;
                     }
                     0x08 => {
                         self.streams[idx].par =
@@ -345,6 +466,9 @@ impl MmioPeripheral for Stm32DmaV2 {
     fn on_event(&mut self, tag: u32, ctx: &mut SimContext<'_>) {
         if (TAG_CH_HT_BASE..TAG_CH_HT_BASE + 8).contains(&tag) {
             let idx = (tag - TAG_CH_HT_BASE) as usize;
+            if (self.streams[idx].cr & 1) == 0 {
+                return;
+            }
             self.set_stream_flag(idx, 4); // HTIF
             if (self.streams[idx].cr & (1 << 3)) != 0
                 && let Some(irq) = self.irqs[idx]
@@ -353,13 +477,25 @@ impl MmioPeripheral for Stm32DmaV2 {
             }
         } else if (TAG_CH_TC_BASE..TAG_CH_TC_BASE + 8).contains(&tag) {
             let idx = (tag - TAG_CH_TC_BASE) as usize;
-            self.streams[idx].ndtr = 0;
-            self.streams[idx].cr &= !1;
+            let cr = self.streams[idx].cr;
+            if (cr & 1) == 0 {
+                return;
+            }
+            let circ = (cr & (1 << 8)) != 0;
             self.set_stream_flag(idx, 5); // TCIF
-            if (self.streams[idx].cr & (1 << 4)) != 0
+            if circ && self.streams[idx].initial_ndtr > 0 {
+                self.streams[idx].ndtr = self.streams[idx].initial_ndtr;
+            } else {
+                self.streams[idx].ndtr = 0;
+                self.streams[idx].cr &= !1;
+            }
+            if (cr & (1 << 4)) != 0
                 && let Some(irq) = self.irqs[idx]
             {
                 ctx.raise_irq(irq);
+            }
+            if circ && self.streams[idx].initial_ndtr > 0 && (self.streams[idx].cr & 1) != 0 {
+                self.execute_stream(idx, ctx);
             }
         }
     }
