@@ -23,40 +23,6 @@ impl ThemeMode {
     }
 }
 
-/// CPU execution backend selectable from the top bar or Settings page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CpuEngineChoice {
-    /// Pure-Rust interpreter (`rsemu-cpu-interp`, zero C dependencies, deterministic).
-    Interp,
-    /// QEMU TCG JIT backend (`rsemu-cpu-unicorn`, near-native speed).
-    #[default]
-    Unicorn,
-}
-
-impl CpuEngineChoice {
-    pub const fn toggle(self) -> Self {
-        match self {
-            Self::Interp => Self::Unicorn,
-            Self::Unicorn => Self::Interp,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Interp => "Interp",
-            Self::Unicorn => "Unicorn JIT",
-        }
-    }
-
-    pub const fn to_soc_engine(self) -> rsemu_soc::CpuEngine {
-        match self {
-            Self::Interp => rsemu_soc::CpuEngine::Interp,
-            Self::Unicorn => rsemu_soc::CpuEngine::Unicorn,
-        }
-    }
-}
-
 /// User-facing application settings persisted under `configs/ui_settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiSettings {
@@ -64,8 +30,6 @@ pub struct UiSettings {
     pub theme: ThemeMode,
     #[serde(default)]
     pub lang: Language,
-    #[serde(default)]
-    pub engine: CpuEngineChoice,
     #[serde(default)]
     pub left_collapsed: bool,
     #[serde(default)]
@@ -79,7 +43,6 @@ impl Default for UiSettings {
         Self {
             theme: ThemeMode::Dark,
             lang: Language::Zh,
-            engine: CpuEngineChoice::Unicorn,
             left_collapsed: false,
             right_collapsed: false,
             last_project: None,

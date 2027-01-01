@@ -5,7 +5,7 @@ use rune::{El, col, row};
 
 use crate::AppState;
 use crate::i18n::Language;
-use crate::settings::{CpuEngineChoice, ThemeMode};
+use crate::settings::ThemeMode;
 use crate::view::theme::{UiCtx, card, primary_btn, secondary_btn};
 
 pub fn settings_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
@@ -115,54 +115,6 @@ pub fn settings_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
             )),
     );
 
-    let engine_card = card(
-        p,
-        ctx.t("CPU 仿真引擎", "CPU ENGINE"),
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(if s.settings.engine == CpuEngineChoice::Unicorn {
-                primary_btn(
-                    "set-engine-unicorn",
-                    "Unicorn JIT",
-                    p,
-                    |s: &mut AppState| {
-                        s.set_engine(CpuEngineChoice::Unicorn);
-                    },
-                )
-            } else {
-                secondary_btn(
-                    "set-engine-unicorn",
-                    "Unicorn JIT",
-                    false,
-                    p,
-                    |s: &mut AppState| {
-                        s.set_engine(CpuEngineChoice::Unicorn);
-                    },
-                )
-            })
-            .child(if s.settings.engine == CpuEngineChoice::Interp {
-                primary_btn(
-                    "set-engine-interp",
-                    "Interp (Rust)",
-                    p,
-                    |s: &mut AppState| {
-                        s.set_engine(CpuEngineChoice::Interp);
-                    },
-                )
-            } else {
-                secondary_btn(
-                    "set-engine-interp",
-                    "Interp (Rust)",
-                    false,
-                    p,
-                    |s: &mut AppState| {
-                        s.set_engine(CpuEngineChoice::Interp);
-                    },
-                )
-            }),
-    );
-
     col()
         .w_full()
         .h_full()
@@ -170,6 +122,5 @@ pub fn settings_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
         .gap(10.0)
         .child(theme_card)
         .child(lang_card)
-        .child(engine_card)
         .child(layout_card)
 }

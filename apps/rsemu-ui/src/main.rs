@@ -30,7 +30,7 @@ use crate::catalog::{
 use crate::elf_info::find_symbol_addr;
 use crate::i18n::Language;
 use crate::project::{ProjectConfig, SavedBreakpoint};
-use crate::settings::{CpuEngineChoice, ThemeMode, UiSettings};
+use crate::settings::{ThemeMode, UiSettings};
 use crate::sim_host::{BoardPreset, OLED_HEIGHT, OLED_WIDTH, SimHost, SpeedMode, repo_root};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -65,6 +65,23 @@ pub enum RightTab {
     Regs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum ToastKind {
+    Success,
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastNotice {
+    pub kind: ToastKind,
+    pub title: String,
+    pub message: String,
+    pub until: Instant,
+}
+
 pub struct AppState {
     pub section: Section,
     pub board_subpage: BoardSubPage,
@@ -81,9 +98,7 @@ pub struct AppState {
     oled_rev: u64,
     pub tft_pixels: Pixels,
     tft_rev: u64,
-    pub status_banner: Option<String>,
-    pub banner_is_error: bool,
-    pub toast_until: Option<Instant>,
+    pub toast: Option<ToastNotice>,
 
     // Text inputs
     pub uart_input: TextEdit,
@@ -144,9 +159,7 @@ impl AppState {
             oled_rev: 0,
             tft_pixels: Pixels::new(),
             tft_rev: 0,
-            status_banner: None,
-            banner_is_error: false,
-            toast_until: None,
+            toast: None,
             uart_input: TextEdit::new(""),
             fw_path_input: TextEdit::new(""),
             soc_search_input: TextEdit::new(""),
@@ -236,15 +249,6 @@ impl AppState {
         }
     }
 
-    pub fn set_engine(&mut self, engine: CpuEngineChoice) {
-        if self.settings.engine == engine {
-            return;
-        }
-        self.settings.engine = engine;
-        self.persist_settings();
-        self.reload_current_with_engine();
-    }
-
     pub fn cycle_speed(&mut self) {
         self.speed = self.speed.cycle();
         if let Some(host) = &self.host {
@@ -260,26 +264,6 @@ impl AppState {
         let trace = self.should_trace_mmio();
         if let Some(host) = &mut self.host {
             host.set_mmio_trace(trace);
-        }
-    }
-
-    fn reload_current_with_engine(&mut self) {
-        self.pause_machine();
-        let Some(host) = &self.host else {
-            return;
-        };
-        let soc = host.soc_name.clone();
-        let fw = host.fw_path.clone();
-        let board = host.board.clone();
-        match SimHost::load_custom(&soc, &fw, board, self.settings.engine.to_soc_engine()) {
-            Ok(next) => {
-                self.install_host(next);
-                self.show_info(format!(
-                    "Switched CPU backend to {}",
-                    self.settings.engine.label()
-                ));
-            }
-            Err(err) => self.show_error(err),
         }
     }
 
@@ -323,7 +307,7 @@ impl AppState {
             host.stop_async();
             match host.reset() {
                 Ok(()) => {
-                    self.status_banner = None;
+                    self.dismiss_toast();
                     self.sync_caches();
                 }
                 Err(err) => self.show_error(err),
@@ -334,7 +318,7 @@ impl AppState {
     pub fn select_preset(&mut self, preset: BoardPreset) {
         self.pause_machine();
         self.project_name = format!("{}-demo", preset.soc_name());
-        match SimHost::load_preset(preset, self.settings.engine.to_soc_engine()) {
+        match SimHost::load_preset(preset) {
             Ok(host) => self.install_host(host),
             Err(err) => self.show_error(err),
         }
@@ -522,12 +506,7 @@ impl AppState {
                 };
                 self.pause_machine();
                 self.project_name = cfg.name.clone();
-                match SimHost::load_custom(
-                    &cfg.soc,
-                    &fw_path,
-                    cfg.clone(),
-                    self.settings.engine.to_soc_engine(),
-                ) {
+                match SimHost::load_custom(&cfg.soc, &fw_path, cfg.clone()) {
                     Ok(host) => {
                         self.install_host(host);
                         self.section = Section::Debug;
@@ -755,12 +734,7 @@ impl AppState {
             return false;
         };
         let fw = PathBuf::from(&proj.firmware_path);
-        let Ok(mut host) = SimHost::load_custom(
-            &proj.soc,
-            &fw,
-            proj.board,
-            self.settings.engine.to_soc_engine(),
-        ) else {
+        let Ok(mut host) = SimHost::load_custom(&proj.soc, &fw, proj.board) else {
             return false;
         };
         for bp in proj.breakpoints {
@@ -784,12 +758,7 @@ impl AppState {
             Ok(proj) => {
                 let fw = PathBuf::from(&proj.firmware_path);
                 self.pause_machine();
-                match SimHost::load_custom(
-                    &proj.soc,
-                    &fw,
-                    proj.board,
-                    self.settings.engine.to_soc_engine(),
-                ) {
+                match SimHost::load_custom(&proj.soc, &fw, proj.board) {
                     Ok(mut host) => {
                         for bp in proj.breakpoints {
                             host.toggle_breakpoint(bp.addr, bp.label);
@@ -828,7 +797,7 @@ impl AppState {
             ),
         };
         self.pause_machine();
-        match SimHost::load_custom(&soc, &path, board, self.settings.engine.to_soc_engine()) {
+        match SimHost::load_custom(&soc, &path, board) {
             Ok(next) => {
                 self.install_host(next);
                 self.show_info(format!("Loaded {}", path.display()));
@@ -973,8 +942,7 @@ impl AppState {
     fn install_host(&mut self, host: SimHost) {
         self.oled_rev = u64::MAX;
         self.tft_rev = u64::MAX;
-        self.status_banner = None;
-        self.banner_is_error = false;
+        self.dismiss_toast();
         self.mem_view_addr = host.mem_regions.first().map_or(0x0800_0000, |r| r.start);
         self.mem_addr_input = TextEdit::new(format!("0x{:08X}", self.mem_view_addr));
         self.fw_path_input = TextEdit::new(host.fw_path.to_string_lossy().into_owned());
@@ -1060,20 +1028,44 @@ impl AppState {
     }
 
     pub fn dismiss_toast(&mut self) {
-        self.status_banner = None;
-        self.toast_until = None;
+        self.toast = None;
+    }
+
+    pub fn show_toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        msg: impl Into<String>,
+    ) {
+        let ttl = match kind {
+            ToastKind::Error => Duration::from_millis(4500),
+            ToastKind::Warning => Duration::from_millis(3800),
+            ToastKind::Success | ToastKind::Info => Duration::from_millis(3200),
+        };
+        self.toast = Some(ToastNotice {
+            kind,
+            title: title.into(),
+            message: msg.into(),
+            until: Instant::now() + ttl,
+        });
     }
 
     fn show_info(&mut self, msg: impl Into<String>) {
-        self.status_banner = Some(msg.into());
-        self.banner_is_error = false;
-        self.toast_until = Some(Instant::now() + Duration::from_millis(3200));
+        let title = if self.settings.lang == Language::Zh {
+            "保存成功"
+        } else {
+            "Success"
+        };
+        self.show_toast(ToastKind::Success, title, msg);
     }
 
     fn show_error(&mut self, msg: impl Into<String>) {
-        self.status_banner = Some(msg.into());
-        self.banner_is_error = true;
-        self.toast_until = Some(Instant::now() + Duration::from_millis(4500));
+        let title = if self.settings.lang == Language::Zh {
+            "操作失败"
+        } else {
+            "Error"
+        };
+        self.show_toast(ToastKind::Error, title, msg);
     }
 }
 
@@ -1081,7 +1073,7 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
 
     // Auto-dismiss floating toast after its timer expires.
-    if let Some(deadline) = s.toast_until {
+    if let Some(deadline) = s.toast.as_ref().map(|t| t.until) {
         let now = Instant::now();
         if now >= deadline {
             s.dismiss_toast();
@@ -1183,9 +1175,7 @@ fn scene_easy_ui_c6(s: &mut AppState) {
         if fw_path.exists() {
             cfg.firmware = fw_path.to_string_lossy().into_owned();
             let soc = cfg.soc.clone();
-            if let Ok(mut host) =
-                SimHost::load_custom(&soc, &fw_path, cfg, s.settings.engine.to_soc_engine())
-            {
+            if let Ok(mut host) = SimHost::load_custom(&soc, &fw_path, cfg) {
                 host.step_virtual_ms(280);
                 s.project_name = "easy-ui-c6".to_string();
                 s.install_host(host);

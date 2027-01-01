@@ -450,7 +450,6 @@ impl Default for Telemetry {
 pub struct SimHost {
     pub soc_name: String,
     pub arch_tag: String,
-    pub engine: CpuEngine,
     pub is_riscv: bool,
     pub fw_path: PathBuf,
     pub board: BoardConfig,
@@ -491,21 +490,16 @@ impl Drop for SimHost {
 }
 
 impl SimHost {
-    /// Loads a built-in HAL preset using the selected CPU engine.
-    pub fn load_preset(preset: BoardPreset, engine: CpuEngine) -> Result<Self, String> {
+    /// Loads a built-in HAL preset using the pure-Rust `Interp` engine.
+    pub fn load_preset(preset: BoardPreset) -> Result<Self, String> {
         let fw_path = repo_root().join(preset.fw_rel_path());
         let board =
             BoardConfig::default_for(preset.soc_name(), preset.fw_rel_path(), preset.is_riscv());
-        Self::load_custom(preset.soc_name(), &fw_path, board, engine)
+        Self::load_custom(preset.soc_name(), &fw_path, board)
     }
 
     /// Loads any SoC from `configs/soc/` with a user-supplied `.elf`/`.bin` path and board config.
-    pub fn load_custom(
-        soc_name: &str,
-        fw_path: &Path,
-        board: BoardConfig,
-        engine: CpuEngine,
-    ) -> Result<Self, String> {
+    pub fn load_custom(soc_name: &str, fw_path: &Path, board: BoardConfig) -> Result<Self, String> {
         let root = repo_root();
         let soc_path = resolve_soc_path(&root, soc_name)?;
         let config = SocBuilder::load_config(&soc_path)?;
@@ -736,7 +730,7 @@ impl SimHost {
         }
 
         let (mut machine, handles) =
-            SocBuilder::build_with_engine(&config, svd_xml.as_deref(), devices, engine)?;
+            SocBuilder::build_with_engine(&config, svd_xml.as_deref(), devices, CpuEngine::Interp)?;
         machine.address_space_mut().enable_mmio_trace(true);
 
         let default_load = parse_u64_addr(&config.entry_addr)?;
@@ -765,7 +759,6 @@ impl SimHost {
         let mut host = Self {
             soc_name: soc_name.to_string(),
             arch_tag,
-            engine,
             is_riscv,
             fw_path: fw_path.to_path_buf(),
             board,

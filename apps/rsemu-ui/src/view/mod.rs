@@ -10,10 +10,10 @@ mod settings_view;
 mod soc_view;
 pub mod theme;
 
-use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text, text_input};
+use rune::{Align, Cursor, Cx, El, ScrollSpec, Side, Tx, col, el, row, spacer, text, text_input};
 
 use crate::components::render_board_canvas;
-use crate::{AppState, DebugTab, Section, icons};
+use crate::{AppState, DebugTab, Section, ToastKind, icons};
 use theme::{
     UiCtx, badge, card, format_count, format_time_us, icon_btn, mono, palette, primary_btn, sans,
     secondary_btn, section_title, small_btn, status_color,
@@ -64,7 +64,6 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
 
     let mut root = col()
         .key("rsemu-root")
-        .overlay_target("toast-layer")
         .w_full()
         .h_full()
         .fill(p.bg)
@@ -83,42 +82,67 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
         .child(toolbar(s, &ctx))
         .child(body);
 
-    if let Some(msg) = &s.status_banner {
-        let fg = if s.banner_is_error { p.red } else { p.accent };
-        let bg = if s.banner_is_error {
-            p.red_bg
-        } else {
-            p.elevated
+    // True Position::Absolute top-right card Toast (zero layout shift, auto-hides, click to dismiss).
+    if let Some(toast) = &s.toast {
+        let (accent, badge_bg) = match toast.kind {
+            ToastKind::Success => (p.green, p.green_bg),
+            ToastKind::Error => (p.red, p.red_bg),
+            ToastKind::Warning => (p.amber, p.amber_bg),
+            ToastKind::Info => (p.accent, p.accent_bg),
         };
-        let border = if s.banner_is_error {
-            p.red
-        } else {
-            p.border_active
-        };
-        let toast = row().w_full().pt(54.0).pr(16.0).justify_end().child(
-            row()
-                .key("floating-toast")
-                .max_w(420.0)
-                .px(12.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(8.0)
-                .cursor(Cursor::Pointer)
-                .fill(bg)
-                .hover_fill(p.hover)
-                .border(1.0, border)
-                .on_press(|s: &mut AppState| s.dismiss_toast())
-                .child(el().size(7.0, 7.0).radius(4.0).fill(fg))
-                .child(
-                    text(msg)
-                        .font(sans(11.5, 500.0))
-                        .color(p.text)
-                        .single_line(),
-                )
-                .child(text("×").font(mono(11.0, 700.0)).color(p.text_muted)),
-        );
-        root = root.portal("toast-layer", toast);
+        let card = row()
+            .key("floating-toast")
+            .w(300.0)
+            .radius(8.0)
+            .cursor(Cursor::Pointer)
+            .fill(p.panel)
+            .hover_fill(p.elevated)
+            .border(1.0, accent.alpha(0.55))
+            .on_press(|s: &mut AppState| s.dismiss_toast())
+            .child(el().w(4.0).h_full().radius(2.0).fill(accent))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(11.0)
+                    .py(9.0)
+                    .gap(4.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(
+                                row()
+                                    .center_y()
+                                    .gap(6.0)
+                                    .child(
+                                        row()
+                                            .size(16.0, 16.0)
+                                            .center()
+                                            .radius(8.0)
+                                            .fill(badge_bg)
+                                            .child(el().size(6.0, 6.0).radius(3.0).fill(accent)),
+                                    )
+                                    .child(
+                                        text(&toast.title)
+                                            .font(sans(12.0, 700.0))
+                                            .color(p.text)
+                                            .single_line(),
+                                    ),
+                            )
+                            .child(text("×").font(mono(12.0, 700.0)).color(p.text_muted)),
+                    )
+                    .child(
+                        text(&toast.message)
+                            .font(sans(11.0, 400.0))
+                            .color(p.text_dim),
+                    ),
+            )
+            .anchored("top-toolbar", Side::Bottom, Align::End, 10.0)
+            .anchored_margin(14.0);
+        root = root.child(card);
     }
 
     root
@@ -181,6 +205,7 @@ fn toolbar(s: &AppState, ctx: &UiCtx<'_>) -> El {
     );
 
     row()
+        .key("top-toolbar")
         .w_full()
         .h(46.0)
         .px(12.0)
@@ -209,13 +234,6 @@ fn toolbar(s: &AppState, ctx: &UiCtx<'_>) -> El {
                         .single_line(),
                 ),
         )
-        .child(secondary_btn(
-            "btn-engine",
-            s.settings.engine.label(),
-            false,
-            p,
-            |s: &mut AppState| s.set_engine(s.settings.engine.toggle()),
-        ))
         .child(secondary_btn(
             "btn-speed",
             s.speed.label(),
