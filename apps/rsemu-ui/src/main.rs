@@ -14,6 +14,7 @@ mod logic;
 mod project;
 mod settings;
 mod sim_host;
+mod sim_worker;
 mod view;
 
 use std::collections::HashSet;
@@ -29,7 +30,7 @@ use crate::catalog::{
 use crate::elf_info::find_symbol_addr;
 use crate::i18n::Language;
 use crate::project::{ProjectConfig, SavedBreakpoint};
-use crate::settings::{ThemeMode, UiSettings};
+use crate::settings::{CpuEngineChoice, ThemeMode, UiSettings};
 use crate::sim_host::{BoardPreset, OLED_HEIGHT, OLED_WIDTH, SimHost, SpeedMode, repo_root};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -216,9 +217,65 @@ impl AppState {
         self.persist_settings();
     }
 
+    pub fn set_right_tab(&mut self, tab: RightTab) {
+        self.right_tab = tab;
+        self.sync_mmio_trace();
+        if tab == RightTab::Svd && !self.running {
+            self.refresh_svd_value();
+        }
+    }
+
+    pub fn set_engine(&mut self, engine: CpuEngineChoice) {
+        if self.settings.engine == engine {
+            return;
+        }
+        self.settings.engine = engine;
+        self.persist_settings();
+        self.reload_current_with_engine();
+    }
+
+    pub fn cycle_speed(&mut self) {
+        self.speed = self.speed.cycle();
+        if let Some(host) = &self.host {
+            host.set_async_speed(self.speed);
+        }
+    }
+
+    pub fn should_trace_mmio(&self) -> bool {
+        !self.settings.right_collapsed && self.right_tab == RightTab::Svd
+    }
+
+    fn sync_mmio_trace(&mut self) {
+        let trace = self.should_trace_mmio();
+        if let Some(host) = &mut self.host {
+            host.set_mmio_trace(trace);
+        }
+    }
+
+    fn reload_current_with_engine(&mut self) {
+        self.pause_machine();
+        let Some(host) = &self.host else {
+            return;
+        };
+        let soc = host.soc_name.clone();
+        let fw = host.fw_path.clone();
+        let board = host.board.clone();
+        match SimHost::load_custom(&soc, &fw, board, self.settings.engine.to_soc_engine()) {
+            Ok(next) => {
+                self.install_host(next);
+                self.show_info(format!(
+                    "Switched CPU backend to {}",
+                    self.settings.engine.label()
+                ));
+            }
+            Err(err) => self.show_error(err),
+        }
+    }
+
     pub fn toggle_right_sidebar(&mut self) {
         self.settings.right_collapsed = !self.settings.right_collapsed;
         self.persist_settings();
+        self.sync_mmio_trace();
     }
 
     fn persist_settings(&self) {
@@ -227,16 +284,32 @@ impl AppState {
             .save(&repo_root().join("configs/ui_settings.json"));
     }
 
+    pub fn start_machine(&mut self, tx: &mut Tx) {
+        if self.running {
+            return;
+        }
+        let trace = self.should_trace_mmio();
+        let speed = self.speed;
+        if let Some(host) = &mut self.host {
+            host.start_async(speed, trace);
+            self.running = true;
+            tx.wake_after(FRAME_INTERVAL);
+        }
+    }
+
     pub fn pause_machine(&mut self) {
         self.running = false;
         if let Some(host) = &mut self.host {
+            host.stop_async();
             host.telemetry.stop_label = "PAUSED".to_string();
         }
+        self.sync_caches();
     }
 
     pub fn stop_and_reset(&mut self) {
         self.running = false;
         if let Some(host) = &mut self.host {
+            host.stop_async();
             match host.reset() {
                 Ok(()) => {
                     self.status_banner = None;
@@ -248,9 +321,9 @@ impl AppState {
     }
 
     pub fn select_preset(&mut self, preset: BoardPreset) {
-        self.running = false;
+        self.pause_machine();
         self.project_name = format!("{}-demo", preset.soc_name());
-        match SimHost::load_preset(preset) {
+        match SimHost::load_preset(preset, self.settings.engine.to_soc_engine()) {
             Ok(host) => self.install_host(host),
             Err(err) => self.show_error(err),
         }
@@ -436,9 +509,14 @@ impl AppState {
                     let p = PathBuf::from(&cfg.firmware);
                     if p.is_absolute() { p } else { root.join(p) }
                 };
-                self.running = false;
+                self.pause_machine();
                 self.project_name = cfg.name.clone();
-                match SimHost::load_custom(&cfg.soc, &fw_path, cfg.clone()) {
+                match SimHost::load_custom(
+                    &cfg.soc,
+                    &fw_path,
+                    cfg.clone(),
+                    self.settings.engine.to_soc_engine(),
+                ) {
                     Ok(host) => {
                         self.install_host(host);
                         self.section = Section::Debug;
@@ -666,7 +744,13 @@ impl AppState {
         match ProjectConfig::load(&path) {
             Ok(proj) => {
                 let fw = PathBuf::from(&proj.firmware_path);
-                match SimHost::load_custom(&proj.soc, &fw, proj.board) {
+                self.pause_machine();
+                match SimHost::load_custom(
+                    &proj.soc,
+                    &fw,
+                    proj.board,
+                    self.settings.engine.to_soc_engine(),
+                ) {
                     Ok(mut host) => {
                         for bp in proj.breakpoints {
                             host.toggle_breakpoint(bp.addr, bp.label);
@@ -704,8 +788,8 @@ impl AppState {
                 BoardConfig::default_for("stm32f407", &path.to_string_lossy(), false),
             ),
         };
-        self.running = false;
-        match SimHost::load_custom(&soc, &path, board) {
+        self.pause_machine();
+        match SimHost::load_custom(&soc, &path, board, self.settings.engine.to_soc_engine()) {
             Ok(next) => {
                 self.install_host(next);
                 self.show_info(format!("Loaded {}", path.display()));
@@ -717,6 +801,7 @@ impl AppState {
     // ── Runtime interaction ─────────────────────────────────────────────────
 
     pub fn step_once(&mut self, insns: u64) {
+        self.pause_machine();
         if let Some(host) = &mut self.host {
             let _ = host.step_batch(insns);
             self.sync_caches();
@@ -724,8 +809,9 @@ impl AppState {
     }
 
     pub fn run_demo(&mut self) {
-        self.running = false;
+        self.pause_machine();
         if let Some(host) = &mut self.host {
+            host.set_mmio_trace(true);
             host.run_demo_to_pass();
             self.sync_caches();
         }
@@ -879,6 +965,18 @@ impl AppState {
     }
 
     fn sync_caches(&mut self) {
+        self.sync_display_pixels();
+        if !self.running {
+            if self.should_trace_mmio() {
+                self.refresh_svd_value();
+            }
+            if self.debug_tab == DebugTab::Debugger {
+                self.refresh_hexdump();
+            }
+        }
+    }
+
+    fn sync_display_pixels(&mut self) {
         if let Some(host) = &self.host {
             if host.telemetry.oled_rev != self.oled_rev {
                 self.oled_rev = host.telemetry.oled_rev;
@@ -894,8 +992,6 @@ impl AppState {
                 );
             }
         }
-        self.refresh_svd_value();
-        self.refresh_hexdump();
     }
 
     fn refresh_svd_value(&mut self) {
@@ -943,12 +1039,13 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
         s.running = false;
         return false;
     };
-    let keep = host.step_batch(s.speed.batch_insns());
-    s.sync_caches();
+    let keep = host.poll_async();
+    s.sync_display_pixels();
     if keep {
         tx.wake_after(FRAME_INTERVAL);
     } else {
         s.running = false;
+        s.sync_caches();
     }
     true
 }
@@ -1024,7 +1121,9 @@ fn scene_easy_ui_c6(s: &mut AppState) {
         if fw_path.exists() {
             cfg.firmware = fw_path.to_string_lossy().into_owned();
             let soc = cfg.soc.clone();
-            if let Ok(mut host) = SimHost::load_custom(&soc, &fw_path, cfg) {
+            if let Ok(mut host) =
+                SimHost::load_custom(&soc, &fw_path, cfg, s.settings.engine.to_soc_engine())
+            {
                 host.step_virtual_ms(280);
                 s.project_name = "easy-ui-c6".to_string();
                 s.install_host(host);

@@ -134,12 +134,7 @@ fn toolbar(s: &AppState, ctx: &UiCtx<'_>) -> El {
         icons::play(15.0, p.green),
         if s.running { p.green_bg } else { p.control },
         p,
-        |s: &mut AppState, tx: &mut Tx| {
-            if s.host.is_some() {
-                s.running = true;
-                tx.wake_after(std::time::Duration::from_millis(16));
-            }
-        },
+        |s: &mut AppState, tx: &mut Tx| s.start_machine(tx),
     );
 
     let pause_btn = icon_btn(
@@ -206,13 +201,18 @@ fn toolbar(s: &AppState, ctx: &UiCtx<'_>) -> El {
                 ),
         )
         .child(secondary_btn(
+            "btn-engine",
+            s.settings.engine.label(),
+            false,
+            p,
+            |s: &mut AppState| s.set_engine(s.settings.engine.toggle()),
+        ))
+        .child(secondary_btn(
             "btn-speed",
             s.speed.label(),
             false,
             p,
-            |s: &mut AppState| {
-                s.speed = s.speed.cycle();
-            },
+            |s: &mut AppState| s.cycle_speed(),
         ))
         .child(play_btn)
         .child(pause_btn)

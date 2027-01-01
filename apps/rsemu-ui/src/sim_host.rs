@@ -24,6 +24,7 @@ use crate::elf_info::{
     DisasmLine, ElfSymbol, disassemble_window, load_elf_symbols, resolve_symbol,
 };
 use crate::logic::LogicAnalyzer;
+use crate::sim_worker::{SimWorker, TimedGpioPulse, WorkerCmd};
 
 pub const OLED_WIDTH: u32 = 128;
 pub const OLED_HEIGHT: u32 = 64;
@@ -438,6 +439,7 @@ impl Default for Telemetry {
 pub struct SimHost {
     pub soc_name: String,
     pub arch_tag: String,
+    pub engine: CpuEngine,
     pub is_riscv: bool,
     pub fw_path: PathBuf,
     pub board: BoardConfig,
@@ -447,8 +449,10 @@ pub struct SimHost {
     pub breakpoints: Vec<Breakpoint>,
     pub logic: LogicAnalyzer,
     pub bus_packets: Arc<Mutex<VecDeque<BusPacket>>>,
-    machine: SimMachine,
-    handles: BoardHandles,
+    machine: Option<SimMachine>,
+    handles: Arc<BoardHandles>,
+    worker: Option<SimWorker>,
+    worker_rev: u64,
     uart_tx: Arc<Mutex<Vec<u8>>>,
     uart_rx: Arc<Mutex<VecDeque<u8>>>,
     spi_tx: Arc<Mutex<Vec<u8>>>,
@@ -467,17 +471,28 @@ pub struct SimHost {
     pub telemetry: Telemetry,
 }
 
+impl Drop for SimHost {
+    fn drop(&mut self) {
+        self.stop_async();
+    }
+}
+
 impl SimHost {
-    /// Loads a built-in HAL preset.
-    pub fn load_preset(preset: BoardPreset) -> Result<Self, String> {
+    /// Loads a built-in HAL preset using the selected CPU engine.
+    pub fn load_preset(preset: BoardPreset, engine: CpuEngine) -> Result<Self, String> {
         let fw_path = repo_root().join(preset.fw_rel_path());
         let board =
             BoardConfig::default_for(preset.soc_name(), preset.fw_rel_path(), preset.is_riscv());
-        Self::load_custom(preset.soc_name(), &fw_path, board)
+        Self::load_custom(preset.soc_name(), &fw_path, board, engine)
     }
 
     /// Loads any SoC from `configs/soc/` with a user-supplied `.elf`/`.bin` path and board config.
-    pub fn load_custom(soc_name: &str, fw_path: &Path, board: BoardConfig) -> Result<Self, String> {
+    pub fn load_custom(
+        soc_name: &str,
+        fw_path: &Path,
+        board: BoardConfig,
+        engine: CpuEngine,
+    ) -> Result<Self, String> {
         let root = repo_root();
         let soc_path = resolve_soc_path(&root, soc_name)?;
         let config = SocBuilder::load_config(&soc_path)?;
@@ -685,7 +700,7 @@ impl SimHost {
         ));
 
         let (mut machine, handles) =
-            SocBuilder::build_with_engine(&config, svd_xml.as_deref(), devices, CpuEngine::Interp)?;
+            SocBuilder::build_with_engine(&config, svd_xml.as_deref(), devices, engine)?;
         machine.address_space_mut().enable_mmio_trace(true);
 
         let default_load = parse_u64_addr(&config.entry_addr)?;
@@ -714,6 +729,7 @@ impl SimHost {
         let mut host = Self {
             soc_name: soc_name.to_string(),
             arch_tag,
+            engine,
             is_riscv,
             fw_path: fw_path.to_path_buf(),
             board,
@@ -723,8 +739,10 @@ impl SimHost {
             breakpoints: Vec::new(),
             logic: LogicAnalyzer::new(),
             bus_packets,
-            machine,
-            handles,
+            machine: Some(machine),
+            handles: Arc::new(handles),
+            worker: None,
+            worker_rev: 0,
             uart_tx,
             uart_rx,
             spi_tx,
@@ -748,14 +766,108 @@ impl SimHost {
             },
         };
         host.init_input_pins();
-        host.machine.reset()?;
+        if let Some(m) = host.machine.as_mut() {
+            m.reset()?;
+        }
         host.refresh_telemetry("READY", None);
         host.sample_logic(None);
         Ok(host)
     }
 
+    /// Starts continuous non-blocking emulation on a dedicated background worker thread.
+    pub fn start_async(&mut self, speed: SpeedMode, mmio_trace: bool) {
+        if self.worker.is_some() {
+            return;
+        }
+        let Some(machine) = self.machine.take() else {
+            return;
+        };
+        let bps: Vec<u32> = self
+            .breakpoints
+            .iter()
+            .filter(|b| b.enabled)
+            .map(|b| b.addr)
+            .collect();
+        self.worker_rev = 0;
+        self.telemetry.stop_label = "RUNNING".to_string();
+        self.worker = Some(SimWorker::spawn(
+            machine,
+            Arc::clone(&self.handles),
+            self.is_riscv,
+            bps,
+            speed,
+            mmio_trace,
+        ));
+    }
+
+    /// Stops the background worker thread and reclaims `SimMachine` cleanly.
+    pub fn stop_async(&mut self) {
+        if let Some(worker) = self.worker.take()
+            && let Some(machine) = worker.stop()
+        {
+            self.machine = Some(machine);
+            let label = if self.telemetry.stop_label == "RUNNING" {
+                "PAUSED".to_string()
+            } else {
+                self.telemetry.stop_label.clone()
+            };
+            self.refresh_telemetry(&label, self.telemetry.fault.clone());
+        }
+    }
+
+    /// Updates pacing speed on the active background worker (0 ms, non-blocking).
+    pub fn set_async_speed(&self, speed: SpeedMode) {
+        if let Some(w) = &self.worker {
+            w.send(WorkerCmd::SetSpeed(speed));
+        }
+    }
+
+    /// Toggles MMIO heatmap tracing (enabled only when the SVD sidebar is visible).
+    pub fn set_mmio_trace(&mut self, enabled: bool) {
+        if let Some(w) = &self.worker {
+            w.send(WorkerCmd::SetMmioTrace(enabled));
+        } else if let Some(m) = self.machine.as_mut() {
+            m.address_space_mut().enable_mmio_trace(enabled);
+        }
+    }
+
+    /// Polls the latest snapshot from the background worker without blocking the UI thread.
+    /// Returns `false` if the worker halted (breakpoint/fault/halt).
+    pub fn poll_async(&mut self) -> bool {
+        let Some(snap) = self.worker.as_ref().and_then(SimWorker::latest_snapshot) else {
+            return false;
+        };
+        if snap.rev != self.worker_rev {
+            self.worker_rev = snap.rev;
+            self.telemetry.pc = snap.pc;
+            self.telemetry.sp = snap.sp;
+            self.telemetry.active_symbol = resolve_symbol(&self.symbols, snap.pc);
+            self.telemetry.total_insns = snap.total_insns;
+            self.telemetry.virtual_time_us = snap.virtual_time_us;
+            self.telemetry.cpu_hz = snap.cpu_hz;
+            self.telemetry.stop_label = snap.stop_label.clone();
+            self.telemetry.core_regs = self.build_core_regs_from_values(&snap.reg_values);
+            if let Some(msg) = snap.fault_msg {
+                self.telemetry.fault = Some(FaultDiagnostic {
+                    message: msg,
+                    pc: snap.pc,
+                    sp: snap.sp,
+                    symbol: resolve_symbol(&self.symbols, snap.pc),
+                    hint: "CPU halted on background worker".to_string(),
+                });
+            }
+            self.refresh_device_telemetry();
+        }
+        if snap.halted {
+            self.stop_async();
+            return false;
+        }
+        true
+    }
+
     /// Resets the machine, clears captured logs, and re-seeds `"OK"` into UART RX.
     pub fn reset(&mut self) -> Result<(), String> {
+        self.stop_async();
         if let Ok(mut tx) = self.uart_tx.lock() {
             tx.clear();
         }
@@ -794,7 +906,9 @@ impl SimHost {
         self.logic.clear();
         self.prev_regs.clear();
         self.init_input_pins();
-        self.machine.reset()?;
+        if let Some(m) = self.machine.as_mut() {
+            m.reset()?;
+        }
         self.telemetry.oled_rgba = blank_oled_rgba();
         self.telemetry.oled_rev = self.telemetry.oled_rev.wrapping_add(1);
         self.telemetry.tft_rgba =
@@ -887,8 +1001,9 @@ impl SimHost {
         }
     }
 
-    /// Injects one KY-040 quadrature detent (`delta > 0` CW, `delta < 0` CCW) and advances the MCU
-    /// across the falling CLK edge so polling firmware immediately observes the rotation.
+    /// Injects one KY-040 quadrature detent (`delta > 0` CW, `delta < 0` CCW).
+    /// When the background worker is running, schedules non-blocking virtual-time pulses (0 ms UI latency);
+    /// when paused, advances synchronously across the falling CLK edge.
     pub fn rotate_encoder(&mut self, id: u32, delta: i32) {
         let Some(b) = self.board.peripherals.iter().find(|p| p.id == id).cloned() else {
             return;
@@ -898,6 +1013,48 @@ impl SimHost {
         };
         *self.encoder_pos.entry(id).or_insert(0) += delta;
         let dt_level = delta > 0;
+        if let Some(worker) = &self.worker {
+            if let (Some(clk_idx), Some(dt_idx)) = (
+                PeripheralBinding::pin_index(clk),
+                PeripheralBinding::pin_index(dt),
+            ) {
+                let clk_port = PeripheralBinding::gpio_port(clk).to_string();
+                let dt_port = PeripheralBinding::gpio_port(dt).to_string();
+                worker.send(WorkerCmd::EnqueuePulses(vec![
+                    TimedGpioPulse {
+                        delay_ms: 0,
+                        port: clk_port.clone(),
+                        pin: clk_idx,
+                        high: true,
+                    },
+                    TimedGpioPulse {
+                        delay_ms: 0,
+                        port: dt_port.clone(),
+                        pin: dt_idx,
+                        high: dt_level,
+                    },
+                    TimedGpioPulse {
+                        delay_ms: 12,
+                        port: clk_port.clone(),
+                        pin: clk_idx,
+                        high: false,
+                    },
+                    TimedGpioPulse {
+                        delay_ms: 15,
+                        port: clk_port,
+                        pin: clk_idx,
+                        high: true,
+                    },
+                    TimedGpioPulse {
+                        delay_ms: 0,
+                        port: dt_port,
+                        pin: dt_idx,
+                        high: true,
+                    },
+                ]));
+            }
+            return;
+        }
         self.drive_gpio_pin(clk, true);
         self.drive_gpio_pin(dt, dt_level);
         self.step_virtual_ms(12);
@@ -910,6 +1067,7 @@ impl SimHost {
     }
 
     /// Injects a short press pulse on a KY-040 encoder's push switch (`SW`, active-low).
+    /// Non-blocking when the background worker is running.
     pub fn press_encoder_sw(&mut self, id: u32) {
         let Some(b) = self.board.peripherals.iter().find(|p| p.id == id).cloned() else {
             return;
@@ -917,6 +1075,32 @@ impl SimHost {
         let Some(sw) = b.tertiary_pin.as_deref() else {
             return;
         };
+        if let Some(worker) = &self.worker {
+            if let Some(sw_idx) = PeripheralBinding::pin_index(sw) {
+                let sw_port = PeripheralBinding::gpio_port(sw).to_string();
+                worker.send(WorkerCmd::EnqueuePulses(vec![
+                    TimedGpioPulse {
+                        delay_ms: 0,
+                        port: sw_port.clone(),
+                        pin: sw_idx,
+                        high: true,
+                    },
+                    TimedGpioPulse {
+                        delay_ms: 12,
+                        port: sw_port.clone(),
+                        pin: sw_idx,
+                        high: false,
+                    },
+                    TimedGpioPulse {
+                        delay_ms: 18,
+                        port: sw_port,
+                        pin: sw_idx,
+                        high: true,
+                    },
+                ]));
+            }
+            return;
+        }
         self.drive_gpio_pin(sw, true);
         self.step_virtual_ms(12);
         self.drive_gpio_pin(sw, false);
@@ -928,12 +1112,16 @@ impl SimHost {
 
     /// Advances the emulator until at least `ms` of virtual time have elapsed (bounded for safety).
     pub fn step_virtual_ms(&mut self, ms: u64) {
-        let target_ps = self
-            .machine
-            .now_ps()
-            .saturating_add(ms.saturating_mul(1_000_000_000));
+        let Some(start_ps) = self.machine.as_ref().map(SimMachine::now_ps) else {
+            return;
+        };
+        let target_ps = start_ps.saturating_add(ms.saturating_mul(1_000_000_000));
         for _ in 0..200 {
-            if self.machine.now_ps() >= target_ps {
+            if self
+                .machine
+                .as_ref()
+                .is_none_or(|m| m.now_ps() >= target_ps)
+            {
                 break;
             }
             if !self.step_batch(500_000) {
@@ -1005,6 +1193,10 @@ impl SimHost {
 
     /// Advances the emulator by up to `max_insns`, honoring breakpoints and recording telemetry.
     pub fn step_batch(&mut self, max_insns: u64) -> bool {
+        self.stop_async();
+        let Some(machine) = self.machine.as_mut() else {
+            return false;
+        };
         let chunk = if self.breakpoints.iter().any(|b| b.enabled) {
             max_insns.min(1_000)
         } else {
@@ -1017,10 +1209,10 @@ impl SimHost {
 
         while executed < max_insns {
             let step = chunk.min(max_insns - executed);
-            match self.machine.run_insns_with_reason(step) {
+            match machine.run_insns_with_reason(step) {
                 Ok((insns, reason)) => {
                     executed = executed.saturating_add(insns.max(1));
-                    let pc = (self.machine.pc() as u32) & !1;
+                    let pc = (machine.pc() as u32) & !1;
                     if self.breakpoints.iter().any(|b| b.enabled && b.addr == pc) {
                         last_label = "BREAKPOINT";
                         keep_running = false;
@@ -1042,7 +1234,7 @@ impl SimHost {
                             fault = Some(FaultDiagnostic {
                                 message: err,
                                 pc,
-                                sp: self.machine.sp() as u32,
+                                sp: machine.sp() as u32,
                                 symbol: sym,
                                 hint: "Check unmapped MMIO access, stack overflow, or invalid jump target.".to_string(),
                             });
@@ -1056,11 +1248,11 @@ impl SimHost {
                     }
                 }
                 Err(err) => {
-                    let pc = self.machine.pc() as u32;
+                    let pc = machine.pc() as u32;
                     fault = Some(FaultDiagnostic {
                         message: err,
                         pc,
-                        sp: self.machine.sp() as u32,
+                        sp: machine.sp() as u32,
                         symbol: resolve_symbol(&self.symbols, pc),
                         hint: "CPU backend returned an error during execution.".to_string(),
                     });
@@ -1097,12 +1289,15 @@ impl SimHost {
 
     /// Reads a live 32-bit MMIO register value (used by the SVD Register Browser).
     pub fn read_mmio_u32(&mut self, addr: u64) -> Option<u32> {
-        self.machine.read_mmio(addr, AccessWidth::Word).ok()
+        self.machine
+            .as_mut()?
+            .read_mmio(addr, AccessWidth::Word)
+            .ok()
     }
 
     /// Returns recorded MMIO access info for a single SVD register address.
     pub fn mmio_access(&self, addr: u64) -> Option<MmioAccessEntry> {
-        self.machine.address_space().mmio_access(addr)
+        self.machine.as_ref()?.address_space().mmio_access(addr)
     }
 
     /// Returns live MMIO heat status for a single SVD register address.
@@ -1121,8 +1316,10 @@ impl SimHost {
 
     /// Returns live MMIO heat status across an entire peripheral's `[base, base + 0x400)` range.
     pub fn mmio_periph_heat(&self, base: u64, span: u64) -> (MmioHeat, u64) {
-        match self
-            .machine
+        let Some(machine) = self.machine.as_ref() else {
+            return (MmioHeat::Idle, 0);
+        };
+        match machine
             .address_space()
             .mmio_range_summary(base, base.saturating_add(span.max(0x400)))
         {
@@ -1138,23 +1335,24 @@ impl SimHost {
         }
         let cur = self.read_mmio_u32(addr).unwrap_or(0);
         let next = cur ^ (1u32 << bit);
-        let _ = self.machine.write_mmio(addr, AccessWidth::Word, next);
+        if let Some(m) = self.machine.as_mut() {
+            let _ = m.write_mmio(addr, AccessWidth::Word, next);
+        }
         self.refresh_telemetry(&self.telemetry.stop_label.clone(), None);
         self.sample_logic(None);
     }
 
     /// Reads bytes from RAM/Flash (or falls back to word MMIO reads) and formats a Hexdump.
     pub fn read_hexdump(&mut self, start_addr: u32, len: usize) -> String {
+        let Some(machine) = self.machine.as_mut() else {
+            return String::new();
+        };
         let len = len.clamp(16, 256);
         let mut buf = vec![0u8; len];
-        let mem_ok = self
-            .machine
-            .read_mem(u64::from(start_addr), &mut buf)
-            .is_ok();
+        let mem_ok = machine.read_mem(u64::from(start_addr), &mut buf).is_ok();
         if !mem_ok {
             for off in (0..len).step_by(4) {
-                let word = self
-                    .machine
+                let word = machine
                     .read_mmio(
                         u64::from(start_addr.wrapping_add(off as u32)),
                         AccessWidth::Word,
@@ -1194,10 +1392,13 @@ impl SimHost {
 
     /// Disassembles instructions starting around the current `PC`.
     pub fn disassembly(&self, max_lines: usize) -> Vec<DisasmLine> {
-        let pc = (self.machine.pc() as u32) & !1;
+        let Some(machine) = self.machine.as_ref() else {
+            return Vec::new();
+        };
+        let pc = (machine.pc() as u32) & !1;
         let base = pc.saturating_sub(8);
         let mut buf = vec![0u8; 64];
-        if self.machine.read_mem(u64::from(base), &mut buf).is_err() {
+        if machine.read_mem(u64::from(base), &mut buf).is_err() {
             return Vec::new();
         }
         disassemble_window(base, &buf, self.is_riscv, &self.symbols, max_lines)
@@ -1271,19 +1472,28 @@ impl SimHost {
     }
 
     fn refresh_telemetry(&mut self, stop_label: &str, fault: Option<FaultDiagnostic>) {
-        let pc = self.machine.pc() as u32;
-        let sp = self.machine.sp() as u32;
-        let core_regs = self.read_core_regs(pc, sp);
+        if let Some(machine) = self.machine.as_ref() {
+            let pc = machine.pc() as u32;
+            let sp = machine.sp() as u32;
+            let total_insns = machine.total_insns();
+            let virtual_time_us = machine.now_ps() / 1_000_000;
+            let cpu_hz = machine.clocks().hz("cpu");
+            let core_regs = self.read_core_regs(pc, sp);
 
-        self.telemetry.pc = pc;
-        self.telemetry.sp = sp;
-        self.telemetry.active_symbol = resolve_symbol(&self.symbols, pc);
-        self.telemetry.core_regs = core_regs;
-        self.telemetry.total_insns = self.machine.total_insns();
-        self.telemetry.virtual_time_us = self.machine.now_ps() / 1_000_000;
-        self.telemetry.cpu_hz = self.machine.clocks().hz("cpu");
+            self.telemetry.pc = pc;
+            self.telemetry.sp = sp;
+            self.telemetry.active_symbol = resolve_symbol(&self.symbols, pc);
+            self.telemetry.core_regs = core_regs;
+            self.telemetry.total_insns = total_insns;
+            self.telemetry.virtual_time_us = virtual_time_us;
+            self.telemetry.cpu_hz = cpu_hz;
+        }
         self.telemetry.stop_label = stop_label.to_string();
         self.telemetry.fault = fault;
+        self.refresh_device_telemetry();
+    }
+
+    fn refresh_device_telemetry(&mut self) {
         self.telemetry.led_on = self.led_on.lock().map(|v| *v).unwrap_or(false);
         self.telemetry.uart_text = self
             .uart_tx
@@ -1401,24 +1611,43 @@ impl SimHost {
         };
 
         let mut next_vals = Vec::with_capacity(specs.len());
-        let mut entries = Vec::with_capacity(specs.len());
-        for (i, &(name, idx)) in specs.iter().enumerate() {
+        let machine = self.machine.as_ref();
+        for &(_, idx) in specs {
             let val = if idx == u32::MAX {
                 pc
             } else if (!self.is_riscv && idx == 13) || (self.is_riscv && idx == 2) {
                 sp
             } else {
-                self.machine.read_reg(idx).unwrap_or(0) as u32
+                machine.and_then(|m| m.read_reg(idx).ok()).unwrap_or(0) as u32
             };
-            let changed = self.prev_regs.get(i).is_some_and(|&old| old != val);
             next_vals.push(val);
+        }
+        self.build_core_regs_from_values(&next_vals)
+    }
+
+    fn build_core_regs_from_values(&mut self, vals: &[u32]) -> Vec<RegEntry> {
+        let names: &[&'static str] = if self.is_riscv {
+            &[
+                "pc", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3",
+                "a4", "a5", "a6", "a7",
+            ]
+        } else {
+            &[
+                "PC", "SP", "LR", "R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9",
+                "R10", "R11", "R12",
+            ]
+        };
+        let mut entries = Vec::with_capacity(names.len());
+        for (i, &name) in names.iter().enumerate() {
+            let val = vals.get(i).copied().unwrap_or(0);
+            let changed = self.prev_regs.get(i).is_some_and(|&old| old != val);
             entries.push(RegEntry {
                 name,
                 value: val,
                 changed,
             });
         }
-        self.prev_regs = next_vals;
+        self.prev_regs = vals.to_vec();
         entries
     }
 }

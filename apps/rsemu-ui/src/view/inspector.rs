@@ -46,7 +46,7 @@ pub fn right_sidebar(s: &AppState, ctx: &UiCtx<'_>) -> El {
             s.right_tab == RightTab::Svd,
             false,
             p,
-            |s: &mut AppState| s.right_tab = RightTab::Svd,
+            |s: &mut AppState| s.set_right_tab(RightTab::Svd),
         ))
         .child(small_btn(
             "right-tab-regs",
@@ -54,7 +54,7 @@ pub fn right_sidebar(s: &AppState, ctx: &UiCtx<'_>) -> El {
             s.right_tab == RightTab::Regs,
             false,
             p,
-            |s: &mut AppState| s.right_tab = RightTab::Regs,
+            |s: &mut AppState| s.set_right_tab(RightTab::Regs),
         ))
         .child(spacer())
         .child(

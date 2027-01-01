@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 rsemu-core.workspace = true
-rsemu-soc = { workspace = true, default-features = false }
+rsemu-soc.workspace = true
 rsemu-svd.workspace = true
 rsemu-peripherals = { workspace = true, default-features = false }
 serde.workspace = true
