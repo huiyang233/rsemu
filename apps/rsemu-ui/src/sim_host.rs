@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use rsemu_core::{
     AccessWidth, FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, MmioAccessEntry, SimMachine,
-    SpiSlave, StopReason, UartDevice,
+    SpiSlave, StopReason, UartDevice, WifiMedium, WifiRxFrame,
 };
+use rsemu_net::{VirtualWifiMedium, WifiConfig};
 use rsemu_peripherals::ssd1306::Ssd1306I2c;
 use rsemu_peripherals::{PinMapping, SharedDevice, St7789};
 use rsemu_soc::schema::parse_u64_addr;
@@ -24,6 +25,7 @@ use crate::elf_info::{
     DisasmLine, ElfSymbol, disassemble_window, load_elf_symbols, resolve_symbol,
 };
 use crate::logic::LogicAnalyzer;
+use crate::settings::EnvironmentSettings;
 use crate::sim_worker::{SimWorker, TimedGpioPulse, WorkerCmd};
 
 pub const OLED_WIDTH: u32 = 128;
@@ -69,6 +71,15 @@ impl SpeedMode {
     }
 }
 
+/// Target CPU architecture family active inside `SimHost`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArchKind {
+    #[default]
+    ArmM,
+    Riscv32,
+    Xtensa,
+}
+
 /// Built-in target presets wired to the official Rust HAL firmware suites in `firmware-tests/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardPreset {
@@ -76,16 +87,20 @@ pub enum BoardPreset {
     Stm32f1,
     Stm32g4,
     Esp32c3,
+    Esp32c3Wifi,
     Esp32c6,
+    Esp32s3,
 }
 
 impl BoardPreset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Stm32f4,
         Self::Stm32f1,
         Self::Stm32g4,
         Self::Esp32c3,
+        Self::Esp32c3Wifi,
         Self::Esp32c6,
+        Self::Esp32s3,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -94,7 +109,9 @@ impl BoardPreset {
             Self::Stm32f1 => "STM32F103",
             Self::Stm32g4 => "STM32G431",
             Self::Esp32c3 => "ESP32-C3",
+            Self::Esp32c3Wifi => "ESP32-C3 Wi-Fi",
             Self::Esp32c6 => "ESP32-C6",
+            Self::Esp32s3 => "ESP32-S3",
         }
     }
 
@@ -102,8 +119,9 @@ impl BoardPreset {
         match self {
             Self::Stm32f4 | Self::Stm32g4 => "Cortex-M4",
             Self::Stm32f1 => "Cortex-M3",
-            Self::Esp32c3 => "RV32IMC",
+            Self::Esp32c3 | Self::Esp32c3Wifi => "RV32IMC",
             Self::Esp32c6 => "RV32IMAC",
+            Self::Esp32s3 => "Xtensa LX7×2",
         }
     }
 
@@ -112,8 +130,9 @@ impl BoardPreset {
             Self::Stm32f4 => "stm32f407",
             Self::Stm32f1 => "stm32f103",
             Self::Stm32g4 => "stm32g431cb",
-            Self::Esp32c3 => "esp32c3",
+            Self::Esp32c3 | Self::Esp32c3Wifi => "esp32c3",
             Self::Esp32c6 => "esp32c6",
+            Self::Esp32s3 => "esp32s3",
         }
     }
 
@@ -131,14 +150,25 @@ impl BoardPreset {
             Self::Esp32c3 => {
                 "firmware-tests/hal-esp32c3/target/riscv32imc-unknown-none-elf/release/hal-esp32c3"
             }
+            Self::Esp32c3Wifi => {
+                "firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/sta_http"
+            }
             Self::Esp32c6 => {
                 "firmware-tests/hal-esp32c6/target/riscv32imac-unknown-none-elf/release/hal-esp32c6"
             }
+            Self::Esp32s3 => "firmware-tests/esp32s3/build/esp32s3_demo.bin",
         }
     }
 
     pub const fn is_riscv(self) -> bool {
-        matches!(self, Self::Esp32c3 | Self::Esp32c6)
+        matches!(self, Self::Esp32c3 | Self::Esp32c3Wifi | Self::Esp32c6)
+    }
+
+    pub const fn is_esp32(self) -> bool {
+        matches!(
+            self,
+            Self::Esp32c3 | Self::Esp32c3Wifi | Self::Esp32c6 | Self::Esp32s3
+        )
     }
 }
 
@@ -204,6 +234,38 @@ pub struct FaultDiagnostic {
     pub sp: u32,
     pub symbol: Option<String>,
     pub hint: String,
+}
+
+struct SharedWifi(Arc<Mutex<VirtualWifiMedium>>);
+
+impl WifiMedium for SharedWifi {
+    fn tx_frame(&mut self, channel: u8, frame: &[u8]) {
+        if let Ok(mut m) = self.0.lock() {
+            m.tx_frame(channel, frame);
+        }
+    }
+
+    fn poll_rx(&mut self, now_ps: u64) -> Option<WifiRxFrame> {
+        self.0.lock().ok()?.poll_rx(now_ps)
+    }
+
+    fn set_channel(&mut self, channel: u8) {
+        if let Ok(mut m) = self.0.lock() {
+            m.set_channel(channel);
+        }
+    }
+
+    fn set_mac(&mut self, mac: [u8; 6]) {
+        if let Ok(mut m) = self.0.lock() {
+            m.set_mac(mac);
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Ok(mut m) = self.0.lock() {
+            m.reset();
+        }
+    }
 }
 
 struct CaptureUart {
@@ -450,7 +512,12 @@ impl Default for Telemetry {
 pub struct SimHost {
     pub soc_name: String,
     pub arch_tag: String,
+    pub arch: ArchKind,
     pub is_riscv: bool,
+    pub core_count: usize,
+    pub has_network: bool,
+    pub env_settings: EnvironmentSettings,
+    pub wifi_medium: Option<Arc<Mutex<VirtualWifiMedium>>>,
     pub fw_path: PathBuf,
     pub board: BoardConfig,
     pub svd: Option<SvdDevice>,
@@ -491,33 +558,83 @@ impl Drop for SimHost {
 
 impl SimHost {
     /// Loads a built-in HAL preset using the pure-Rust `Interp` engine.
+    #[allow(dead_code)]
     pub fn load_preset(preset: BoardPreset) -> Result<Self, String> {
-        let fw_path = repo_root().join(preset.fw_rel_path());
-        let board =
-            BoardConfig::default_for(preset.soc_name(), preset.fw_rel_path(), preset.is_riscv());
-        Self::load_custom(preset.soc_name(), &fw_path, board)
+        Self::load_preset_with_env(preset, &EnvironmentSettings::default())
+    }
+
+    /// Loads a built-in HAL preset with explicit global virtual Wi-Fi environment settings.
+    pub fn load_preset_with_env(
+        preset: BoardPreset,
+        env_settings: &EnvironmentSettings,
+    ) -> Result<Self, String> {
+        let rel = preset.fw_rel_path();
+        let fw_path = if rel.is_empty() {
+            PathBuf::new()
+        } else {
+            repo_root().join(rel)
+        };
+        let board = BoardConfig::default_for(preset.soc_name(), rel, preset.is_esp32());
+        Self::load_custom_with_env(preset.soc_name(), &fw_path, board, env_settings)
     }
 
     /// Loads any SoC from `configs/soc/` with a user-supplied `.elf`/`.bin` path and board config.
+    #[allow(dead_code)]
     pub fn load_custom(soc_name: &str, fw_path: &Path, board: BoardConfig) -> Result<Self, String> {
+        Self::load_custom_with_env(soc_name, fw_path, board, &EnvironmentSettings::default())
+    }
+
+    /// Loads any SoC from `configs/soc/` with global virtual Wi-Fi environment settings.
+    pub fn load_custom_with_env(
+        soc_name: &str,
+        fw_path: &Path,
+        board: BoardConfig,
+        env_settings: &EnvironmentSettings,
+    ) -> Result<Self, String> {
         let root = repo_root();
         let soc_path = resolve_soc_path(&root, soc_name)?;
         let config = SocBuilder::load_config(&soc_path)?;
-        let is_riscv = config.arch == SocArchConfig::Riscv32;
-        let arch_tag = if is_riscv {
-            if soc_name.contains("c6") {
-                "RV32IMAC"
-            } else {
-                "RV32IMC"
+        let arch = match config.arch {
+            SocArchConfig::ArmM => ArchKind::ArmM,
+            SocArchConfig::Riscv32 => ArchKind::Riscv32,
+            SocArchConfig::Xtensa => ArchKind::Xtensa,
+        };
+        let is_riscv = arch == ArchKind::Riscv32;
+        let is_esp_style = matches!(arch, ArchKind::Riscv32 | ArchKind::Xtensa);
+        let core_count = config.cores.max(1);
+        let arch_tag = match arch {
+            ArchKind::Xtensa => {
+                if core_count >= 2 {
+                    "Xtensa LX7×2"
+                } else {
+                    "Xtensa LX7"
+                }
             }
-        } else if config.cpu_profile.contains("m3") && !config.cpu_profile.contains("m33") {
-            "Cortex-M3"
-        } else if config.cpu_profile.contains("m0") {
-            "Cortex-M0+"
-        } else {
-            "Cortex-M4"
+            ArchKind::Riscv32 => {
+                if soc_name.contains("c6") {
+                    "RV32IMAC"
+                } else {
+                    "RV32IMC"
+                }
+            }
+            ArchKind::ArmM => {
+                if config.cpu_profile.contains("m3") && !config.cpu_profile.contains("m33") {
+                    "Cortex-M3"
+                } else if config.cpu_profile.contains("m0") {
+                    "Cortex-M0+"
+                } else {
+                    "Cortex-M4"
+                }
+            }
         }
         .to_string();
+
+        let wifi_periph_name = config
+            .peripherals
+            .iter()
+            .find(|p| p.ip == "esp32.wifi_mac" || p.name == "WIFI_MAC")
+            .map(|p| p.name.clone());
+        let has_network = wifi_periph_name.is_some();
 
         let svd_xml = config.svd_file.as_ref().and_then(|file| {
             let p = root.join("configs/svd").join(file);
@@ -538,13 +655,37 @@ impl SimHost {
 
         let mut devices = BoardDevices::default();
 
+        // Wire virtual Wi-Fi medium when the SoC includes `esp32.wifi_mac`.
+        let wifi_medium = if let Some(ref mac_name) = wifi_periph_name {
+            let mut wifi_cfg = env_settings
+                .to_wifi_config()
+                .unwrap_or_else(|_| WifiConfig::default());
+            let built = VirtualWifiMedium::new(wifi_cfg.clone()).or_else(|_| {
+                wifi_cfg.port_forwards.clear();
+                VirtualWifiMedium::new(wifi_cfg)
+                    .or_else(|_| VirtualWifiMedium::new(WifiConfig::default()))
+            });
+            match built {
+                Ok(medium) => {
+                    let shared = Arc::new(Mutex::new(medium));
+                    devices
+                        .wifi
+                        .insert(mac_name.clone(), Box::new(SharedWifi(shared.clone())));
+                    Some(shared)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
         // Wire UART console
         let uart_bus = board
             .peripherals
             .iter()
             .find(|p| p.kind == PeripheralKind::UartConsole)
             .and_then(|p| p.bus.clone())
-            .unwrap_or_else(|| if is_riscv { "UART0" } else { "USART1" }.to_string());
+            .unwrap_or_else(|| if is_esp_style { "UART0" } else { "USART1" }.to_string());
         devices.uarts.insert(
             uart_bus.clone(),
             Box::new(CaptureUart {
@@ -734,17 +875,24 @@ impl SimHost {
         machine.address_space_mut().enable_mmio_trace(true);
 
         let default_load = parse_u64_addr(&config.entry_addr)?;
-        let image = FirmwareLoader::load_file(fw_path, default_load)?;
-        for seg in image.segments() {
-            machine
-                .address_space_mut()
-                .load_bytes(seg.load_address, &seg.bytes)?;
-        }
-        if is_riscv && let Some(ep) = image.entry_point() {
-            machine.set_entry_addr(ep);
-        }
-
-        let symbols = load_elf_symbols(fw_path);
+        let fw_missing = fw_path.as_os_str().is_empty() || !fw_path.exists();
+        let symbols = if fw_missing {
+            if !fw_path.as_os_str().is_empty() && arch != ArchKind::Xtensa {
+                return Err(format!("firmware not found: '{}'", fw_path.display()));
+            }
+            Vec::new()
+        } else {
+            let image = FirmwareLoader::load_file(fw_path, default_load)?;
+            for seg in image.segments() {
+                machine
+                    .address_space_mut()
+                    .load_bytes(seg.load_address, &seg.bytes)?;
+            }
+            if is_esp_style && let Some(ep) = image.entry_point() {
+                machine.set_entry_addr(ep);
+            }
+            load_elf_symbols(fw_path)
+        };
         let mem_regions = machine
             .address_space()
             .segments()
@@ -759,7 +907,12 @@ impl SimHost {
         let mut host = Self {
             soc_name: soc_name.to_string(),
             arch_tag,
+            arch,
             is_riscv,
+            core_count,
+            has_network,
+            env_settings: env_settings.clone(),
+            wifi_medium,
             fw_path: fw_path.to_path_buf(),
             board,
             svd,
@@ -800,9 +953,24 @@ impl SimHost {
         if let Some(m) = host.machine.as_mut() {
             m.reset()?;
         }
-        host.refresh_telemetry("READY", None);
+        let init_status = if fw_missing { "NO FW" } else { "READY" };
+        host.refresh_telemetry(init_status, None);
         host.sample_logic(None);
         Ok(host)
+    }
+
+    /// Re-applies global virtual Wi-Fi environment settings onto this session,
+    /// rebuilding the machine and medium cleanly when the active SoC supports networking.
+    pub fn apply_env_wifi(&mut self, env: &EnvironmentSettings) -> Result<(), String> {
+        let _ = env.to_wifi_config()?;
+        self.stop_async();
+        self.env_settings = env.clone();
+        if self.has_network {
+            let next =
+                Self::load_custom_with_env(&self.soc_name, &self.fw_path, self.board.clone(), env)?;
+            *self = next;
+        }
+        Ok(())
     }
 
     /// Starts continuous non-blocking emulation on a dedicated background worker thread.
@@ -826,7 +994,7 @@ impl SimHost {
             Arc::clone(&self.handles),
             Arc::clone(&self.pin_levels),
             Arc::clone(&self.pin_edges),
-            self.is_riscv,
+            self.arch,
             bps,
             speed,
             mmio_trace,
@@ -1240,6 +1408,40 @@ impl SimHost {
         }
     }
 
+    /// Adds a breakpoint at `addr` if absent; returns `true` when newly inserted.
+    pub fn add_breakpoint(&mut self, addr: u32, label: Option<String>) -> bool {
+        let aligned = addr & !1;
+        if self.breakpoints.iter().any(|bp| bp.addr == aligned) {
+            return false;
+        }
+        self.breakpoints.push(Breakpoint {
+            addr: aligned,
+            label,
+            enabled: true,
+        });
+        true
+    }
+
+    /// Removes the breakpoint at `addr` if present; returns `true` when removed.
+    pub fn remove_breakpoint(&mut self, addr: u32) -> bool {
+        let aligned = addr & !1;
+        if let Some(idx) = self.breakpoints.iter().position(|bp| bp.addr == aligned) {
+            self.breakpoints.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reads raw bytes from target memory (clamped to 4096 bytes) for GDB RSP / inspection.
+    pub fn read_mem_bytes(&self, addr: u32, len: usize) -> Option<Vec<u8>> {
+        let machine = self.machine.as_ref()?;
+        let clamped = len.clamp(1, 4096);
+        let mut buf = vec![0u8; clamped];
+        machine.read_mem(u64::from(addr), &mut buf).ok()?;
+        Some(buf)
+    }
+
     /// Advances the emulator by up to `max_insns`, honoring breakpoints and recording telemetry.
     pub fn step_batch(&mut self, max_insns: u64) -> bool {
         self.stop_async();
@@ -1444,11 +1646,40 @@ impl SimHost {
         let Some(machine) = self.machine.as_ref() else {
             return Vec::new();
         };
-        let pc = (machine.pc() as u32) & !1;
+        let pc = match self.arch {
+            ArchKind::Xtensa => machine.pc() as u32,
+            _ => (machine.pc() as u32) & !1,
+        };
         let base = pc.saturating_sub(8);
         let mut buf = vec![0u8; 64];
         if machine.read_mem(u64::from(base), &mut buf).is_err() {
             return Vec::new();
+        }
+        if self.arch == ArchKind::Xtensa {
+            let mut out = Vec::new();
+            let mut off = 0usize;
+            while off + 4 <= buf.len() && out.len() < max_lines {
+                let addr = base.wrapping_add(off as u32);
+                let chunk = &buf[off..off + 4];
+                let bytes_hex = chunk
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let sym = self
+                    .symbols
+                    .iter()
+                    .find(|s| s.addr == addr)
+                    .map(|s| s.name.clone());
+                out.push(DisasmLine {
+                    addr,
+                    bytes_hex: bytes_hex.clone(),
+                    mnemonic: format!(".byte   {bytes_hex}"),
+                    symbol: sym,
+                });
+                off += 4;
+            }
+            return out;
         }
         disassemble_window(base, &buf, self.is_riscv, &self.symbols, max_lines)
     }
@@ -1653,8 +1884,8 @@ impl SimHost {
     }
 
     fn read_core_regs(&mut self, pc: u32, sp: u32) -> Vec<RegEntry> {
-        let specs: &[(&'static str, u32)] = if self.is_riscv {
-            &[
+        let specs: &[(&'static str, u32)] = match self.arch {
+            ArchKind::Riscv32 => &[
                 ("pc", u32::MAX),
                 ("ra", 1),
                 ("sp", 2),
@@ -1673,9 +1904,28 @@ impl SimHost {
                 ("a5", 15),
                 ("a6", 16),
                 ("a7", 17),
-            ]
-        } else {
-            &[
+            ],
+            ArchKind::Xtensa => &[
+                ("pc", u32::MAX),
+                ("sp", 1),
+                ("a0", 0),
+                ("a1", 1),
+                ("a2", 2),
+                ("a3", 3),
+                ("a4", 4),
+                ("a5", 5),
+                ("a6", 6),
+                ("a7", 7),
+                ("a8", 8),
+                ("a9", 9),
+                ("a10", 10),
+                ("a11", 11),
+                ("a12", 12),
+                ("a13", 13),
+                ("a14", 14),
+                ("a15", 15),
+            ],
+            ArchKind::ArmM => &[
                 ("PC", u32::MAX),
                 ("SP", 13),
                 ("LR", 14),
@@ -1692,15 +1942,17 @@ impl SimHost {
                 ("R10", 10),
                 ("R11", 11),
                 ("R12", 12),
-            ]
+            ],
         };
 
         let mut next_vals = Vec::with_capacity(specs.len());
         let machine = self.machine.as_ref();
-        for &(_, idx) in specs {
+        for (i, &(_, idx)) in specs.iter().enumerate() {
             let val = if idx == u32::MAX {
                 pc
-            } else if (!self.is_riscv && idx == 13) || (self.is_riscv && idx == 2) {
+            } else if (i == 1 && matches!(self.arch, ArchKind::ArmM | ArchKind::Xtensa))
+                || (self.arch == ArchKind::Riscv32 && idx == 2)
+            {
                 sp
             } else {
                 machine.and_then(|m| m.read_reg(idx).ok()).unwrap_or(0) as u32
@@ -1711,16 +1963,19 @@ impl SimHost {
     }
 
     fn build_core_regs_from_values(&mut self, vals: &[u32]) -> Vec<RegEntry> {
-        let names: &[&'static str] = if self.is_riscv {
-            &[
+        let names: &[&'static str] = match self.arch {
+            ArchKind::Riscv32 => &[
                 "pc", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3",
                 "a4", "a5", "a6", "a7",
-            ]
-        } else {
-            &[
+            ],
+            ArchKind::Xtensa => &[
+                "pc", "sp", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10",
+                "a11", "a12", "a13", "a14", "a15",
+            ],
+            ArchKind::ArmM => &[
                 "PC", "SP", "LR", "R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9",
                 "R10", "R11", "R12",
-            ]
+            ],
         };
         let mut entries = Vec::with_capacity(names.len());
         for (i, &name) in names.iter().enumerate() {

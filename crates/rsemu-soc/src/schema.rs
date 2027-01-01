@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub enum SocArchConfig {
     ArmM,
     Riscv32,
+    Xtensa,
 }
 
 /// Top-level interrupt controller selector.
@@ -20,6 +21,7 @@ pub enum IntcConfig {
     Esp32c3IntMatrix,
     Esp32Plic,
     Esp32Clic,
+    Esp32XtensaIntMatrix,
 }
 
 /// Optional Mask ROM trampoline stub loaded into an executable ROM region.
@@ -94,6 +96,12 @@ pub struct SocConfig {
     pub intc_base: Option<String>,
     #[serde(default)]
     pub intc_ctrl_base: Option<String>,
+    #[serde(default)]
+    pub intc_core1_base: Option<String>,
+    #[serde(default = "default_cores")]
+    pub cores: usize,
+    #[serde(default)]
+    pub core1_entry_addr: Option<String>,
     pub entry_addr: String,
     #[serde(default = "default_cpu_domain")]
     pub cpu_clock_domain: String,
@@ -117,6 +125,10 @@ pub struct SocConfig {
 
 fn default_cpu_domain() -> String {
     "cpu".to_string()
+}
+
+fn default_cores() -> usize {
+    1
 }
 
 /// Parses a decimal or `0x`-prefixed hexadecimal `u64` string.

@@ -1,5 +1,6 @@
-//! Top-level simulation runtime combining `CpuBackend`, `AddressSpace`, `InterruptController`,
-//! `ClockTree`, `EventScheduler`, `VirtualClock`, and `RealTimePacer`.
+//! Top-level simulation runtime combining one or more `CpuBackend` cores, `AddressSpace`,
+//! per-core `InterruptController`, `ClockTree`, `EventScheduler`, `VirtualClock`, and
+//! `RealTimePacer`.
 
 use crate::address_space::{AddressSpace, DispatchEnv};
 use crate::bus::AccessWidth;
@@ -12,6 +13,8 @@ use crate::time::{ClockTree, SimTimePs, VirtualClock, cycles_to_ps, ps_to_cycles
 
 /// Default upper bound on a single CPU execution budget to keep latency predictable.
 const DEFAULT_MAX_QUANTUM_INSNS: u64 = 65_536;
+/// Per-core instruction slice used when interleaving multiple SMP cores.
+const SMP_SLICE_INSNS: u64 = 512;
 
 /// Thin `DmaMemory` adapter forwarding DMA accesses to the live `CpuBackend` memory map.
 struct CpuDmaAdapter<'a> {
@@ -37,22 +40,36 @@ pub struct QuantumReport {
     pub stop_reason: StopReason,
 }
 
-/// Vendor-agnostic simulation machine runtime.
-pub struct SimMachine {
+/// Specification for one CPU core passed to `SimMachine::new_smp`.
+pub struct CoreSpec {
+    pub cpu: Box<dyn CpuBackend>,
+    pub intc: Box<dyn InterruptController>,
+    pub entry_addr: u64,
+    pub started: bool,
+}
+
+struct CoreSlot {
     cpu: Box<dyn CpuBackend>,
-    address_space: AddressSpace,
     intc: Box<dyn InterruptController>,
+    entry_addr: u64,
+    initial_started: bool,
+    started: bool,
+}
+
+/// Vendor-agnostic simulation machine runtime (single-core or deterministic SMP multi-core).
+pub struct SimMachine {
+    cores: Vec<CoreSlot>,
+    address_space: AddressSpace,
     clocks: ClockTree,
     scheduler: EventScheduler,
     clock: VirtualClock,
     pacer: RealTimePacer,
     cpu_clock_domain: String,
-    entry_addr: u64,
     total_insns: u64,
 }
 
 impl SimMachine {
-    /// Creates a new simulation machine from its assembled layers.
+    /// Creates a new single-core simulation machine from its assembled layers.
     pub fn new(
         cpu: Box<dyn CpuBackend>,
         address_space: AddressSpace,
@@ -62,33 +79,106 @@ impl SimMachine {
         entry_addr: u64,
     ) -> Self {
         Self {
-            cpu,
+            cores: vec![CoreSlot {
+                cpu,
+                intc,
+                entry_addr,
+                initial_started: true,
+                started: true,
+            }],
             address_space,
-            intc,
             clocks,
             scheduler: EventScheduler::new(),
             clock: VirtualClock::new(),
             pacer: RealTimePacer::new(PacingMode::AsFastAsPossible),
             cpu_clock_domain: cpu_clock_domain.into(),
-            entry_addr,
             total_insns: 0,
         }
     }
 
-    /// Updates the reset entry address used by the next `reset()`.
-    pub fn set_entry_addr(&mut self, addr: u64) {
-        self.entry_addr = addr;
+    /// Creates a new deterministic SMP multi-core simulation machine.
+    pub fn new_smp(
+        cores: Vec<CoreSpec>,
+        address_space: AddressSpace,
+        clocks: ClockTree,
+        cpu_clock_domain: impl Into<String>,
+    ) -> Result<Self, String> {
+        if cores.is_empty() {
+            return Err("SimMachine::new_smp requires at least one core".to_string());
+        }
+        let slots = cores
+            .into_iter()
+            .map(|spec| CoreSlot {
+                cpu: spec.cpu,
+                intc: spec.intc,
+                entry_addr: spec.entry_addr,
+                initial_started: spec.started,
+                started: spec.started,
+            })
+            .collect();
+        Ok(Self {
+            cores: slots,
+            address_space,
+            clocks,
+            scheduler: EventScheduler::new(),
+            clock: VirtualClock::new(),
+            pacer: RealTimePacer::new(PacingMode::AsFastAsPossible),
+            cpu_clock_domain: cpu_clock_domain.into(),
+            total_insns: 0,
+        })
     }
 
-    /// Resets CPU, peripherals, interrupt controller, scheduler, and virtual clock.
+    /// Returns the number of CPU cores in this machine.
+    #[inline]
+    pub fn core_count(&self) -> usize {
+        self.cores.len()
+    }
+
+    /// Returns whether `core` is currently started and scheduled.
+    pub fn is_core_started(&self, core: usize) -> bool {
+        self.cores.get(core).is_some_and(|c| c.started)
+    }
+
+    /// Starts (and optionally resets to `entry_addr`) a secondary core.
+    pub fn start_core(&mut self, core: usize, entry_addr: Option<u64>) -> Result<(), String> {
+        let Some(slot) = self.cores.get_mut(core) else {
+            return Err(format!("invalid core index {core}"));
+        };
+        if let Some(addr) = entry_addr {
+            slot.entry_addr = addr;
+        }
+        slot.intc.reset();
+        slot.cpu.reset(&self.address_space, slot.entry_addr)?;
+        slot.started = true;
+        Ok(())
+    }
+
+    /// Halts scheduling of `core`.
+    pub fn halt_core(&mut self, core: usize) {
+        if let Some(slot) = self.cores.get_mut(core) {
+            slot.started = false;
+        }
+    }
+
+    /// Updates the reset entry address used by core 0 on the next `reset()`.
+    pub fn set_entry_addr(&mut self, addr: u64) {
+        self.cores[0].entry_addr = addr;
+    }
+
+    /// Resets all cores, peripherals, interrupt controllers, scheduler, and virtual clock.
     pub fn reset(&mut self) -> Result<(), String> {
         self.scheduler.clear();
         self.clock.reset();
-        self.intc.reset();
         self.address_space.reset_peripherals();
         self.total_insns = 0;
         self.pacer.reset_anchor(0);
-        self.cpu.reset(&self.address_space, self.entry_addr)
+        // Reset core 0 first so shared backing RAM/ROM is initialized before secondary cores reset.
+        for slot in &mut self.cores {
+            slot.intc.reset();
+            slot.started = slot.initial_started;
+            slot.cpu.reset(&self.address_space, slot.entry_addr)?;
+        }
+        Ok(())
     }
 
     /// Returns the current global virtual time in picoseconds.
@@ -97,7 +187,7 @@ impl SimMachine {
         self.clock.now_ps()
     }
 
-    /// Returns the total number of CPU instructions executed since reset.
+    /// Returns the total number of CPU instructions executed across all cores since reset.
     #[inline]
     pub fn total_insns(&self) -> u64 {
         self.total_insns
@@ -113,35 +203,61 @@ impl SimMachine {
         self.pacer.speed_ratio()
     }
 
-    /// Returns the current program counter.
+    /// Returns core 0's current program counter.
     pub fn pc(&self) -> u64 {
-        self.cpu.pc()
+        self.cores[0].cpu.pc()
     }
 
-    /// Returns the current stack pointer.
+    /// Returns `core`'s current program counter, if the core exists.
+    pub fn core_pc(&self, core: usize) -> Option<u64> {
+        self.cores.get(core).map(|c| c.cpu.pc())
+    }
+
+    /// Returns core 0's current stack pointer.
     pub fn sp(&self) -> u64 {
-        self.cpu.sp()
+        self.cores[0].cpu.sp()
     }
 
-    /// Reads an architectural register from the CPU backend.
+    /// Returns `core`'s current stack pointer, if the core exists.
+    pub fn core_sp(&self, core: usize) -> Option<u64> {
+        self.cores.get(core).map(|c| c.cpu.sp())
+    }
+
+    /// Reads an architectural register from core 0.
     pub fn read_reg(&self, index: u32) -> Result<u64, String> {
-        self.cpu.read_reg(index)
+        self.cores[0].cpu.read_reg(index)
     }
 
-    /// Writes an architectural register on the CPU backend.
+    /// Reads an architectural register from `core`.
+    pub fn core_read_reg(&self, core: usize, index: u32) -> Result<u64, String> {
+        let Some(slot) = self.cores.get(core) else {
+            return Err(format!("invalid core index {core}"));
+        };
+        slot.cpu.read_reg(index)
+    }
+
+    /// Writes an architectural register on core 0.
     pub fn write_reg(&mut self, index: u32, value: u64) -> Result<(), String> {
-        self.cpu.write_reg(index, value)
+        self.cores[0].cpu.write_reg(index, value)
     }
 
-    /// Reads live bytes from CPU-mapped memory.
+    /// Writes an architectural register on `core`.
+    pub fn core_write_reg(&mut self, core: usize, index: u32, value: u64) -> Result<(), String> {
+        let Some(slot) = self.cores.get_mut(core) else {
+            return Err(format!("invalid core index {core}"));
+        };
+        slot.cpu.write_reg(index, value)
+    }
+
+    /// Reads live bytes from CPU-mapped memory (core 0 view).
     pub fn read_mem(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
-        self.cpu.read_mem(addr, buf)
+        self.cores[0].cpu.read_mem(addr, buf)
     }
 
     /// Writes bytes directly into CPU-mapped memory and backing address space.
     pub fn write_mem(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
         let _ = self.address_space.write_mem_bytes(addr, data);
-        self.cpu.write_mem(addr, data)
+        self.cores[0].cpu.write_mem(addr, data)
     }
 
     /// Borrows the clock tree.
@@ -149,9 +265,14 @@ impl SimMachine {
         &self.clocks
     }
 
-    /// Borrows the interrupt controller mutably.
+    /// Borrows core 0's interrupt controller mutably.
     pub fn intc_mut(&mut self) -> &mut dyn InterruptController {
-        self.intc.as_mut()
+        self.cores[0].intc.as_mut()
+    }
+
+    /// Borrows `core`'s interrupt controller mutably, if the core exists.
+    pub fn core_intc_mut(&mut self, core: usize) -> Option<&mut dyn InterruptController> {
+        Some(self.cores.get_mut(core)?.intc.as_mut())
     }
 
     /// Borrows the address space immutably (for memory map inspection and UI views).
@@ -167,14 +288,15 @@ impl SimMachine {
     /// Reads an MMIO register directly for debugger/SVD inspection without polluting MMIO heatmaps.
     pub fn read_mmio(&mut self, addr: u64, width: AccessWidth) -> Result<u32, String> {
         let mut stop_requested = false;
+        let core0 = &mut self.cores[0];
         let mut dma_adapter = CpuDmaAdapter {
-            cpu: self.cpu.as_mut(),
+            cpu: core0.cpu.as_mut(),
         };
         let mut env = DispatchEnv {
             now_ps: self.clock.now_ps(),
             clocks: &mut self.clocks,
             scheduler: &mut self.scheduler,
-            intc: self.intc.as_mut(),
+            intc: core0.intc.as_mut(),
             stop_requested: &mut stop_requested,
             dma_override: Some(&mut dma_adapter),
         };
@@ -185,14 +307,15 @@ impl SimMachine {
     /// Writes an MMIO register directly for debugger/SVD bit editing.
     pub fn write_mmio(&mut self, addr: u64, width: AccessWidth, value: u32) -> Result<(), String> {
         let mut stop_requested = false;
+        let core0 = &mut self.cores[0];
         let mut dma_adapter = CpuDmaAdapter {
-            cpu: self.cpu.as_mut(),
+            cpu: core0.cpu.as_mut(),
         };
         let mut env = DispatchEnv {
             now_ps: self.clock.now_ps(),
             clocks: &mut self.clocks,
             scheduler: &mut self.scheduler,
-            intc: self.intc.as_mut(),
+            intc: core0.intc.as_mut(),
             stop_requested: &mut stop_requested,
             dma_override: Some(&mut dma_adapter),
         };
@@ -206,6 +329,13 @@ impl SimMachine {
 
     /// Advances simulation by a single event + interrupt + CPU budget quantum.
     pub fn step_quantum(&mut self, max_insns: u64) -> Result<QuantumReport, String> {
+        if self.cores.len() == 1 {
+            return self.step_quantum_single(max_insns);
+        }
+        self.step_quantum_smp(max_insns)
+    }
+
+    fn step_quantum_single(&mut self, max_insns: u64) -> Result<QuantumReport, String> {
         let _ = self.poll_external_inputs();
         let events_fired = self.dispatch_due_events();
         let interrupts_delivered = self.try_deliver_interrupt()?;
@@ -218,7 +348,6 @@ impl SimMachine {
                 ps_to_cycles(delta_ps, cpu_hz).max(1).min(cap)
             }
             Some(_) => {
-                // An event is already due; fire it before running more instructions.
                 let more = self.dispatch_due_events();
                 let more_irqs = self.try_deliver_interrupt()?;
                 return Ok(QuantumReport {
@@ -232,26 +361,26 @@ impl SimMachine {
         };
 
         let outcome = {
+            let core0 = &mut self.cores[0];
             let mut run_ctx = RunContext {
                 now_ps: self.clock.now_ps(),
                 cpu_hz,
                 address_space: &mut self.address_space,
                 clocks: &mut self.clocks,
                 scheduler: &mut self.scheduler,
-                intc: self.intc.as_mut(),
+                intc: core0.intc.as_mut(),
             };
-            self.cpu.run_budget(budget, &mut run_ctx)?
+            core0.cpu.run_budget(budget, &mut run_ctx)?
         };
 
         self.total_insns = self.total_insns.saturating_add(outcome.insns_executed);
         self.clock.advance_cycles(outcome.insns_executed, cpu_hz);
 
         // WFI fast-forward: jump directly to the next scheduled event when no wake IRQ is pending.
-        if outcome.stop_reason == StopReason::Wfi && !self.intc.has_wake_event() {
+        if outcome.stop_reason == StopReason::Wfi && !self.cores[0].intc.has_wake_event() {
             if let Some(next_ps) = self.scheduler.next_fire_time() {
                 self.clock.fast_forward_to(next_ps);
             } else {
-                // No pending events at all; advance by one budget worth of virtual time.
                 self.clock.advance_ps(cycles_to_ps(budget, cpu_hz));
             }
         }
@@ -265,6 +394,108 @@ impl SimMachine {
             events_fired: events_fired + extra_events,
             interrupts_delivered: interrupts_delivered + extra_irqs,
             stop_reason: outcome.stop_reason,
+        })
+    }
+
+    fn step_quantum_smp(&mut self, max_insns: u64) -> Result<QuantumReport, String> {
+        let _ = self.poll_external_inputs();
+        let events_fired = self.dispatch_due_events();
+        let interrupts_delivered = self.try_deliver_all_interrupts()?;
+
+        let cpu_hz = self.clocks.hz(&self.cpu_clock_domain).max(1);
+        let cap = max_insns.clamp(1, DEFAULT_MAX_QUANTUM_INSNS);
+        let budget = match self.scheduler.next_fire_time() {
+            Some(next_ps) if next_ps > self.clock.now_ps() => {
+                let delta_ps = next_ps - self.clock.now_ps();
+                ps_to_cycles(delta_ps, cpu_hz).max(1).min(cap)
+            }
+            Some(_) => {
+                let more = self.dispatch_due_events();
+                let more_irqs = self.try_deliver_all_interrupts()?;
+                return Ok(QuantumReport {
+                    insns_executed: 0,
+                    events_fired: events_fired + more,
+                    interrupts_delivered: interrupts_delivered + more_irqs,
+                    stop_reason: StopReason::MmioStop,
+                });
+            }
+            None => cap,
+        };
+
+        let slice = budget.clamp(1, SMP_SLICE_INSNS);
+        let now_ps = self.clock.now_ps();
+        let mut active_cores = 0usize;
+        let mut wfi_cores = 0usize;
+        let mut halted_cores = 0usize;
+        let mut any_wake = false;
+        let mut max_insns_executed = 0u64;
+        let mut total_slice_insns = 0u64;
+        let mut aggregate_reason = StopReason::BudgetReached;
+
+        for idx in 0..self.cores.len() {
+            if !self.cores[idx].started {
+                continue;
+            }
+            active_cores += 1;
+            let outcome = {
+                let slot = &mut self.cores[idx];
+                let mut run_ctx = RunContext {
+                    now_ps,
+                    cpu_hz,
+                    address_space: &mut self.address_space,
+                    clocks: &mut self.clocks,
+                    scheduler: &mut self.scheduler,
+                    intc: slot.intc.as_mut(),
+                };
+                slot.cpu.run_budget(slice, &mut run_ctx)?
+            };
+            max_insns_executed = max_insns_executed.max(outcome.insns_executed);
+            total_slice_insns = total_slice_insns.saturating_add(outcome.insns_executed);
+            if self.cores[idx].intc.has_wake_event() {
+                any_wake = true;
+            }
+            match outcome.stop_reason {
+                StopReason::Fault(msg) => {
+                    aggregate_reason = StopReason::Fault(msg);
+                    break;
+                }
+                StopReason::Wfi => wfi_cores += 1,
+                StopReason::Halted => halted_cores += 1,
+                StopReason::MmioStop if !matches!(aggregate_reason, StopReason::Fault(_)) => {
+                    aggregate_reason = StopReason::MmioStop;
+                }
+                _ => {}
+            }
+        }
+
+        if active_cores > 0 && !matches!(aggregate_reason, StopReason::Fault(_)) {
+            if halted_cores == active_cores {
+                aggregate_reason = StopReason::Halted;
+            } else if wfi_cores == active_cores {
+                aggregate_reason = StopReason::Wfi;
+            }
+        }
+
+        self.total_insns = self.total_insns.saturating_add(total_slice_insns);
+        self.clock.advance_cycles(max_insns_executed, cpu_hz);
+
+        if aggregate_reason == StopReason::Wfi && !any_wake {
+            if let Some(next_ps) = self.scheduler.next_fire_time() {
+                self.clock.fast_forward_to(next_ps);
+            } else {
+                self.clock.advance_ps(cycles_to_ps(slice, cpu_hz));
+            }
+        }
+
+        let extra_events = self.dispatch_due_events();
+        let extra_irqs = self.try_deliver_all_interrupts()?;
+        self.pacer.pace(self.clock.now_ps());
+
+        Ok(QuantumReport {
+            insns_executed: max_insns_executed,
+            events_fired: events_fired + extra_events,
+            interrupts_delivered: interrupts_delivered + extra_irqs,
+            stop_reason: aggregate_reason,
         })
     }
 
@@ -319,22 +550,30 @@ impl SimMachine {
     /// Polls all peripherals for asynchronous external inputs (UART RX arrival, GPIO edge changes)
     /// and returns `1` if any peripheral raised a wake/stop signal, else `0`.
     pub fn poll_external_inputs(&mut self) -> u64 {
-        let had_wake = self.intc.has_wake_event();
+        let had_wake = self
+            .cores
+            .iter()
+            .any(|c| c.started && c.intc.has_wake_event());
         let now_ps = self.clock.now_ps();
         let mut stop_requested = false;
+        let core0 = &mut self.cores[0];
         let mut dma_adapter = CpuDmaAdapter {
-            cpu: self.cpu.as_mut(),
+            cpu: core0.cpu.as_mut(),
         };
         let mut env = DispatchEnv {
             now_ps,
             clocks: &mut self.clocks,
             scheduler: &mut self.scheduler,
-            intc: self.intc.as_mut(),
+            intc: core0.intc.as_mut(),
             stop_requested: &mut stop_requested,
             dma_override: Some(&mut dma_adapter),
         };
         self.address_space.poll_external(&mut env);
-        u64::from(stop_requested || (!had_wake && self.intc.has_wake_event()))
+        let has_wake = self
+            .cores
+            .iter()
+            .any(|c| c.started && c.intc.has_wake_event());
+        u64::from(stop_requested || (!had_wake && has_wake))
     }
 
     /// Dispatches all scheduler events due at or before the current virtual timestamp.
@@ -343,14 +582,15 @@ impl SimMachine {
         let now_ps = self.clock.now_ps();
         while let Some(ev) = self.scheduler.pop_due(now_ps) {
             let mut stop_requested = false;
+            let core0 = &mut self.cores[0];
             let mut dma_adapter = CpuDmaAdapter {
-                cpu: self.cpu.as_mut(),
+                cpu: core0.cpu.as_mut(),
             };
             let mut env = DispatchEnv {
                 now_ps,
                 clocks: &mut self.clocks,
                 scheduler: &mut self.scheduler,
-                intc: self.intc.as_mut(),
+                intc: core0.intc.as_mut(),
                 stop_requested: &mut stop_requested,
                 dma_override: Some(&mut dma_adapter),
             };
@@ -362,26 +602,41 @@ impl SimMachine {
     }
 
     fn try_deliver_interrupt(&mut self) -> Result<u64, String> {
-        let Some(pending) = self.intc.next_pending() else {
+        self.try_deliver_core_interrupt(0)
+    }
+
+    fn try_deliver_all_interrupts(&mut self) -> Result<u64, String> {
+        let mut delivered = 0u64;
+        for idx in 0..self.cores.len() {
+            if self.cores[idx].started {
+                delivered += self.try_deliver_core_interrupt(idx)?;
+            }
+        }
+        Ok(delivered)
+    }
+
+    fn try_deliver_core_interrupt(&mut self, core: usize) -> Result<u64, String> {
+        let Some(pending) = self.cores[core].intc.next_pending() else {
             return Ok(0);
         };
-        if !self.cpu.can_accept_exception(pending.priority) {
+        if !self.cores[core].cpu.can_accept_exception(pending.priority) {
             return Ok(0);
         }
         let cpu_hz = self.clocks.hz(&self.cpu_clock_domain).max(1);
         let entered = {
+            let slot = &mut self.cores[core];
             let mut run_ctx = RunContext {
                 now_ps: self.clock.now_ps(),
                 cpu_hz,
                 address_space: &mut self.address_space,
                 clocks: &mut self.clocks,
                 scheduler: &mut self.scheduler,
-                intc: self.intc.as_mut(),
+                intc: slot.intc.as_mut(),
             };
-            self.cpu.deliver_exception(pending.number, &mut run_ctx)?
+            slot.cpu.deliver_exception(pending.number, &mut run_ctx)?
         };
         if entered {
-            self.intc.acknowledge(pending.number);
+            self.cores[core].intc.acknowledge(pending.number);
             Ok(1)
         } else {
             Ok(0)

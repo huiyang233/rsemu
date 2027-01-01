@@ -196,6 +196,112 @@ pub fn encode_rom_stub(kind: &str) -> Result<Vec<u8>, String> {
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect()),
+        // int ets_printf(const char *fmt, ...) -> c.li a0, 0; c.jr ra (4 bytes)
+        "ets_printf" => Ok(vec![0x01, 0x45, 0x82, 0x80]),
+        // char *strcpy(char *dst, const char *src) (28 bytes)
+        "strcpy" => Ok([
+            0x0005_0293u32, // addi t0, a0, 0
+            0x0005_C303u32, // lbu  t1, 0(a1)
+            0x0062_8023u32, // sb   t1, 0(t0)
+            0x0012_8293u32, // addi t0, t0, 1
+            0x0015_8593u32, // addi a1, a1, 1
+            0xFE03_18E3u32, // bne  t1, zero, -16
+            0x0000_8067u32, // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()),
+        // char *strncpy(char *dst, const char *src, size_t n) (56 bytes)
+        "strncpy" => Ok([
+            0x0005_0293u32, // addi t0, a0, 0
+            0x0206_0863u32, // beq  a2, zero, +48 (done)
+            0x0005_C303u32, // lbu  t1, 0(a1)
+            0x0062_8023u32, // sb   t1, 0(t0)
+            0x0012_8293u32, // addi t0, t0, 1
+            0x0015_8593u32, // addi a1, a1, 1
+            0xFFF6_0613u32, // addi a2, a2, -1
+            0xFE03_14E3u32, // bne  t1, zero, -24 (copy)
+            0x0006_0A63u32, // beq  a2, zero, +20 (done)
+            0x0002_8023u32, // sb   zero, 0(t0)
+            0x0012_8293u32, // addi t0, t0, 1
+            0xFFF6_0613u32, // addi a2, a2, -1
+            0xFF1F_F06Fu32, // jal  zero, -16 (pad)
+            0x0000_8067u32, // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()),
+        // int strncmp(const char *s1, const char *s2, size_t n) (52 bytes)
+        "strncmp" => Ok([
+            0x0206_0263u32, // beq  a2, zero, +36 (ret_zero)
+            0x0005_4283u32, // lbu  t0, 0(a0)
+            0x0005_C303u32, // lbu  t1, 0(a1)
+            0x0262_9063u32, // bne  t0, t1, +32 (diff)
+            0x0002_8A63u32, // beq  t0, zero, +20 (ret_zero)
+            0x0015_0513u32, // addi a0, a0, 1
+            0x0015_8593u32, // addi a1, a1, 1
+            0xFFF6_0613u32, // addi a2, a2, -1
+            0xFE1F_F06Fu32, // jal  zero, -32 (loop)
+            0x0000_0513u32, // addi a0, zero, 0
+            0x0000_8067u32, // ret
+            0x4062_8533u32, // sub  a0, t0, t1
+            0x0000_8067u32, // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()),
+        // uint32_t __bswapsi2(uint32_t x) (48 bytes)
+        "bswapsi2" => Ok([
+            0x0185_1293u32, // slli t0, a0, 24
+            0x0185_5313u32, // srli t1, a0, 24
+            0x0062_E2B3u32, // or   t0, t0, t1
+            0x0105_5313u32, // srli t1, a0, 16
+            0x0FF3_7313u32, // andi t1, t1, 0xff
+            0x0083_1313u32, // slli t1, t1, 8
+            0x0062_E2B3u32, // or   t0, t0, t1
+            0x0085_5313u32, // srli t1, a0, 8
+            0x0FF3_7313u32, // andi t1, t1, 0xff
+            0x0103_1313u32, // slli t1, t1, 16
+            0x0062_E533u32, // or   a0, t0, t1
+            0x0000_8067u32, // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()),
+        // int __ctzsi2(uint32_t x) -> 32 if x == 0 (44 bytes)
+        "ctzsi2" => Ok([
+            0x0205_0263u32, // beq  a0, zero, +36 (ret_32)
+            0x0000_0293u32, // addi t0, zero, 0
+            0x0015_7313u32, // andi t1, a0, 1
+            0x0003_1863u32, // bne  t1, zero, +16 (done)
+            0x0015_5513u32, // srli a0, a0, 1
+            0x0012_8293u32, // addi t0, t0, 1
+            0xFF1F_F06Fu32, // jal  zero, -16 (loop)
+            0x0002_8513u32, // addi a0, t0, 0
+            0x0000_8067u32, // ret
+            0x0200_0513u32, // addi a0, zero, 32
+            0x0000_8067u32, // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()),
+        // int __ffssi2(int x) -> 1-based LSB index, 0 if x == 0 (44 bytes)
+        "ffssi2" => Ok([
+            0x0205_0263u32, // beq  a0, zero, +36 (ret_zero)
+            0x0010_0293u32, // addi t0, zero, 1
+            0x0015_7313u32, // andi t1, a0, 1
+            0x0003_1863u32, // bne  t1, zero, +16 (done)
+            0x0015_5513u32, // srli a0, a0, 1
+            0x0012_8293u32, // addi t0, t0, 1
+            0xFF1F_F06Fu32, // jal  zero, -16 (loop)
+            0x0002_8513u32, // addi a0, t0, 0
+            0x0000_8067u32, // ret
+            0x0000_0513u32, // addi a0, zero, 0
+            0x0000_8067u32, // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()),
         other => Err(format!("unknown ESP32 ROM stub kind '{other}'")),
     }
 }

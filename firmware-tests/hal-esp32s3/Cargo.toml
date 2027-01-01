@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "hal-esp32s3"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+esp-hal = { version = "1.2.3", features = ["esp32s3", "rt", "unstable"] }
+
+[profile.release]
+opt-level = "s"
+debug = 2
+lto = "fat"

@@ -10,18 +10,26 @@ use crate::{extract_read, merge_write};
 
 const WDT_WKEY: u32 = 0x50D8_3AA1;
 
-/// ESP32-C3 SYSTEM peripheral controlling CPU/PLL clock selection and peripheral clock/reset gating.
+/// ESP32-C3 SYSTEM peripheral controlling CPU/PLL clock selection, peripheral clock/reset gating,
+/// and software-triggered interrupts (`CPU_INTR_FROM_CPU_0..3` at `0x0028..=0x0034`).
 pub struct Esp32C3System {
     name: String,
     regs: HashMap<u64, u32>,
+    sw_irqs: [Option<u32>; 4],
 }
 
 impl Esp32C3System {
-    /// Creates a new ESP32-C3 SYSTEM peripheral instance.
+    /// Creates a new ESP32-C3 SYSTEM peripheral instance with no software IRQ wiring.
     pub fn new(name: impl Into<String>) -> Self {
+        Self::with_sw_irqs(name, [None; 4])
+    }
+
+    /// Creates a new ESP32-C3 SYSTEM peripheral wired to `CPU_INTR_FROM_CPU_0..3` IRQ sources.
+    pub fn with_sw_irqs(name: impl Into<String>, sw_irqs: [Option<u32>; 4]) -> Self {
         let mut s = Self {
             name: name.into(),
             regs: HashMap::new(),
+            sw_irqs,
         };
         s.reset();
         s
@@ -69,6 +77,15 @@ impl MmioPeripheral for Esp32C3System {
         self.regs.insert(reg, next);
         if reg == 0x0008 || reg == 0x0058 {
             self.update_clocks(ctx);
+        } else if (0x0028..=0x0034).contains(&reg) {
+            let idx = ((reg - 0x0028) / 4) as usize;
+            if let Some(irq) = self.sw_irqs[idx] {
+                if (next & 1) != 0 {
+                    ctx.raise_irq(irq);
+                } else {
+                    ctx.lower_irq(irq);
+                }
+            }
         }
     }
 

@@ -7,7 +7,9 @@
 pub mod arm_m;
 pub mod fast_mem;
 pub mod riscv32;
+pub mod xtensa;
 
 pub use arm_m::{ArmMProfile, InterpArmM};
 pub use fast_mem::{FastMem, FastStore};
 pub use riscv32::{InterpRiscv32, Riscv32Profile};
+pub use xtensa::{InterpXtensa, XtensaProfile};

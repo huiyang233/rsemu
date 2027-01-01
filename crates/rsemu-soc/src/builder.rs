@@ -5,12 +5,13 @@ use std::fs;
 use std::path::Path;
 
 use rsemu_core::{
-    AddressSpace, AliasRegion, AnalogSource, BitBandRegion, ClockTree, CpuBackend, GpioListener,
-    I2cSlave, InterruptController, MemorySegment, MmioPeripheral, SimMachine, SpiSlave, UartDevice,
+    AddressSpace, AliasRegion, AnalogSource, BitBandRegion, ClockTree, CoreSpec, CpuBackend,
+    GpioListener, I2cSlave, InterruptController, MemorySegment, MmioPeripheral, SimMachine,
+    SpiSlave, UartDevice, WifiMedium,
 };
 use rsemu_cpu_interp::{
-    ArmMProfile as InterpArmMProfile, InterpArmM, InterpRiscv32,
-    Riscv32Profile as InterpRiscv32Profile,
+    ArmMProfile as InterpArmMProfile, InterpArmM, InterpRiscv32, InterpXtensa,
+    Riscv32Profile as InterpRiscv32Profile, XtensaProfile,
 };
 #[cfg(feature = "unicorn")]
 use rsemu_cpu_unicorn::{ArmMProfile, Riscv32Profile, UnicornArmM, UnicornRiscv32};
@@ -19,7 +20,9 @@ use rsemu_ip_esp32::{
     Esp32C3IntMatrixState, Esp32C3RtcCntl, Esp32C3Spi, Esp32C3System, Esp32C3Systimer, Esp32C3Timg,
     Esp32C3Uart, Esp32ClicController, Esp32ClicIntMtxMmio, Esp32ClicMmio, Esp32ClicState,
     Esp32GpioInputHandle, Esp32I2cAnaMst, Esp32IntMtxMmio, Esp32LpTimer, Esp32LpWdt, Esp32Pcr,
-    Esp32PlicController, Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, encode_rom_stub,
+    Esp32PhyStub, Esp32PlicController, Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, Esp32Rng,
+    Esp32WifiMac, Esp32XtensaIntController, Esp32XtensaIntMatrixMmio, Esp32XtensaIntMatrixState,
+    encode_rom_stub, encode_xtensa_rom_stub,
 };
 use rsemu_ip_stm32::{
     AdcInputHandle, AdcVariant, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle,
@@ -41,6 +44,9 @@ pub struct BoardDevices {
     pub i2c_slaves: HashMap<String, Box<dyn I2cSlave>>,
     pub gpio_listeners: HashMap<String, Vec<GpioListenerBinding>>,
     pub analog_sources: HashMap<String, Box<dyn AnalogSource>>,
+    pub wifi: HashMap<String, Box<dyn WifiMedium>>,
+    /// Optional raw Mask ROM image loaded directly into `IROM_MASK` (disables synthetic stubs).
+    pub rom_image: Option<Vec<u8>>,
 }
 
 /// Interactive input/event handles returned after assembling an SoC.
@@ -139,6 +145,7 @@ impl SocBuilder {
             space.seed_fallback_from_svd(&parsed.peripherals);
         }
 
+        let mut smp_core1_intc: Option<Box<dyn InterruptController>> = None;
         let intc: Box<dyn InterruptController> = match config.intc {
             IntcConfig::ArmNvic => {
                 let cpuid = match config.cpu_profile.as_str() {
@@ -224,6 +231,42 @@ impl SocBuilder {
                 );
                 Box::new(Esp32ClicController::new(state))
             }
+            IntcConfig::Esp32XtensaIntMatrix => {
+                let base = match &config.intc_base {
+                    Some(raw) => parse_u64_addr(raw)?,
+                    None => 0x600C_2000,
+                };
+                let state = Esp32XtensaIntMatrixState::shared();
+                space.register_peripheral(
+                    base,
+                    0x800,
+                    Box::new(Esp32XtensaIntMatrixMmio::for_core(
+                        "INT_MATRIX",
+                        state.clone(),
+                        0,
+                    )),
+                );
+                if config.cores >= 2 {
+                    let core1_base = match &config.intc_core1_base {
+                        Some(raw) => parse_u64_addr(raw)?,
+                        None => base + 0x800,
+                    };
+                    space.register_peripheral(
+                        core1_base,
+                        0x800,
+                        Box::new(Esp32XtensaIntMatrixMmio::for_core(
+                            "INT_MATRIX_CORE1",
+                            state.clone(),
+                            1,
+                        )),
+                    );
+                    smp_core1_intc = Some(Box::new(Esp32XtensaIntController::for_core(
+                        state.clone(),
+                        1,
+                    )));
+                }
+                Box::new(Esp32XtensaIntController::for_core(state, 0))
+            }
         };
 
         // Pre-build EXTI controllers so GPIO ports can always attach an ExtiHandle
@@ -263,30 +306,98 @@ impl SocBuilder {
             space.register_peripheral(base, size, periph);
         }
 
-        let mut stub_pool_addr = config
-            .memory_regions
-            .iter()
-            .find(|r| r.name == "IROM_MASK")
-            .and_then(|r| {
-                let s = parse_u64_addr(&r.start).ok()?;
-                let sz = parse_u64_addr(&r.size).ok()?;
-                Some(s + sz.saturating_sub(0x1000))
-            });
-        for stub in &config.rom_stubs {
-            let addr = parse_u64_addr(&stub.addr)?;
-            let code = encode_rom_stub(&stub.kind)?;
-            if code.len() > 4
-                && let Some(pool) = stub_pool_addr.as_mut()
-            {
-                let target = *pool;
-                space.load_bytes(target, &code)?;
-                *pool += ((code.len() as u64) + 3) & !3;
-                let off = (target as i64) - (addr as i64);
-                let jal = encode_rv32_jal_x0(off)?;
-                space.load_bytes(addr, &jal.to_le_bytes())?;
-            } else {
-                space.load_bytes(addr, &code)?;
+        if let Some(rom_bytes) = devices.rom_image.take() {
+            let rom_region = config
+                .memory_regions
+                .iter()
+                .find(|r| r.name == "IROM_MASK")
+                .ok_or_else(|| "cannot load rom_image: SoC has no IROM_MASK region".to_string())?;
+            let start = parse_u64_addr(&rom_region.start)?;
+            let max_len = parse_u64_addr(&rom_region.size)? as usize;
+            let len = rom_bytes.len().min(max_len);
+            if rom_bytes.len() > max_len {
+                tracing::warn!(
+                    rom_len = rom_bytes.len(),
+                    max_len,
+                    "Mask ROM image larger than IROM_MASK; truncating"
+                );
             }
+            space.load_bytes(start, &rom_bytes[..len])?;
+        } else {
+            let mut stub_pool_addr = config
+                .memory_regions
+                .iter()
+                .find(|r| r.name == "IROM_MASK")
+                .and_then(|r| {
+                    let s = parse_u64_addr(&r.start).ok()?;
+                    let sz = parse_u64_addr(&r.size).ok()?;
+                    Some(s + sz.saturating_sub(0x1000))
+                });
+            for stub in &config.rom_stubs {
+                let addr = parse_u64_addr(&stub.addr)?;
+                if config.arch == SocArchConfig::Xtensa {
+                    let code = encode_xtensa_rom_stub(&stub.kind)?;
+                    space.load_bytes(addr, &code)?;
+                    continue;
+                }
+                let code = encode_rom_stub(&stub.kind)?;
+                if code.len() > 4
+                    && let Some(pool) = stub_pool_addr.as_mut()
+                {
+                    let target = *pool;
+                    space.load_bytes(target, &code)?;
+                    *pool += ((code.len() as u64) + 3) & !3;
+                    let off = (target as i64) - (addr as i64);
+                    let jal = encode_rv32_jal_x0(off)?;
+                    space.load_bytes(addr, &jal.to_le_bytes())?;
+                } else {
+                    space.load_bytes(addr, &code)?;
+                }
+            }
+        }
+
+        let entry_addr = parse_u64_addr(&config.entry_addr)?;
+        if config.arch == SocArchConfig::Xtensa && config.cores >= 2 {
+            let profile = match config.cpu_profile.as_str() {
+                "lx6" => XtensaProfile::Lx6,
+                "lx7" => XtensaProfile::Lx7,
+                other => return Err(format!("unknown Xtensa cpu_profile '{other}'")),
+            };
+            #[cfg(feature = "unicorn")]
+            if engine == CpuEngine::Unicorn {
+                tracing::info!(
+                    soc = %config.id,
+                    "Unicorn 2.x does not support Xtensa; using pure-Rust InterpXtensa SMP backend"
+                );
+            }
+            let (cpu0, cpu1) = InterpXtensa::new_smp_pair(profile)?;
+            let intc1 = smp_core1_intc.ok_or_else(|| {
+                "multi-core Xtensa SoC requires esp32_xtensa_int_matrix".to_string()
+            })?;
+            let (core1_entry, core1_started) = match &config.core1_entry_addr {
+                Some(raw) => (parse_u64_addr(raw)?, true),
+                None => (entry_addr, false),
+            };
+            let machine = SimMachine::new_smp(
+                vec![
+                    CoreSpec {
+                        cpu: Box::new(cpu0),
+                        intc,
+                        entry_addr,
+                        started: true,
+                    },
+                    CoreSpec {
+                        cpu: Box::new(cpu1),
+                        intc: intc1,
+                        entry_addr: core1_entry,
+                        started: core1_started,
+                    },
+                ],
+                space,
+                clocks,
+                config.cpu_clock_domain.clone(),
+            )?;
+            return Ok((machine, handles));
         }
 
         let cpu: Box<dyn CpuBackend> = match (engine, config.arch) {
@@ -309,6 +420,21 @@ impl SocBuilder {
                     other => return Err(format!("unknown RISC-V cpu_profile '{other}'")),
                 };
                 Box::new(InterpRiscv32::new(profile)?)
+            }
+            (_, SocArchConfig::Xtensa) => {
+                let profile = match config.cpu_profile.as_str() {
+                    "lx6" => XtensaProfile::Lx6,
+                    "lx7" => XtensaProfile::Lx7,
+                    other => return Err(format!("unknown Xtensa cpu_profile '{other}'")),
+                };
+                #[cfg(feature = "unicorn")]
+                if engine == CpuEngine::Unicorn {
+                    tracing::info!(
+                        soc = %config.id,
+                        "Unicorn 2.x does not support Xtensa; using pure-Rust InterpXtensa backend"
+                    );
+                }
+                Box::new(InterpXtensa::new(profile)?)
             }
             #[cfg(feature = "unicorn")]
             (CpuEngine::Unicorn, SocArchConfig::ArmM) => {
@@ -334,7 +460,6 @@ impl SocBuilder {
             }
         };
 
-        let entry_addr = parse_u64_addr(&config.entry_addr)?;
         let machine = SimMachine::new(
             cpu,
             space,
@@ -363,8 +488,16 @@ fn infer_esp32_gpio_pins(config: &SocConfig) -> usize {
     let id = config.id.to_ascii_lowercase();
     let name = config.name.to_ascii_lowercase();
     let s = if id.starts_with("esp32") { &id } else { &name };
-    if s.starts_with("esp32p4") || s.starts_with("esp32-p4") {
+    if s.starts_with("esp32p4")
+        || s.starts_with("esp32-p4")
+        || s.starts_with("esp32s31")
+        || s.starts_with("esp32-s31")
+    {
         55
+    } else if s.starts_with("esp32s3") || s.starts_with("esp32-s3") {
+        49
+    } else if s.starts_with("esp32s2") || s.starts_with("esp32-s2") {
+        43
     } else if s.starts_with("esp32c61") || s.starts_with("esp32-c61") {
         30
     } else if s.starts_with("esp32c6") || s.starts_with("esp32-c6") {
@@ -375,6 +508,8 @@ fn infer_esp32_gpio_pins(config: &SocConfig) -> usize {
         28
     } else if s.starts_with("esp32c2") || s.starts_with("esp32-c2") {
         21
+    } else if s == "esp32" {
+        34
     } else {
         22
     }
@@ -538,7 +673,42 @@ fn build_peripheral(
                 .insert(p.name.clone(), adc.input_handle());
             Ok(Box::new(adc))
         }
-        "esp32c3.system" => Ok(Box::new(Esp32C3System::new(&p.name))),
+        "esp32c3.system" => {
+            if p.irqs.is_empty() {
+                Ok(Box::new(Esp32C3System::new(&p.name)))
+            } else {
+                let mut sw_irqs = [None; 4];
+                for (i, v) in p.irqs.iter().take(4).enumerate() {
+                    sw_irqs[i] = *v;
+                }
+                Ok(Box::new(Esp32C3System::with_sw_irqs(&p.name, sw_irqs)))
+            }
+        }
+        "esp32.rng" => {
+            let data_offset = param_u64(p, "data_offset", 0x0B0);
+            let seed = param_u64(p, "seed", 0xCAFE_BABE_1234_5678);
+            Ok(Box::new(Esp32Rng::new(&p.name, data_offset, seed)))
+        }
+        "esp32.wifi_mac" => Ok(Box::new(Esp32WifiMac::new(
+            &p.name,
+            p.irq,
+            devices.wifi.remove(&p.name),
+        ))),
+        "esp32.phy_stub" => {
+            let mut presets = HashMap::new();
+            for (k, v) in &p.params {
+                if let Some(off_str) = k.strip_prefix("preset_")
+                    && let (Ok(off), Ok(val)) = (parse_u64_addr(off_str), parse_u64_addr(v))
+                {
+                    presets.insert(off, val as u32);
+                }
+            }
+            if presets.is_empty() {
+                Ok(Box::new(Esp32PhyStub::new(&p.name)))
+            } else {
+                Ok(Box::new(Esp32PhyStub::with_presets(&p.name, presets)))
+            }
+        }
         "esp32c3.rtc_cntl" => Ok(Box::new(Esp32C3RtcCntl::new(&p.name))),
         "esp32.pcr" => Ok(Box::new(Esp32Pcr::new(
             &p.name,

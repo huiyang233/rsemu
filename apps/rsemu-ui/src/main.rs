@@ -8,6 +8,7 @@ mod board;
 mod catalog;
 mod components;
 mod elf_info;
+mod gdb_server;
 mod i18n;
 mod icons;
 mod logic;
@@ -18,9 +19,13 @@ mod sim_worker;
 mod view;
 
 use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rsemu_net::{NetProto, PortForward};
 use rune::{AppSpec, Pixels, TextEdit, Tx};
 
 use crate::board::{BoardConfig, BoardListItem, PeripheralKind, delete_board_file, list_boards};
@@ -28,9 +33,12 @@ use crate::catalog::{
     SocEntry, delete_soc_json, import_soc_json_file, read_soc_json, save_soc_json, scan_soc_catalog,
 };
 use crate::elf_info::find_symbol_addr;
+use crate::gdb_server::{GdbPollAction, GdbServer};
 use crate::i18n::Language;
 use crate::project::{ProjectConfig, SavedBreakpoint};
-use crate::settings::{ThemeMode, UiSettings};
+use crate::settings::{
+    DnsEntrySetting, PortForwardSetting, ThemeMode, UiSettings, WifiApSetting, WifiSecuritySetting,
+};
 use crate::sim_host::{BoardPreset, OLED_HEIGHT, OLED_WIDTH, SimHost, SpeedMode, repo_root};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -39,6 +47,7 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 pub enum Section {
     Soc,
     Board,
+    Environment,
     #[default]
     Debug,
     Settings,
@@ -56,6 +65,81 @@ pub enum DebugTab {
     #[default]
     Overview,
     Debugger,
+    Network,
+}
+
+/// Protocol filter pill active in `DebugTab::Network`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetProtoFilter {
+    #[default]
+    All,
+    Mgmt80211,
+    Eapol,
+    Dhcp,
+    Dns,
+    Tcp,
+    Udp,
+    Icmp,
+}
+
+impl NetProtoFilter {
+    pub const ALL: [Self; 8] = [
+        Self::All,
+        Self::Mgmt80211,
+        Self::Eapol,
+        Self::Dhcp,
+        Self::Dns,
+        Self::Tcp,
+        Self::Udp,
+        Self::Icmp,
+    ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::All => "net-flt-all",
+            Self::Mgmt80211 => "net-flt-80211",
+            Self::Eapol => "net-flt-eapol",
+            Self::Dhcp => "net-flt-dhcp",
+            Self::Dns => "net-flt-dns",
+            Self::Tcp => "net-flt-tcp",
+            Self::Udp => "net-flt-udp",
+            Self::Icmp => "net-flt-icmp",
+        }
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::All => crate::i18n::tr(lang, "全部", "All"),
+            Self::Mgmt80211 => "802.11",
+            Self::Eapol => "EAPOL",
+            Self::Dhcp => "DHCP",
+            Self::Dns => "DNS",
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::Icmp => "ICMP",
+        }
+    }
+
+    pub const fn matches(self, proto: NetProto) -> bool {
+        match self {
+            Self::All => true,
+            Self::Mgmt80211 => matches!(proto, NetProto::Mgmt80211),
+            Self::Eapol => matches!(proto, NetProto::Eapol),
+            Self::Dhcp => matches!(proto, NetProto::Dhcp),
+            Self::Dns => matches!(proto, NetProto::Dns),
+            Self::Tcp => matches!(proto, NetProto::Tcp),
+            Self::Udp => matches!(proto, NetProto::Udp),
+            Self::Icmp => matches!(proto, NetProto::Icmp),
+        }
+    }
+}
+
+/// Non-blocking HTTP GET probe response written by a background thread.
+#[derive(Debug, Clone, Default)]
+pub struct HttpProbeState {
+    pub loading: bool,
+    pub status: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,6 +147,13 @@ pub enum RightTab {
     #[default]
     Svd,
     Regs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConsoleTab {
+    #[default]
+    Uart,
+    Gdb,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +178,11 @@ pub struct AppState {
     pub board_subpage: BoardSubPage,
     pub debug_tab: DebugTab,
     pub right_tab: RightTab,
+    pub console_tab: ConsoleTab,
     pub settings: UiSettings,
+    pub settings_path: PathBuf,
+    pub gdb: GdbServer,
+    pub gdb_cmd_input: TextEdit,
     pub project_name: String,
     pub speed: SpeedMode,
     pub running: bool,
@@ -129,6 +224,29 @@ pub struct AppState {
     pub cached_svd_val: u32,
     pub mem_view_addr: u32,
     pub cached_hexdump: String,
+
+    // Global Environment editor inputs
+    pub env_ap_ssid: TextEdit,
+    pub env_ap_password: TextEdit,
+    pub env_ap_channel: TextEdit,
+    pub env_ap_rssi: TextEdit,
+    pub env_ap_wpa2: bool,
+    pub env_gw_ip: TextEdit,
+    pub env_subnet_prefix: TextEdit,
+    pub env_lease_ip: TextEdit,
+    pub env_softap_password: TextEdit,
+    pub env_fwd_host: TextEdit,
+    pub env_fwd_mcu: TextEdit,
+    pub env_dns_host: TextEdit,
+    pub env_dns_ip: TextEdit,
+
+    // Network debug view state
+    pub net_proto_filter: NetProtoFilter,
+    pub net_selected_seq: Option<u64>,
+    pub net_fwd_host_input: TextEdit,
+    pub net_fwd_mcu_input: TextEdit,
+    pub net_probe_path_input: TextEdit,
+    pub http_probe: Arc<Mutex<HttpProbeState>>,
 }
 
 impl Default for AppState {
@@ -139,16 +257,34 @@ impl Default for AppState {
 
 impl AppState {
     pub fn new() -> Self {
+        Self::new_with_options(repo_root().join("configs/ui_settings.json"), true)
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(settings_path: PathBuf) -> Self {
+        Self::new_with_options(settings_path, false)
+    }
+
+    fn new_with_options(settings_path: PathBuf, bind_gdb_tcp: bool) -> Self {
         let root = repo_root();
-        let settings = UiSettings::load(&root.join("configs/ui_settings.json"));
+        let settings = UiSettings::load(&settings_path);
+        let env_gw_ip = TextEdit::new(settings.env.gateway_ip.clone());
+        let env_subnet_prefix = TextEdit::new(settings.env.subnet_prefix.to_string());
+        let env_lease_ip = TextEdit::new(settings.env.lease_ip.clone());
+        let env_softap_password = TextEdit::new(settings.env.softap_password.clone());
         let catalog = scan_soc_catalog(&root);
         let boards = list_boards(&root);
+        let gdb = GdbServer::new(bind_gdb_tcp);
         let mut s = Self {
             section: Section::Debug,
             board_subpage: BoardSubPage::List,
             debug_tab: DebugTab::Overview,
             right_tab: RightTab::Svd,
+            console_tab: ConsoleTab::Uart,
             settings,
+            settings_path,
+            gdb,
+            gdb_cmd_input: TextEdit::new(""),
             project_name: "stm32f407-demo".to_string(),
             speed: SpeedMode::RealTime,
             running: false,
@@ -182,15 +318,40 @@ impl AppState {
             cached_svd_val: 0,
             mem_view_addr: 0x0800_0000,
             cached_hexdump: String::new(),
+            env_ap_ssid: TextEdit::new(""),
+            env_ap_password: TextEdit::new(""),
+            env_ap_channel: TextEdit::new("6"),
+            env_ap_rssi: TextEdit::new("-45"),
+            env_ap_wpa2: false,
+            env_gw_ip,
+            env_subnet_prefix,
+            env_lease_ip,
+            env_softap_password,
+            env_fwd_host: TextEdit::new("18080"),
+            env_fwd_mcu: TextEdit::new("80"),
+            env_dns_host: TextEdit::new(""),
+            env_dns_ip: TextEdit::new(""),
+            net_proto_filter: NetProtoFilter::All,
+            net_selected_seq: None,
+            net_fwd_host_input: TextEdit::new("18081"),
+            net_fwd_mcu_input: TextEdit::new("80"),
+            net_probe_path_input: TextEdit::new("/"),
+            http_probe: Arc::new(Mutex::new(HttpProbeState::default())),
         };
-        // Automatically restore the last saved project if it still exists on disk.
-        let restored = s
+        // Automatically restore the last saved project, else last board (+ optional firmware).
+        let restored_proj = s
             .settings
             .last_project
             .as_deref()
             .is_some_and(|p| Path::new(p).exists())
             && s.try_load_last_project_silent();
-        if !restored {
+        let restored_board = !restored_proj
+            && s.settings
+                .last_board
+                .as_deref()
+                .is_some_and(|p| Path::new(p).exists())
+            && s.try_load_last_board_silent();
+        if !restored_proj && !restored_board {
             s.select_preset(BoardPreset::Stm32f4);
         }
         s.open_soc_in_editor("stm32f407");
@@ -274,9 +435,55 @@ impl AppState {
     }
 
     fn persist_settings(&self) {
-        let _ = self
-            .settings
-            .save(&repo_root().join("configs/ui_settings.json"));
+        let _ = self.settings.save(&self.settings_path);
+    }
+
+    fn sync_env_inputs_if_valid(&mut self) {
+        let gw = self.env_gw_ip.text.trim();
+        if gw.parse::<std::net::Ipv4Addr>().is_ok() {
+            self.settings.env.gateway_ip = gw.to_string();
+        }
+        let lease = self.env_lease_ip.text.trim();
+        if lease.parse::<std::net::Ipv4Addr>().is_ok() {
+            self.settings.env.lease_ip = lease.to_string();
+        }
+        if let Ok(prefix) = self.env_subnet_prefix.text.trim().parse::<u8>()
+            && (1..=30).contains(&prefix)
+        {
+            self.settings.env.subnet_prefix = prefix;
+        }
+        self.settings.env.softap_password = self.env_softap_password.text.trim().to_string();
+    }
+
+    pub fn open_gdb_console(&mut self) {
+        self.section = Section::Debug;
+        self.debug_tab = DebugTab::Overview;
+        self.console_tab = ConsoleTab::Gdb;
+    }
+
+    pub fn send_gdb_command(&mut self, tx: &mut Tx) {
+        let cmd = self.gdb_cmd_input.text.clone();
+        self.gdb_cmd_input = TextEdit::new("");
+        if cmd.trim().is_empty() {
+            return;
+        }
+        let action = if let Some(host) = &mut self.host {
+            self.gdb.exec_console_cmd(&cmd, host, &mut self.running)
+        } else {
+            self.gdb.log("(gdb) No active target.");
+            GdbPollAction::Changed
+        };
+        self.apply_gdb_action(action, tx);
+    }
+
+    fn apply_gdb_action(&mut self, action: GdbPollAction, tx: &mut Tx) {
+        match action {
+            GdbPollAction::None => {}
+            GdbPollAction::Changed => self.sync_caches(),
+            GdbPollAction::StartMachine => self.start_machine(tx),
+            GdbPollAction::PauseMachine => self.pause_machine(),
+            GdbPollAction::ResetMachine => self.stop_and_reset(),
+        }
     }
 
     pub fn start_machine(&mut self, tx: &mut Tx) {
@@ -286,17 +493,29 @@ impl AppState {
         let trace = self.should_trace_mmio();
         let speed = self.speed;
         if let Some(host) = &mut self.host {
+            let pc = host.telemetry.pc;
             host.start_async(speed, trace);
             self.running = true;
+            self.gdb.log(format!(
+                "(gdb) continue (from PC=0x{pc:08X}, {})",
+                speed.label()
+            ));
             tx.wake_after(FRAME_INTERVAL);
         }
     }
 
     pub fn pause_machine(&mut self) {
+        let was_running = self.running;
         self.running = false;
         if let Some(host) = &mut self.host {
             host.stop_async();
             host.telemetry.stop_label = "PAUSED".to_string();
+            if was_running {
+                self.gdb.log(format!(
+                    "[GDB] Program paused at 0x{:08X} ({} insns, {} us)",
+                    host.telemetry.pc, host.telemetry.total_insns, host.telemetry.virtual_time_us
+                ));
+            }
         }
         self.sync_caches();
     }
@@ -307,10 +526,17 @@ impl AppState {
             host.stop_async();
             match host.reset() {
                 Ok(()) => {
+                    self.gdb.log(format!(
+                        "(gdb) monitor reset -> PC=0x{:08X} SP=0x{:08X}",
+                        host.telemetry.pc, host.telemetry.sp
+                    ));
                     self.dismiss_toast();
                     self.sync_caches();
                 }
-                Err(err) => self.show_error(err),
+                Err(err) => {
+                    self.gdb.log(format!("[GDB] Reset error: {err}"));
+                    self.show_error(err);
+                }
             }
         }
     }
@@ -318,10 +544,366 @@ impl AppState {
     pub fn select_preset(&mut self, preset: BoardPreset) {
         self.pause_machine();
         self.project_name = format!("{}-demo", preset.soc_name());
-        match SimHost::load_preset(preset) {
+        match SimHost::load_preset_with_env(preset, &self.settings.env) {
             Ok(host) => self.install_host(host),
             Err(err) => self.show_error(err),
         }
+    }
+
+    // ── Global Environment (Virtual Wi-Fi & Network) ────────────────────────
+
+    pub fn env_add_ap(&mut self) {
+        let ssid = self.env_ap_ssid.text.trim().to_string();
+        if ssid.is_empty() {
+            self.show_error("AP SSID cannot be empty");
+            return;
+        }
+        let security = if self.env_ap_wpa2 {
+            WifiSecuritySetting::Wpa2Psk
+        } else {
+            WifiSecuritySetting::Open
+        };
+        let password = self.env_ap_password.text.trim().to_string();
+        if security == WifiSecuritySetting::Wpa2Psk && password.len() < 8 {
+            self.show_error("WPA2-PSK password must be at least 8 characters");
+            return;
+        }
+        let channel = self
+            .env_ap_channel
+            .text
+            .trim()
+            .parse::<u8>()
+            .unwrap_or(1)
+            .clamp(1, 14);
+        let rssi = self
+            .env_ap_rssi
+            .text
+            .trim()
+            .parse::<i8>()
+            .unwrap_or(-45)
+            .clamp(-100, -10);
+        self.settings.env.aps.push(WifiApSetting {
+            ssid,
+            security,
+            password,
+            channel,
+            rssi,
+            enabled: true,
+        });
+        self.env_ap_ssid = TextEdit::new("");
+        self.env_ap_password = TextEdit::new("");
+        self.sync_env_inputs_if_valid();
+        self.persist_settings();
+        self.show_info(self.tr_str("已添加热点", "Added virtual AP"));
+    }
+
+    pub fn env_toggle_ap(&mut self, idx: usize) {
+        if let Some(ap) = self.settings.env.aps.get_mut(idx) {
+            ap.enabled = !ap.enabled;
+            self.sync_env_inputs_if_valid();
+            self.persist_settings();
+        }
+    }
+
+    pub fn env_toggle_ap_security(&mut self, idx: usize) {
+        if let Some(ap) = self.settings.env.aps.get_mut(idx) {
+            ap.security = ap.security.toggle();
+            self.sync_env_inputs_if_valid();
+            self.persist_settings();
+        }
+    }
+
+    pub fn env_delete_ap(&mut self, idx: usize) {
+        if idx < self.settings.env.aps.len() {
+            self.settings.env.aps.remove(idx);
+            self.sync_env_inputs_if_valid();
+            self.persist_settings();
+        }
+    }
+
+    pub fn env_toggle_nat(&mut self) {
+        self.settings.env.enable_internet_nat = !self.settings.env.enable_internet_nat;
+        self.sync_env_inputs_if_valid();
+        self.persist_settings();
+    }
+
+    pub fn env_toggle_softap(&mut self) {
+        self.settings.env.join_mcu_softap = !self.settings.env.join_mcu_softap;
+        self.sync_env_inputs_if_valid();
+        self.persist_settings();
+    }
+
+    pub fn env_add_port_forward(&mut self) {
+        let Ok(host_port) = self.env_fwd_host.text.trim().parse::<u16>() else {
+            self.show_error("Invalid host port");
+            return;
+        };
+        let Ok(mcu_port) = self.env_fwd_mcu.text.trim().parse::<u16>() else {
+            self.show_error("Invalid MCU port");
+            return;
+        };
+        if host_port == 0 || mcu_port == 0 {
+            self.show_error("Ports must be 1..=65535");
+            return;
+        }
+        self.settings
+            .env
+            .port_forwards
+            .retain(|p| p.host_port != host_port);
+        self.settings.env.port_forwards.push(PortForwardSetting {
+            host_port,
+            mcu_port,
+        });
+        self.sync_env_inputs_if_valid();
+        self.persist_settings();
+        self.show_info(format!("127.0.0.1:{host_port} → MCU:{mcu_port}"));
+    }
+
+    pub fn env_remove_port_forward(&mut self, idx: usize) {
+        if idx < self.settings.env.port_forwards.len() {
+            self.settings.env.port_forwards.remove(idx);
+            self.sync_env_inputs_if_valid();
+            self.persist_settings();
+        }
+    }
+
+    pub fn env_add_dns_entry(&mut self) {
+        let hostname = self.env_dns_host.text.trim().to_string();
+        let ip = self.env_dns_ip.text.trim().to_string();
+        if hostname.is_empty() || ip.parse::<std::net::Ipv4Addr>().is_err() {
+            self.show_error("Invalid DNS hostname or IPv4 address");
+            return;
+        }
+        self.settings
+            .env
+            .dns_entries
+            .retain(|d| d.hostname != hostname);
+        self.settings
+            .env
+            .dns_entries
+            .push(DnsEntrySetting { hostname, ip });
+        self.env_dns_host = TextEdit::new("");
+        self.env_dns_ip = TextEdit::new("");
+        self.sync_env_inputs_if_valid();
+        self.persist_settings();
+        self.show_info(self.tr_str("已添加 DNS 记录", "Added DNS override"));
+    }
+
+    pub fn env_remove_dns_entry(&mut self, idx: usize) {
+        if idx < self.settings.env.dns_entries.len() {
+            self.settings.env.dns_entries.remove(idx);
+            self.sync_env_inputs_if_valid();
+            self.persist_settings();
+        }
+    }
+
+    pub fn env_apply_and_save(&mut self) {
+        let mut next_env = self.settings.env.clone();
+        next_env.gateway_ip = self.env_gw_ip.text.trim().to_string();
+        next_env.lease_ip = self.env_lease_ip.text.trim().to_string();
+        next_env.softap_password = self.env_softap_password.text.trim().to_string();
+        match self.env_subnet_prefix.text.trim().parse::<u8>() {
+            Ok(prefix) => next_env.subnet_prefix = prefix,
+            Err(_) => {
+                self.show_error("Invalid subnet prefix (1..=30)");
+                return;
+            }
+        }
+        if let Err(err) = next_env.to_wifi_config() {
+            self.show_error(err);
+            return;
+        }
+        self.settings.env = next_env.clone();
+        self.persist_settings();
+        if let Some(host) = &mut self.host {
+            if let Err(err) = host.apply_env_wifi(&next_env) {
+                self.show_error(err);
+                return;
+            }
+            self.running = false;
+            self.sync_caches();
+        }
+        self.show_info(self.tr_str("已保存并应用虚拟网络设置", "Saved & applied network env"));
+    }
+
+    // ── Network Debug actions ───────────────────────────────────────────────
+
+    pub fn net_force_deauth(&mut self) {
+        let sent = if let Some(m) = self.host.as_ref().and_then(|h| h.wifi_medium.as_ref())
+            && let Ok(mut w) = m.lock()
+        {
+            w.force_deauth();
+            true
+        } else {
+            false
+        };
+        if sent {
+            self.show_toast(
+                ToastKind::Info,
+                self.tr_str("已触发 Deauth", "Deauth Sent"),
+                self.tr_str("MCU 将重新关联热点", "MCU will re-associate"),
+            );
+        }
+    }
+
+    pub fn net_toggle_offline(&mut self) {
+        let next = if let Some(m) = self.host.as_ref().and_then(|h| h.wifi_medium.as_ref())
+            && let Ok(mut w) = m.lock()
+        {
+            let next = !w.is_offline();
+            w.set_offline(next);
+            Some(next)
+        } else {
+            None
+        };
+        if let Some(offline) = next {
+            self.show_toast(
+                if offline {
+                    ToastKind::Warning
+                } else {
+                    ToastKind::Success
+                },
+                if offline {
+                    self.tr_str("已模拟断网", "Offline Simulated")
+                } else {
+                    self.tr_str("网络已恢复", "Network Restored")
+                },
+                if offline {
+                    self.tr_str("已暂停转发所有无线数据帧", "Dropping virtual radio frames")
+                } else {
+                    self.tr_str("无线链路已恢复转发", "Virtual radio link resumed")
+                },
+            );
+        }
+    }
+
+    pub fn net_export_pcap(&mut self) {
+        let out_path = repo_root().join("configs/capture.pcap");
+        let res = self
+            .host
+            .as_ref()
+            .and_then(|h| h.wifi_medium.as_ref())
+            .ok_or_else(|| "No active virtual Wi-Fi interface".to_string())
+            .and_then(|m| {
+                m.lock()
+                    .map_err(|_| "Wi-Fi medium lock poisoned".to_string())?
+                    .export_pcap(&out_path)
+            });
+        match res {
+            Ok(count) => {
+                self.show_info(format!(
+                    "Exported {count} packets -> {}",
+                    out_path.display()
+                ));
+            }
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub fn net_clear_packets(&mut self) {
+        if let Some(m) = self.host.as_ref().and_then(|h| h.wifi_medium.as_ref())
+            && let Ok(mut w) = m.lock()
+        {
+            w.clear_packets();
+            self.net_selected_seq = None;
+        }
+    }
+
+    pub fn net_add_port_forward(&mut self) {
+        let Ok(host_port) = self.net_fwd_host_input.text.trim().parse::<u16>() else {
+            self.show_error("Invalid host port");
+            return;
+        };
+        let Ok(mcu_port) = self.net_fwd_mcu_input.text.trim().parse::<u16>() else {
+            self.show_error("Invalid MCU port");
+            return;
+        };
+        let res = self
+            .host
+            .as_ref()
+            .and_then(|h| h.wifi_medium.as_ref())
+            .ok_or_else(|| "No active virtual Wi-Fi interface".to_string())
+            .and_then(|m| {
+                m.lock()
+                    .map_err(|_| "Wi-Fi medium lock poisoned".to_string())?
+                    .add_port_forward(PortForward {
+                        host_port,
+                        mcu_port,
+                    })
+            });
+        match res {
+            Ok(bound) => self.show_info(format!("127.0.0.1:{bound} → MCU:{mcu_port}")),
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub fn net_remove_port_forward(&mut self, host_port: u16) {
+        if let Some(m) = self.host.as_ref().and_then(|h| h.wifi_medium.as_ref())
+            && let Ok(mut w) = m.lock()
+        {
+            w.remove_port_forward(host_port);
+        }
+    }
+
+    pub fn net_send_http_probe(&mut self, tx: &mut Tx) {
+        let port = self
+            .host
+            .as_ref()
+            .and_then(|h| h.wifi_medium.as_ref())
+            .and_then(|m| m.lock().ok())
+            .and_then(|w| w.local_forward_ports().first().copied())
+            .or_else(|| self.settings.env.port_forwards.first().map(|p| p.host_port))
+            .unwrap_or(18080);
+
+        let raw_path = self.net_probe_path_input.text.trim().to_string();
+        let path = if raw_path.is_empty() {
+            "/".to_string()
+        } else if raw_path.starts_with('/') {
+            raw_path
+        } else {
+            format!("/{raw_path}")
+        };
+
+        let slot = Arc::clone(&self.http_probe);
+        if let Ok(mut st) = slot.lock() {
+            st.loading = true;
+            st.status = format!("GET http://127.0.0.1:{port}{path} ...");
+            st.body.clear();
+        }
+        tx.wake_after(Duration::from_millis(50));
+
+        std::thread::spawn(move || {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let timeout = Duration::from_secs(2);
+            let outcome = TcpStream::connect_timeout(&addr, timeout).and_then(|mut stream| {
+                let _ = stream.set_read_timeout(Some(timeout));
+                let _ = stream.set_write_timeout(Some(timeout));
+                let req = format!("GET {path} HTTP/1.0\r\nHost: esp32\r\n\r\n");
+                stream.write_all(req.as_bytes())?;
+                let mut buf = Vec::new();
+                let mut limited = stream.take(8192);
+                let _ = limited.read_to_end(&mut buf)?;
+                Ok(String::from_utf8_lossy(&buf).into_owned())
+            });
+            if let Ok(mut st) = slot.lock() {
+                st.loading = false;
+                match outcome {
+                    Ok(resp) => {
+                        let first_line = resp.lines().next().unwrap_or("OK").to_string();
+                        st.status = first_line;
+                        st.body = resp;
+                    }
+                    Err(err) => {
+                        st.status = format!("ERR: {err}");
+                        st.body.clear();
+                    }
+                }
+            }
+        });
+    }
+
+    const fn tr_str(&self, zh: &'static str, en: &'static str) -> &'static str {
+        crate::i18n::tr(self.settings.lang, zh, en)
     }
 
     // ── SoC JSON management ─────────────────────────────────────────────────
@@ -494,7 +1076,9 @@ impl AppState {
             Ok(cfg) => {
                 let root = repo_root();
                 let fw_path = if cfg.firmware.is_empty() {
-                    let preset = if cfg.is_riscv() {
+                    let preset = if cfg.soc.eq_ignore_ascii_case("esp32s3") {
+                        BoardPreset::Esp32s3
+                    } else if cfg.is_riscv() {
                         BoardPreset::Esp32c3
                     } else {
                         BoardPreset::Stm32f4
@@ -506,8 +1090,16 @@ impl AppState {
                 };
                 self.pause_machine();
                 self.project_name = cfg.name.clone();
-                match SimHost::load_custom(&cfg.soc, &fw_path, cfg.clone()) {
+                match SimHost::load_custom_with_env(
+                    &cfg.soc,
+                    &fw_path,
+                    cfg.clone(),
+                    &self.settings.env,
+                ) {
                     Ok(host) => {
+                        self.settings.last_board = Some(path.to_string_lossy().into_owned());
+                        self.settings.last_firmware = None;
+                        self.persist_settings();
                         self.install_host(host);
                         self.section = Section::Debug;
                         self.debug_tab = DebugTab::Overview;
@@ -518,6 +1110,46 @@ impl AppState {
             }
             Err(err) => self.show_error(err),
         }
+    }
+
+    fn try_load_last_board_silent(&mut self) -> bool {
+        let Some(raw_path) = self.settings.last_board.clone() else {
+            return false;
+        };
+        let path = PathBuf::from(&raw_path);
+        let Ok(cfg) = BoardConfig::load_json(&path) else {
+            return false;
+        };
+        let root = repo_root();
+        let override_fw = self
+            .settings
+            .last_firmware
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.exists());
+        let fw_path = if let Some(p) = override_fw {
+            p
+        } else if cfg.firmware.is_empty() {
+            let preset = if cfg.soc.eq_ignore_ascii_case("esp32s3") {
+                BoardPreset::Esp32s3
+            } else if cfg.is_riscv() {
+                BoardPreset::Esp32c3
+            } else {
+                BoardPreset::Stm32f4
+            };
+            root.join(preset.fw_rel_path())
+        } else {
+            let p = PathBuf::from(&cfg.firmware);
+            if p.is_absolute() { p } else { root.join(p) }
+        };
+        let Ok(host) =
+            SimHost::load_custom_with_env(&cfg.soc, &fw_path, cfg.clone(), &self.settings.env)
+        else {
+            return false;
+        };
+        self.project_name = cfg.name;
+        self.install_host(host);
+        true
     }
 
     pub fn delete_board(&mut self, name: &str, path: &Path) {
@@ -734,7 +1366,9 @@ impl AppState {
             return false;
         };
         let fw = PathBuf::from(&proj.firmware_path);
-        let Ok(mut host) = SimHost::load_custom(&proj.soc, &fw, proj.board) else {
+        let Ok(mut host) =
+            SimHost::load_custom_with_env(&proj.soc, &fw, proj.board, &self.settings.env)
+        else {
             return false;
         };
         for bp in proj.breakpoints {
@@ -758,7 +1392,8 @@ impl AppState {
             Ok(proj) => {
                 let fw = PathBuf::from(&proj.firmware_path);
                 self.pause_machine();
-                match SimHost::load_custom(&proj.soc, &fw, proj.board) {
+                match SimHost::load_custom_with_env(&proj.soc, &fw, proj.board, &self.settings.env)
+                {
                     Ok(mut host) => {
                         for bp in proj.breakpoints {
                             host.toggle_breakpoint(bp.addr, bp.label);
@@ -797,8 +1432,10 @@ impl AppState {
             ),
         };
         self.pause_machine();
-        match SimHost::load_custom(&soc, &path, board) {
+        match SimHost::load_custom_with_env(&soc, &path, board, &self.settings.env) {
             Ok(next) => {
+                self.settings.last_firmware = Some(path.to_string_lossy().into_owned());
+                self.persist_settings();
                 self.install_host(next);
                 self.show_info(format!("Loaded {}", path.display()));
             }
@@ -812,6 +1449,10 @@ impl AppState {
         self.pause_machine();
         if let Some(host) = &mut self.host {
             let _ = host.step_batch(insns);
+            self.gdb.log(format!(
+                "(gdb) stepi {insns} -> PC=0x{:08X} ({})",
+                host.telemetry.pc, host.telemetry.stop_label
+            ));
             self.sync_caches();
         }
     }
@@ -821,6 +1462,10 @@ impl AppState {
         if let Some(host) = &mut self.host {
             host.set_mmio_trace(true);
             host.run_demo_to_pass();
+            self.gdb.log(format!(
+                "(gdb) run-to-pass -> {} @ PC=0x{:08X} ({} insns)",
+                host.telemetry.stop_label, host.telemetry.pc, host.telemetry.total_insns
+            ));
             self.sync_caches();
         }
     }
@@ -935,14 +1580,38 @@ impl AppState {
 
     pub fn toggle_breakpoint(&mut self, addr: u32, label: Option<String>) {
         if let Some(host) = &mut self.host {
-            host.toggle_breakpoint(addr, label);
+            let aligned = addr & !1;
+            let existed = host.breakpoints.iter().any(|bp| bp.addr == aligned);
+            host.toggle_breakpoint(addr, label.clone());
+            let sym = label.map(|s| format!(" <{s}>")).unwrap_or_default();
+            if existed {
+                self.gdb
+                    .log(format!("[GDB] Breakpoint removed @ 0x{aligned:08X}{sym}"));
+            } else {
+                self.gdb
+                    .log(format!("[GDB] Breakpoint set @ 0x{aligned:08X}{sym}"));
+            }
         }
     }
 
     fn install_host(&mut self, host: SimHost) {
+        self.gdb.log(format!(
+            "[SIM] Loaded {} ({}, {} core{}) fw='{}' entry=0x{:08X} syms={}",
+            host.soc_name,
+            host.arch_tag,
+            host.core_count,
+            if host.core_count == 1 { "" } else { "s" },
+            host.fw_path.display(),
+            host.telemetry.pc,
+            host.symbols.len(),
+        ));
         self.oled_rev = u64::MAX;
         self.tft_rev = u64::MAX;
         self.dismiss_toast();
+        self.net_selected_seq = None;
+        if !host.has_network && self.debug_tab == DebugTab::Network {
+            self.debug_tab = DebugTab::Overview;
+        }
         self.mem_view_addr = host.mem_regions.first().map_or(0x0800_0000, |r| r.start);
         self.mem_addr_input = TextEdit::new(format!("0x{:08X}", self.mem_view_addr));
         self.fw_path_input = TextEdit::new(host.fw_path.to_string_lossy().into_owned());
@@ -1086,6 +1755,30 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // Wake while background HTTP GET probe is in flight so responses appear immediately.
+    if s.http_probe.lock().is_ok_and(|st| st.loading) {
+        tx.wake_after(Duration::from_millis(50));
+        changed = true;
+    }
+
+    // Poll non-blocking remote GDB RSP server (if listening).
+    if s.gdb.is_listening() {
+        let action = if let Some(host) = &mut s.host {
+            s.gdb.poll_remote(host, &mut s.running)
+        } else {
+            GdbPollAction::None
+        };
+        if action != GdbPollAction::None {
+            s.apply_gdb_action(action, tx);
+            changed = true;
+        }
+        tx.wake_after(if s.gdb.is_connected() || s.running {
+            FRAME_INTERVAL
+        } else {
+            Duration::from_millis(80)
+        });
+    }
+
     if !s.running {
         return changed;
     }
@@ -1099,6 +1792,14 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(FRAME_INTERVAL);
     } else {
         s.running = false;
+        if let Some(h) = &s.host {
+            s.gdb.notify_stopped(
+                &h.telemetry.stop_label,
+                h.telemetry.pc,
+                h.telemetry.active_symbol.as_deref(),
+                h.telemetry.fault.as_ref().map(|f| f.message.as_str()),
+            );
+        }
         s.sync_caches();
     }
     true

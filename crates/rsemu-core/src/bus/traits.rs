@@ -1,4 +1,5 @@
 use crate::bus::access::{AccessWidth, CanFrame};
+use crate::time::SimTimePs;
 
 // ---------------------------------------------------------------------------
 // Bus device traits — each bus type has its own trait reflecting its protocol
@@ -111,4 +112,29 @@ pub trait UsbDevice: Send {
     fn setup_packet(&mut self, pkt: &[u8]);
     fn data_in(&mut self, endpoint: u8, data: &[u8]);
     fn poll_data_out(&mut self, endpoint: u8) -> Option<Vec<u8>>;
+}
+
+/// Raw 802.11 frame delivered from a virtual wireless medium to an on-chip Wi-Fi MAC.
+#[derive(Debug, Clone)]
+pub struct WifiRxFrame {
+    /// Raw 802.11 MAC frame bytes (excluding FCS unless explicitly included).
+    pub data: Vec<u8>,
+    /// Simulated RSSI in dBm (e.g., -45).
+    pub rssi: i8,
+    /// 2.4 GHz Wi-Fi channel number (1..=14).
+    pub channel: u8,
+}
+
+/// Virtual 802.11 wireless medium attached to an on-chip Wi-Fi MAC peripheral.
+pub trait WifiMedium: Send {
+    /// Called when the MCU MAC transmits an 802.11 frame on `channel`.
+    fn tx_frame(&mut self, channel: u8, frame: &[u8]);
+    /// Polls for the next inbound 802.11 frame ready at `now_ps` (also drives virtual AP beacons / timers).
+    fn poll_rx(&mut self, now_ps: SimTimePs) -> Option<WifiRxFrame>;
+    /// Notifies the medium that the MCU radio tuned to `channel`.
+    fn set_channel(&mut self, _channel: u8) {}
+    /// Notifies the medium of the MCU's active station/AP MAC address.
+    fn set_mac(&mut self, _mac: [u8; 6]) {}
+    /// Resets medium state on MCU reset.
+    fn reset(&mut self) {}
 }

@@ -3,8 +3,10 @@
 //! (reusing `components::render_board_canvas`), and collapsible right SVD heatmap sidebar.
 
 mod debug_view;
+mod env_view;
 mod inspector;
 mod logic_view;
+mod network_view;
 mod peripherals_view;
 mod settings_view;
 mod soc_view;
@@ -13,7 +15,7 @@ pub mod theme;
 use rune::{Align, Cursor, Cx, El, ScrollSpec, Side, Tx, col, el, row, spacer, text, text_input};
 
 use crate::components::render_board_canvas;
-use crate::{AppState, DebugTab, Section, ToastKind, icons};
+use crate::{AppState, ConsoleTab, DebugTab, Section, ToastKind, icons};
 use theme::{
     UiCtx, badge, card, format_count, format_time_us, icon_btn, mono, palette, primary_btn, sans,
     secondary_btn, section_title, small_btn, status_color,
@@ -29,6 +31,7 @@ pub fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
     let main_content = match s.section {
         Section::Soc => soc_view::soc_library_view(s, &ctx),
         Section::Board => peripherals_view::board_section_view(s, &ctx),
+        Section::Environment => env_view::env_view(s, &ctx),
         Section::Debug => debug_section_view(s, &ctx),
         Section::Settings => settings_view::settings_view(s, &ctx),
     };
@@ -245,7 +248,33 @@ fn toolbar(s: &AppState, ctx: &UiCtx<'_>) -> El {
         .child(pause_btn)
         .child(stop_btn)
         .child(step_btn)
-        .child(badge("GDB :3333", p.text_muted, p.elevated))
+        .child({
+            let (dot_color, fg, bg) = if s.gdb.is_connected() {
+                (p.green, p.green, p.green_bg)
+            } else if s.gdb.is_listening() {
+                (p.accent, p.accent, p.accent_bg)
+            } else {
+                (p.text_muted, p.text_muted, p.elevated)
+            };
+            row()
+                .key("btn-gdb-badge")
+                .center_y()
+                .gap(5.0)
+                .px(8.0)
+                .h(24.0)
+                .radius(12.0)
+                .cursor(Cursor::Pointer)
+                .fill(bg)
+                .hover_fill(p.hover)
+                .on_press(|s: &mut AppState| s.open_gdb_console())
+                .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                .child(
+                    text(s.gdb.badge_text())
+                        .font(mono(10.0, 600.0))
+                        .color(fg)
+                        .single_line(),
+                )
+        })
 }
 
 fn left_nav_rail(s: &AppState, ctx: &UiCtx<'_>) -> El {
@@ -288,6 +317,11 @@ fn left_nav_rail(s: &AppState, ctx: &UiCtx<'_>) -> El {
         p.text_dim
     };
     let c_board = if s.section == Section::Board {
+        p.accent
+    } else {
+        p.text_dim
+    };
+    let c_env = if s.section == Section::Environment {
         p.accent
     } else {
         p.text_dim
@@ -340,6 +374,12 @@ fn left_nav_rail(s: &AppState, ctx: &UiCtx<'_>) -> El {
             icons::board(16.0, c_board),
         ))
         .child(nav_item(
+            "nav-env",
+            Section::Environment,
+            ctx.t("环境", "Env"),
+            icons::wifi(16.0, c_env),
+        ))
+        .child(nav_item(
             "nav-debug",
             Section::Debug,
             ctx.t("调试", "Debug"),
@@ -356,8 +396,9 @@ fn left_nav_rail(s: &AppState, ctx: &UiCtx<'_>) -> El {
 
 fn debug_section_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
     let p = ctx.p;
+    let has_network = s.host.as_ref().is_some_and(|h| h.has_network);
 
-    let tab_bar = row()
+    let mut tab_bar = row()
         .w_full()
         .gap(6.0)
         .center_y()
@@ -374,28 +415,42 @@ fn debug_section_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
             s.debug_tab == DebugTab::Debugger,
             p,
             |s: &mut AppState| s.set_debug_tab_debugger(),
-        ))
-        .child(spacer())
-        .child(
-            text(format!("{}: {}", ctx.t("工程", "Project"), s.project_name))
-                .font(mono(10.5, 500.0))
-                .color(p.text_muted),
-        );
+        ));
+    if has_network {
+        tab_bar = tab_bar.child(secondary_btn(
+            "dbg-tab-network",
+            ctx.t("网络", "Network"),
+            s.debug_tab == DebugTab::Network,
+            p,
+            |s: &mut AppState| s.debug_tab = DebugTab::Network,
+        ));
+    }
+    tab_bar = tab_bar.child(spacer().key("dbg-tab-spacer")).child(
+        text(format!("{}: {}", ctx.t("工程", "Project"), s.project_name))
+            .key("dbg-tab-project")
+            .font(mono(10.5, 500.0))
+            .color(p.text_muted),
+    );
 
     let body = match s.debug_tab {
-        DebugTab::Overview => debug_overview_tab(s, ctx),
+        DebugTab::Overview => debug_overview_tab(s, ctx).key("dbg-body-overview"),
         DebugTab::Debugger => {
             let logic_el = logic_view::logic_panel(s, ctx);
-            debug_view::debug_tab_body(s, ctx, logic_el)
+            debug_view::debug_tab_body(s, ctx, logic_el).key("dbg-body-debugger")
         }
+        DebugTab::Network if has_network => {
+            network_view::network_view(s, ctx).key("dbg-body-network")
+        }
+        DebugTab::Network => debug_overview_tab(s, ctx).key("dbg-body-overview"),
     };
 
     col()
+        .key("dbg-section-root")
         .w_full()
         .h_full()
         .min_h(0.0)
         .gap(8.0)
-        .child(tab_bar)
+        .child(tab_bar.key("dbg-tab-bar"))
         .child(body)
 }
 
@@ -519,12 +574,109 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
         None => card(p, ctx.t("板载外设面板", "BOARD PANEL"), col()),
     };
 
+    let is_gdb_tab = s.console_tab == ConsoleTab::Gdb;
     let uart_text = s
         .host
         .as_ref()
         .map(|h| h.telemetry.uart_text.as_str())
         .filter(|t| !t.is_empty())
-        .unwrap_or(ctx.t("(等待 UART 输出...)", "(waiting for UART TX...)"));
+        .unwrap_or(ctx.t("(等待 UART 输出...)", "(waiting for UART TX...)"))
+        .to_string();
+    let gdb_text = {
+        let raw = s.gdb.logs_text();
+        if raw.is_empty() {
+            ctx.t("(暂无 GDB 调试日志...)", "(no GDB logs yet...)")
+                .to_string()
+        } else {
+            raw
+        }
+    };
+
+    let console_body_text = if is_gdb_tab { gdb_text } else { uart_text };
+    let console_text_color = if is_gdb_tab {
+        p.text_dim
+    } else {
+        p.terminal_text
+    };
+
+    let input_bar = if is_gdb_tab {
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(28.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(p.elevated)
+                    .border(1.0, p.border)
+                    .center_y()
+                    .child(
+                        text_input(&s.gdb_cmd_input, mono(11.0, 400.0).lh(18.0))
+                            .key("gdb-cmd-input")
+                            .label("GDB command input")
+                            .single_line()
+                            .grow(1.0)
+                            .color(p.text)
+                            .placeholder(
+                                ctx.t(
+                                    "输入 GDB 命令 (help / info reg / b 0x... / c / si / x 0x...)...",
+                                    "GDB cmd (help / info reg / b 0x... / c / si / x 0x...)...",
+                                ),
+                                p.text_muted,
+                            )
+                            .on_edit(|s: &mut AppState| &mut s.gdb_cmd_input)
+                            .on_submit(|s: &mut AppState, tx: &mut Tx| s.send_gdb_command(tx)),
+                    ),
+            )
+            .child(primary_btn(
+                "btn-gdb-send",
+                ctx.t("执行", "Run"),
+                p,
+                |s: &mut AppState, tx: &mut Tx| s.send_gdb_command(tx),
+            ))
+    } else {
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(28.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(p.elevated)
+                    .border(1.0, p.border)
+                    .center_y()
+                    .child(
+                        text_input(&s.uart_input, mono(11.0, 400.0).lh(18.0))
+                            .key("uart-input")
+                            .label("UART RX input")
+                            .single_line()
+                            .grow(1.0)
+                            .color(p.text)
+                            .placeholder(
+                                ctx.t("输入命令回车发送...", "Type command & press Enter..."),
+                                p.text_muted,
+                            )
+                            .on_edit(|s: &mut AppState| &mut s.uart_input)
+                            .on_submit(|s: &mut AppState, _| s.send_uart_input()),
+                    ),
+            )
+            .child(primary_btn(
+                "btn-uart-send",
+                ctx.t("发送", "Send"),
+                p,
+                |s: &mut AppState| {
+                    s.send_uart_input();
+                },
+            ))
+    };
 
     let uart_card = col()
         .w_full()
@@ -540,17 +692,40 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(section_title(ctx.t("UART 终端", "UART TERMINAL"), p))
+                .child(
+                    row()
+                        .center_y()
+                        .gap(6.0)
+                        .child(small_btn(
+                            "console-tab-uart",
+                            ctx.t("串口 UART", "UART"),
+                            !is_gdb_tab,
+                            false,
+                            p,
+                            |s: &mut AppState| s.console_tab = ConsoleTab::Uart,
+                        ))
+                        .child(small_btn(
+                            "console-tab-gdb",
+                            ctx.t("GDB 日志", "GDB Log"),
+                            is_gdb_tab,
+                            false,
+                            p,
+                            |s: &mut AppState| s.console_tab = ConsoleTab::Gdb,
+                        )),
+                )
                 .child(small_btn(
                     "btn-clear-uart",
                     ctx.t("清空", "Clear"),
                     false,
                     false,
                     p,
-                    |s: &mut AppState| {
-                        if let Some(h) = &mut s.host {
-                            h.clear_uart();
+                    |s: &mut AppState| match s.console_tab {
+                        ConsoleTab::Uart => {
+                            if let Some(h) = &mut s.host {
+                                h.clear_uart();
+                            }
                         }
+                        ConsoleTab::Gdb => s.gdb.clear_logs(),
                     },
                 )),
         )
@@ -564,51 +739,13 @@ fn debug_overview_tab(s: &AppState, ctx: &UiCtx<'_>) -> El {
                 .fill(p.terminal)
                 .scroll(ScrollSpec { stick_bottom: true })
                 .child(
-                    text(uart_text)
+                    text(&console_body_text)
                         .font(mono(11.0, 400.0))
-                        .color(p.terminal_text)
+                        .color(console_text_color)
                         .wrap(),
                 ),
         )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h(28.0)
-                        .px(8.0)
-                        .radius(6.0)
-                        .fill(p.elevated)
-                        .border(1.0, p.border)
-                        .center_y()
-                        .child(
-                            text_input(&s.uart_input, mono(11.0, 400.0).lh(18.0))
-                                .key("uart-input")
-                                .label("UART RX input")
-                                .single_line()
-                                .grow(1.0)
-                                .color(p.text)
-                                .placeholder(
-                                    ctx.t("输入命令回车发送...", "Type command & press Enter..."),
-                                    p.text_muted,
-                                )
-                                .on_edit(|s: &mut AppState| &mut s.uart_input)
-                                .on_submit(|s: &mut AppState, _| s.send_uart_input()),
-                        ),
-                )
-                .child(primary_btn(
-                    "btn-uart-send",
-                    ctx.t("发送", "Send"),
-                    p,
-                    |s: &mut AppState| {
-                        s.send_uart_input();
-                    },
-                )),
-        );
+        .child(input_bar);
 
     col()
         .w_full()

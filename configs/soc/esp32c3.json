@@ -162,8 +162,22 @@
       "base": "0x60008800",
       "size": "0x800",
       "params": {
+        "word_0x044": "0x00123456",
+        "word_0x048": "0x00000200",
         "word_0x050": "0x000C0000"
       }
+    },
+    {
+      "name": "PHY_FE",
+      "ip": "esp32.phy_stub",
+      "base": "0x60005000",
+      "size": "0x1000"
+    },
+    {
+      "name": "PHY_BB",
+      "ip": "esp32.phy_stub",
+      "base": "0x6001D000",
+      "size": "0x1000"
     },
     {
       "name": "I2C_ANA_MST",
@@ -190,6 +204,7 @@
       "ip": "esp32c3.timg",
       "base": "0x6001F000",
       "size": "0x1000",
+      "irq": 32,
       "clock_domain": "apb"
     },
     {
@@ -197,6 +212,7 @@
       "ip": "esp32c3.timg",
       "base": "0x60020000",
       "size": "0x1000",
+      "irq": 34,
       "clock_domain": "apb"
     },
     {
@@ -205,9 +221,9 @@
       "base": "0x60023000",
       "size": "0x1000",
       "irqs": [
-        null,
-        null,
-        null
+        37,
+        38,
+        39
       ]
     },
     {
@@ -218,10 +234,32 @@
       "clock_domain": "apb"
     },
     {
+      "name": "RNG",
+      "ip": "esp32.rng",
+      "base": "0x60026000",
+      "size": "0x1000",
+      "params": {
+        "data_offset": "0x0B0"
+      }
+    },
+    {
+      "name": "WIFI_MAC",
+      "ip": "esp32.wifi_mac",
+      "base": "0x60033000",
+      "size": "0x1000",
+      "irq": 0
+    },
+    {
       "name": "SYSTEM",
       "ip": "esp32c3.system",
       "base": "0x600C0000",
-      "size": "0x1000"
+      "size": "0x1000",
+      "irqs": [
+        50,
+        51,
+        52,
+        53
+      ]
     }
   ],
   "intc_base": "0x600C2000",

@@ -16,7 +16,7 @@ pub use address_space::{
 };
 pub use bus::traits::{
     AnalogSink, AnalogSource, FrameUpdate, GpioListener, I2cSlave, ParallelDevice, SpiSlave,
-    UartDevice,
+    UartDevice, WifiMedium, WifiRxFrame,
 };
 pub use bus::{AccessWidth, CanFrame};
 pub use cpu_backend::{CpuBackend, RunContext, StepOutcome, StopReason};
@@ -26,7 +26,7 @@ pub use memory::{FirmwareImage, FirmwareSegment};
 pub use mmio::{DmaMemory, FallbackMmioBank, MmioBusAccess, MmioPeripheral, SimContext};
 pub use pacer::{PacingMode, RealTimePacer};
 pub use scheduler::{EventScheduler, EventToken, PeriphId, ScheduledEvent};
-pub use sim::{QuantumReport, SimMachine};
+pub use sim::{CoreSpec, QuantumReport, SimMachine};
 pub use target::{InterruptSpec, PeripheralSpec, RegisterSpec};
 pub use time::{
     ClockTree, SimTimePs, VirtualClock, cycles_to_ps, hz_to_period_ps, ms_to_ps, ns_to_ps,

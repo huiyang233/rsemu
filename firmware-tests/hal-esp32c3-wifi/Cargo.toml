@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "hal-esp32c3-wifi"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+esp-hal = { version = "1.2.3", features = ["esp32c3", "rt", "unstable"] }
+esp-alloc = { version = "0.11.0", features = ["esp32c3", "global-allocator"] }
+esp-rtos = { version = "0.4.0", features = ["esp32c3", "esp-radio", "esp-alloc"] }
+esp-radio = { version = "1.0.0-beta.1", features = ["esp32c3", "wifi", "esp-alloc"] }
+
+[profile.release]
+opt-level = "s"
+debug = 2
+lto = "fat"

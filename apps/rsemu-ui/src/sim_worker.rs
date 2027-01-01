@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use rsemu_core::{SimMachine, StopReason};
 use rsemu_soc::BoardHandles;
 
-use crate::sim_host::SpeedMode;
+use crate::sim_host::{ArchKind, SpeedMode};
 
 /// One virtual-time GPIO transition scheduled by the UI (e.g. KY-040 CLK/DT/SW edge).
 #[derive(Debug, Clone)]
@@ -76,7 +76,7 @@ impl SimWorker {
         handles: Arc<BoardHandles>,
         pin_levels: Arc<Mutex<HashMap<String, bool>>>,
         pin_edges: Arc<Mutex<VecDeque<(String, bool)>>>,
-        is_riscv: bool,
+        arch: ArchKind,
         breakpoints: Vec<u32>,
         mut speed: SpeedMode,
         mmio_trace: bool,
@@ -134,7 +134,7 @@ impl SimWorker {
                             publish(
                                 &snap_worker,
                                 &machine,
-                                is_riscv,
+                                arch,
                                 "BREAKPOINT",
                                 None,
                                 true,
@@ -147,7 +147,7 @@ impl SimWorker {
                                 publish(
                                     &snap_worker,
                                     &machine,
-                                    is_riscv,
+                                    arch,
                                     "FAULT",
                                     Some(msg),
                                     true,
@@ -159,7 +159,7 @@ impl SimWorker {
                                 publish(
                                     &snap_worker,
                                     &machine,
-                                    is_riscv,
+                                    arch,
                                     "HALTED",
                                     None,
                                     true,
@@ -168,15 +168,7 @@ impl SimWorker {
                                 break;
                             }
                             StopReason::Wfi => {
-                                publish(
-                                    &snap_worker,
-                                    &machine,
-                                    is_riscv,
-                                    "WFI",
-                                    None,
-                                    true,
-                                    &mut rev,
-                                );
+                                publish(&snap_worker, &machine, arch, "WFI", None, true, &mut rev);
                                 break;
                             }
                             StopReason::BudgetReached | StopReason::MmioStop => {}
@@ -186,7 +178,7 @@ impl SimWorker {
                         publish(
                             &snap_worker,
                             &machine,
-                            is_riscv,
+                            arch,
                             "ERROR",
                             Some(err),
                             true,
@@ -201,7 +193,7 @@ impl SimWorker {
                     publish(
                         &snap_worker,
                         &machine,
-                        is_riscv,
+                        arch,
                         "RUNNING",
                         None,
                         false,
@@ -325,7 +317,7 @@ fn drive_pin(
 fn publish(
     slot: &Arc<Mutex<WorkerSnapshot>>,
     machine: &SimMachine,
-    is_riscv: bool,
+    arch: ArchKind,
     stop_label: &str,
     fault_msg: Option<String>,
     halted: bool,
@@ -334,8 +326,8 @@ fn publish(
     *rev = rev.wrapping_add(1);
     let pc = machine.pc() as u32;
     let sp = machine.sp() as u32;
-    let reg_ids: &[u32] = if is_riscv {
-        &[
+    let reg_ids: &[u32] = match arch {
+        ArchKind::Riscv32 => &[
             u32::MAX,
             1,
             2,
@@ -354,16 +346,38 @@ fn publish(
             15,
             16,
             17,
-        ]
-    } else {
-        &[u32::MAX, 13, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        ],
+        ArchKind::Xtensa => &[
+            u32::MAX,
+            1,
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+        ],
+        ArchKind::ArmM => &[u32::MAX, 13, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
     };
     let reg_values: Vec<u32> = reg_ids
         .iter()
-        .map(|&id| {
+        .enumerate()
+        .map(|(i, &id)| {
             if id == u32::MAX {
                 pc
-            } else if (!is_riscv && id == 13) || (is_riscv && id == 2) {
+            } else if (i == 1 && matches!(arch, ArchKind::ArmM | ArchKind::Xtensa))
+                || (arch == ArchKind::Riscv32 && id == 2)
+            {
                 sp
             } else {
                 machine.read_reg(id).unwrap_or(0) as u32

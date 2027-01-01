@@ -9,10 +9,14 @@ use std::env;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rsemu_core::{FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, ms_to_ps};
+use rsemu_core::{
+    FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, PacingMode, WifiMedium, WifiRxFrame,
+    ms_to_ps,
+};
+use rsemu_net::{PortForward, VirtualWifiMedium, WifiConfig};
 use rsemu_peripherals::{LoopbackSpi, PinMapping, SharedDevice, Ssd1306I2c, St7789, VirtualUart};
 use rsemu_soc::schema::parse_u64_addr;
-use rsemu_soc::{BoardDevices, CpuEngine, SocBuilder};
+use rsemu_soc::{BoardDevices, CpuEngine, SocArchConfig, SocBuilder};
 
 struct RecordingI2c<T> {
     inner: SharedDevice<T>,
@@ -65,6 +69,34 @@ impl I2cSlave for SeqI2cSlave {
     fn reset(&mut self) {}
 }
 
+struct SharedWifi(Arc<Mutex<VirtualWifiMedium>>);
+
+impl WifiMedium for SharedWifi {
+    fn tx_frame(&mut self, channel: u8, frame: &[u8]) {
+        if let Ok(mut m) = self.0.lock() {
+            m.tx_frame(channel, frame);
+        }
+    }
+    fn poll_rx(&mut self, now_ps: u64) -> Option<WifiRxFrame> {
+        self.0.lock().ok()?.poll_rx(now_ps)
+    }
+    fn set_channel(&mut self, channel: u8) {
+        if let Ok(mut m) = self.0.lock() {
+            m.set_channel(channel);
+        }
+    }
+    fn set_mac(&mut self, mac: [u8; 6]) {
+        if let Ok(mut m) = self.0.lock() {
+            m.set_mac(mac);
+        }
+    }
+    fn reset(&mut self) {
+        if let Ok(mut m) = self.0.lock() {
+            m.reset();
+        }
+    }
+}
+
 struct CaptureGpio {
     log: Arc<Mutex<Vec<String>>>,
 }
@@ -100,6 +132,16 @@ struct Args {
     adc_in: Vec<(String, u8, u16)>,
     exti: Vec<(u8, bool)>,
     dump_mem: Vec<(u64, usize)>,
+    wifi_ap: Option<String>,
+    wifi_pass: Option<String>,
+    wifi_gw: Option<std::net::Ipv4Addr>,
+    wifi_ip: Option<std::net::Ipv4Addr>,
+    wifi_join_ap: bool,
+    net_fwd: Vec<PortForward>,
+    wifi_pcap: Option<std::path::PathBuf>,
+    realtime: bool,
+    rom_path: Option<std::path::PathBuf>,
+    smp_core1_entry: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -130,6 +172,16 @@ fn parse_args() -> Result<Args, String> {
     let mut adc_in = Vec::new();
     let mut exti = Vec::new();
     let mut dump_mem = Vec::new();
+    let mut wifi_ap = None;
+    let mut wifi_pass = None;
+    let mut wifi_gw = None;
+    let mut wifi_ip = None;
+    let mut wifi_join_ap = false;
+    let mut net_fwd = Vec::new();
+    let mut wifi_pcap = None;
+    let mut realtime = false;
+    let mut rom_path = None;
+    let mut smp_core1_entry = None;
 
     while let Some(flag) = it.next() {
         let mut next = || it.next().ok_or_else(|| format!("missing value for {flag}"));
@@ -233,6 +285,46 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|e| format!("dump len: {e}"))?;
                 dump_mem.push((addr, len));
             }
+            "--wifi-ap" => wifi_ap = Some(next()?),
+            "--wifi-pass" => wifi_pass = Some(next()?),
+            "--wifi-gw" => {
+                wifi_gw = Some(
+                    next()?
+                        .parse::<std::net::Ipv4Addr>()
+                        .map_err(|e| format!("wifi-gw: {e}"))?,
+                )
+            }
+            "--wifi-ip" => {
+                wifi_ip = Some(
+                    next()?
+                        .parse::<std::net::Ipv4Addr>()
+                        .map_err(|e| format!("wifi-ip: {e}"))?,
+                )
+            }
+            "--wifi-join-ap" => wifi_join_ap = true,
+            "--net-fwd" => {
+                let spec = next()?;
+                let parts: Vec<&str> = spec.split(':').collect();
+                if parts.len() != 2 {
+                    return Err(format!(
+                        "invalid --net-fwd '{spec}', expected HOST_PORT:MCU_PORT"
+                    ));
+                }
+                let host_port = parts[0]
+                    .parse::<u16>()
+                    .map_err(|e| format!("host port: {e}"))?;
+                let mcu_port = parts[1]
+                    .parse::<u16>()
+                    .map_err(|e| format!("mcu port: {e}"))?;
+                net_fwd.push(PortForward {
+                    host_port,
+                    mcu_port,
+                });
+            }
+            "--wifi-pcap" => wifi_pcap = Some(std::path::PathBuf::from(next()?)),
+            "--realtime" => realtime = true,
+            "--rom" => rom_path = Some(std::path::PathBuf::from(next()?)),
+            "--smp-core1-entry" => smp_core1_entry = Some(parse_u64_addr(&next()?)?),
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
@@ -260,6 +352,16 @@ fn parse_args() -> Result<Args, String> {
         adc_in,
         exti,
         dump_mem,
+        wifi_ap,
+        wifi_pass,
+        wifi_gw,
+        wifi_ip,
+        wifi_join_ap,
+        net_fwd,
+        wifi_pcap,
+        realtime,
+        rom_path,
+        smp_core1_entry,
     })
 }
 
@@ -316,7 +418,7 @@ fn resolve_soc_path(soc: &str) -> Result<std::path::PathBuf, String> {
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/soc");
     let filename = format!("{soc}.json");
-    for sub in ["", "stm32f1", "stm32f4", "stm32g4", "esp32"] {
+    for sub in ["esp32", "stm32f1", "stm32f4", "stm32g4", ""] {
         let candidate = if sub.is_empty() {
             root.join(&filename)
         } else {
@@ -421,6 +523,46 @@ fn main() -> Result<(), String> {
             ));
     }
 
+    if let Some(path) = &args.rom_path {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("failed to read --rom '{}': {e}", path.display()))?;
+        devices.rom_image = Some(bytes);
+    }
+
+    let mut wifi_ref: Option<Arc<Mutex<VirtualWifiMedium>>> = None;
+    let enable_wifi = args.wifi_ap.is_some()
+        || args.wifi_pass.is_some()
+        || args.wifi_gw.is_some()
+        || args.wifi_ip.is_some()
+        || args.wifi_join_ap
+        || !args.net_fwd.is_empty()
+        || args.wifi_pcap.is_some();
+    if enable_wifi {
+        let mut wifi_cfg = WifiConfig {
+            ap_ssid: args.wifi_ap.clone(),
+            ap_password: args.wifi_pass.clone(),
+            softap_password: args.wifi_pass.clone(),
+            join_mcu_softap: args.wifi_join_ap,
+            port_forwards: args.net_fwd.clone(),
+            pcap_path: args.wifi_pcap.clone(),
+            ..WifiConfig::default()
+        };
+        if let Some(gw) = args.wifi_gw {
+            wifi_cfg.gateway_ip = gw;
+        }
+        if let Some(ip) = args.wifi_ip {
+            wifi_cfg.lease_ip = ip;
+        }
+        if wifi_cfg.ap_ssid.is_none() && !wifi_cfg.join_mcu_softap {
+            wifi_cfg.ap_ssid = Some("rsemu-wifi".to_string());
+        }
+        let medium = Arc::new(Mutex::new(VirtualWifiMedium::new(wifi_cfg)?));
+        wifi_ref = Some(medium.clone());
+        devices
+            .wifi
+            .insert("WIFI_MAC".to_string(), Box::new(SharedWifi(medium)));
+    }
+
     let engine = match args.backend.as_str() {
         "interp" => CpuEngine::Interp,
         #[cfg(feature = "unicorn")]
@@ -439,7 +581,7 @@ fn main() -> Result<(), String> {
             .address_space_mut()
             .load_bytes(seg.load_address, &seg.bytes)?;
     }
-    if config.arch == rsemu_soc::SocArchConfig::Riscv32
+    if (config.arch == SocArchConfig::Riscv32 || config.arch == SocArchConfig::Xtensa)
         && args.load_addr.is_none()
         && let Some(ep) = image.entry_point()
     {
@@ -461,6 +603,12 @@ fn main() -> Result<(), String> {
     }
 
     machine.reset()?;
+    if let Some(core1_ep) = args.smp_core1_entry {
+        machine.start_core(1, Some(core1_ep))?;
+    }
+    if args.realtime {
+        machine.set_pacing_mode(PacingMode::RealTime);
+    }
     if !args.uart_rx.is_empty() {
         uart_handle.push_rx(&args.uart_rx);
     }
@@ -506,6 +654,7 @@ fn main() -> Result<(), String> {
     let gpios = gpio_log.lock().map(|v| v.clone()).unwrap_or_default();
 
     println!("soc={}", config.id);
+    println!("cores={}", machine.core_count());
     println!("backend={}", args.backend);
     println!("stop_reason={stop_reason:?}");
     println!("insns={}", machine.total_insns());
@@ -520,7 +669,7 @@ fn main() -> Result<(), String> {
             println!("r{i}=0x{v:08x}");
         }
     }
-    if config.arch == rsemu_soc::SocArchConfig::Riscv32 {
+    if config.arch == SocArchConfig::Riscv32 {
         for i in 10..14u32 {
             if let Ok(v) = machine.read_reg(i) {
                 println!("a{}=0x{v:08x}", i - 10);
@@ -558,6 +707,17 @@ fn main() -> Result<(), String> {
         println!("ssd1306_bytes_written={bytes_written}");
         println!("ssd1306_nonzero_bytes={nonzero}");
         println!("ssd1306_frame_ready={frame_ready}");
+    }
+    if let Some(w) = wifi_ref
+        && let Ok(m) = w.lock()
+    {
+        println!("wifi_sta_associated={}", m.sta_associated());
+        println!("wifi_wpa2_auth={}", m.wpa2_authenticated());
+        println!(
+            "wifi_mcu_ip={}",
+            m.mcu_ip().map(|ip| ip.to_string()).unwrap_or_default()
+        );
+        println!("wifi_softap_associated={}", m.softap_associated());
     }
 
     for (addr, len) in &args.dump_mem {

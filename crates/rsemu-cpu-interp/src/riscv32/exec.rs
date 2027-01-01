@@ -97,7 +97,9 @@ impl CsrState {
             0x344 => self.mip,
             0x3A0..=0x3A3 => self.pmpcfg[(addr - 0x3A0) as usize],
             0x3B0..=0x3BF => self.pmpaddr[(addr - 0x3B0) as usize],
-            0xB00 | 0xC00 => live_retired.wrapping_add_signed(self.cycle_offset) as u32,
+            0x7E2 | 0x802 | 0xB00 | 0xC00 => {
+                live_retired.wrapping_add_signed(self.cycle_offset) as u32
+            }
             0xB80 | 0xC80 => (live_retired.wrapping_add_signed(self.cycle_offset) >> 32) as u32,
             0xB02 | 0xC02 => live_retired.wrapping_add_signed(self.instret_offset) as u32,
             0xB82 | 0xC82 => (live_retired.wrapping_add_signed(self.instret_offset) >> 32) as u32,
@@ -131,7 +133,7 @@ impl CsrState {
             0x344 => self.mip = val,
             0x3A0..=0x3A3 => self.pmpcfg[(addr - 0x3A0) as usize] = val,
             0x3B0..=0x3BF => self.pmpaddr[(addr - 0x3B0) as usize] = val,
-            0xB00 => set_counter_lo(&mut self.cycle_offset, live_retired, val),
+            0x7E2 | 0xB00 => set_counter_lo(&mut self.cycle_offset, live_retired, val),
             0xB80 => set_counter_hi(&mut self.cycle_offset, live_retired, val),
             0xB02 => set_counter_lo(&mut self.instret_offset, live_retired, val),
             0xB82 => set_counter_hi(&mut self.instret_offset, live_retired, val),

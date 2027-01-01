@@ -624,13 +624,27 @@ def generate_esp32_riscv(reg: Path, rom_sys_dir: Path) -> int:
                 entry["params"] = params
             periphs.append(entry)
 
-        add("SYSTEM", "esp32c3.system", "SYSTEM", "0x1000")
+        sys_irqs = [50, 51, 52, 53] if chip_id == "esp32c3" else None
+        if sys_irqs and "SYSTEM" in bases:
+            periphs.append({
+                "name": "SYSTEM",
+                "ip": "esp32c3.system",
+                "base": hex_u64(bases["SYSTEM"]),
+                "size": "0x1000",
+                "irqs": sys_irqs,
+            })
+        else:
+            add("SYSTEM", "esp32c3.system", "SYSTEM", "0x1000")
         add("RTC_CNTL", "esp32c3.rtc_cntl", "RTC_CNTL", "0x800")
         add("PCR", "esp32.pcr", "PCR", "0x1000", params={"sysclk_offset": hex(pcr_off), "xtal_mhz": str(xtal_mhz)})
         add("PMU", "esp32.pmu", "PMU", "0x800")
         add("LP_TIMER", "esp32.lp_timer", "LP_TIMER", "0x400", params={"freq_hz": "136000"})
         add("LP_WDT", "esp32.lp_wdt", "LP_WDT", "0x400")
         add("I2C_ANA_MST", "esp32.i2c_ana_mst", "I2C_ANA_MST", "0x100")
+        if chip_id == "esp32c3":
+            efuse_words = dict(efuse_words)
+            efuse_words.setdefault("word_0x044", "0x00123456")
+            efuse_words.setdefault("word_0x048", "0x00000200")
         add("EFUSE", "esp32c3.efuse", "EFUSE", "0x800", params=efuse_words or None)
         add("UART0", "esp32c3.uart", "UART0", "0x400", "UART0", "apb")
         add("UART1", "esp32c3.uart", "UART1", "0x400", "UART1", "apb")
@@ -648,6 +662,35 @@ def generate_esp32_riscv(reg: Path, rom_sys_dir: Path) -> int:
         add("TIMG1", "esp32c3.timg", "TIMG1", "0x1000", "TG1_T0_LEVEL", "apb")
         add("SPI2", "esp32c3.spi", "SPI2", "0x1000", "SPI2", "apb")
         add("I2C0", "esp32c3.i2c", "I2C0", "0x1000", "I2C_EXT0", "apb")
+        if chip_id == "esp32c3":
+            periphs.extend([
+                {
+                    "name": "PHY_FE",
+                    "ip": "esp32.phy_stub",
+                    "base": "0x60005000",
+                    "size": "0x1000",
+                },
+                {
+                    "name": "PHY_BB",
+                    "ip": "esp32.phy_stub",
+                    "base": "0x6001D000",
+                    "size": "0x1000",
+                },
+                {
+                    "name": "RNG",
+                    "ip": "esp32.rng",
+                    "base": "0x60026000",
+                    "size": "0x1000",
+                    "params": {"data_offset": "0x0B0"},
+                },
+                {
+                    "name": "WIFI_MAC",
+                    "ip": "esp32.wifi_mac",
+                    "base": "0x60033000",
+                    "size": "0x1000",
+                    "irq": 0,
+                },
+            ])
 
         periphs = prune_overlaps(periphs)
         rom_stubs = parse_esp32_rom_stubs(rom_sys_dir / "ld" / chip_id / "rom")

@@ -40,6 +40,8 @@ yarn-error.log*
 
 # Firmware test build outputs (reproducible via build.sh)
 firmware-tests/*/build/
+!firmware-tests/esp32s3/build/
+!firmware-tests/esp32s3/build/esp32s3_demo.bin
 
 # Optional on-demand SVD downloads (use tools/fetch_svds.py).
 # Only the 5 representative core SVDs are tracked in Git.

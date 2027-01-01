@@ -49,6 +49,15 @@ pub fn board(size: f32, color: Color) -> El {
     )
 }
 
+/// Left sidebar nav: Wireless / Environment Wi-Fi waves icon.
+pub fn wifi(size: f32, color: Color) -> El {
+    svg_icon(
+        "M12 18.2A1.8 1.8 0 1 1 12 21.8A1.8 1.8 0 1 1 12 18.2ZM12 13.5C14.1 13.5 16 14.3 17.4 15.6L16 17.1C14.9 16.1 13.5 15.5 12 15.5C10.5 15.5 9.1 16.1 8 17.1L6.6 15.6C8 14.3 9.9 13.5 12 13.5ZM12 8.8C15.5 8.8 18.6 10.2 20.9 12.4L19.5 13.9C17.6 12 14.9 10.8 12 10.8C9.1 10.8 6.4 12 4.5 13.9L3.1 12.4C5.4 10.2 8.5 8.8 12 8.8ZM12 4C16.8 4 21.1 5.9 24 9L22.5 10.4C19.9 7.7 16.2 6 12 6C7.8 6 4.1 7.7 1.5 10.4L0 9C2.9 5.9 7.2 4 12 4Z",
+        size,
+        color,
+    )
+}
+
 /// Left sidebar nav: Debug bug icon.
 pub fn debug(size: f32, color: Color) -> El {
     svg_icon(

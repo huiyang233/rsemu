@@ -638,3 +638,193 @@ fn esp32_uart_poll_external_rx_irq() {
     }
     assert_eq!(intc.next_pending().map(|p| p.number), Some(4));
 }
+
+#[test]
+fn wifi_mac_wdev_sys_time_and_compat_aliases() {
+    use rsemu_ip_esp32::wifi_mac::{
+        Esp32WifiMac, INT_TX_COMPLETE, REG_INT_CLR, REG_INT_ENA, REG_INT_STATUS, REG_RX_BASE,
+        REG_RX_LAST, REG_RX_NEXT, REG_TX_SLOT0_PLCP0, REG_TX_SLOT0_START, REG_WDEV_SYS_TIME,
+        TX_START_TRIGGER, WDEV_INT_CLR_ALIAS, WDEV_INT_ENA_ALIAS, WDEV_INT_STATUS_ALIAS,
+        WDEV_RXBASE_ALIAS, WDEV_RXLAST_ALIAS, WDEV_RXNEXT_ALIAS,
+    };
+
+    struct SimpleDma {
+        base: u64,
+        bytes: Vec<u8>,
+    }
+    impl rsemu_core::DmaMemory for SimpleDma {
+        fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
+            let off = addr
+                .checked_sub(self.base)
+                .ok_or_else(|| format!("unmapped {addr:#x}"))? as usize;
+            let end = off
+                .checked_add(buf.len())
+                .ok_or_else(|| format!("overflow {addr:#x}"))?;
+            if end > self.bytes.len() {
+                return Err(format!("oob {addr:#x}"));
+            }
+            buf.copy_from_slice(&self.bytes[off..end]);
+            Ok(())
+        }
+        fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+            let off = addr
+                .checked_sub(self.base)
+                .ok_or_else(|| format!("unmapped {addr:#x}"))? as usize;
+            let end = off
+                .checked_add(data.len())
+                .ok_or_else(|| format!("overflow {addr:#x}"))?;
+            if end > self.bytes.len() {
+                return Err(format!("oob {addr:#x}"));
+            }
+            self.bytes[off..end].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    let mut mac = Esp32WifiMac::new("WIFI_MAC", Some(0), None);
+    let mut clocks = ClockTree::new();
+    let mut sched = EventScheduler::new();
+    let mut intc = NullInterruptController;
+    let mut stop = false;
+    let mut dma = SimpleDma {
+        base: 0x3FC8_0000,
+        bytes: vec![0u8; 64],
+    };
+
+    // Prepare a single TX descriptor with OWNER=1, EOF=1, len=0 to raise INT_TX_COMPLETE.
+    let desc_word0 = (1u32 << 31) | (1u32 << 30);
+    dma.bytes[0..4].copy_from_slice(&desc_word0.to_le_bytes());
+
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            Some(&mut dma),
+        );
+        assert_eq!(mac.read(REG_WDEV_SYS_TIME, AccessWidth::Word, &mut ctx), 0);
+
+        // Writing RX_BASE via alias mirrors canonical REG_RX_BASE and initializes RX_NEXT.
+        mac.write(WDEV_RXBASE_ALIAS, AccessWidth::Word, 0x3FC8_1000, &mut ctx);
+        assert_eq!(
+            mac.read(REG_RX_BASE, AccessWidth::Word, &mut ctx),
+            0x3FC8_1000
+        );
+        assert_eq!(
+            mac.read(WDEV_RXBASE_ALIAS, AccessWidth::Word, &mut ctx),
+            0x3FC8_1000
+        );
+        assert_eq!(
+            mac.read(REG_RX_NEXT, AccessWidth::Word, &mut ctx),
+            0x3FC8_1000
+        );
+        assert_eq!(
+            mac.read(WDEV_RXNEXT_ALIAS, AccessWidth::Word, &mut ctx),
+            0x3FC8_1000
+        );
+
+        // Canonical write reflected on alias for RX_NEXT and RX_LAST, and vice versa.
+        mac.write(REG_RX_NEXT, AccessWidth::Word, 0x3FC8_100C, &mut ctx);
+        assert_eq!(
+            mac.read(WDEV_RXNEXT_ALIAS, AccessWidth::Word, &mut ctx),
+            0x3FC8_100C
+        );
+        mac.write(WDEV_RXLAST_ALIAS, AccessWidth::Word, 0x3FC8_1018, &mut ctx);
+        assert_eq!(
+            mac.read(REG_RX_LAST, AccessWidth::Word, &mut ctx),
+            0x3FC8_1018
+        );
+
+        // INT_ENA mirrors cleanly between canonical and alias offsets.
+        mac.write(WDEV_INT_ENA_ALIAS, AccessWidth::Word, 0x03, &mut ctx);
+        assert_eq!(mac.read(REG_INT_ENA, AccessWidth::Word, &mut ctx), 0x03);
+        mac.write(REG_INT_ENA, AccessWidth::Word, 0x01, &mut ctx);
+        assert_eq!(
+            mac.read(WDEV_INT_ENA_ALIAS, AccessWidth::Word, &mut ctx),
+            0x01
+        );
+
+        // Trigger TX completion and verify INT_STATUS / WDEV_INT_STATUS_ALIAS & W1C clear.
+        mac.write(REG_TX_SLOT0_PLCP0, AccessWidth::Word, 0x3FC8_0000, &mut ctx);
+        mac.write(
+            REG_TX_SLOT0_START,
+            AccessWidth::Word,
+            TX_START_TRIGGER,
+            &mut ctx,
+        );
+        assert_eq!(
+            mac.read(REG_INT_STATUS, AccessWidth::Word, &mut ctx),
+            INT_TX_COMPLETE
+        );
+        assert_eq!(
+            mac.read(WDEV_INT_STATUS_ALIAS, AccessWidth::Word, &mut ctx),
+            INT_TX_COMPLETE
+        );
+        // WDEV_INT_STATUS_ALIAS is RO.
+        mac.write(WDEV_INT_STATUS_ALIAS, AccessWidth::Word, 0, &mut ctx);
+        assert_eq!(
+            mac.read(REG_INT_STATUS, AccessWidth::Word, &mut ctx),
+            INT_TX_COMPLETE
+        );
+        // Clear via WDEV_INT_CLR_ALIAS.
+        mac.write(
+            WDEV_INT_CLR_ALIAS,
+            AccessWidth::Word,
+            INT_TX_COMPLETE,
+            &mut ctx,
+        );
+        assert_eq!(mac.read(REG_INT_STATUS, AccessWidth::Word, &mut ctx), 0);
+        assert_eq!(mac.read(WDEV_INT_CLR_ALIAS, AccessWidth::Word, &mut ctx), 0);
+        assert_eq!(mac.read(REG_INT_CLR, AccessWidth::Word, &mut ctx), 0);
+    }
+
+    // Verify REG_WDEV_SYS_TIME advances with virtual time (in microseconds) and is RO.
+    let mut ctx_later = SimContext::new(
+        ms_to_ps(25) + 432_000_000,
+        &mut clocks,
+        &mut sched,
+        &mut intc,
+        PeriphId(0),
+        &mut stop,
+        None,
+    );
+    assert_eq!(
+        mac.read(REG_WDEV_SYS_TIME, AccessWidth::Word, &mut ctx_later),
+        25_432
+    );
+    mac.write(
+        REG_WDEV_SYS_TIME,
+        AccessWidth::Word,
+        0xDEAD_BEEF,
+        &mut ctx_later,
+    );
+    assert_eq!(
+        mac.read(REG_WDEV_SYS_TIME, AccessWidth::Word, &mut ctx_later),
+        25_432
+    );
+}
+
+#[test]
+fn esp32_rom_wifi_and_c_helper_stubs() {
+    let ets = rsemu_ip_esp32::encode_rom_stub("ets_printf").unwrap();
+    assert_eq!(ets, vec![0x01, 0x45, 0x82, 0x80]);
+
+    let expected = [
+        ("strcpy", 28usize),
+        ("strncpy", 56usize),
+        ("strncmp", 52usize),
+        ("bswapsi2", 48usize),
+        ("ctzsi2", 44usize),
+        ("ffssi2", 44usize),
+    ];
+    for (name, len) in expected {
+        let code = rsemu_ip_esp32::encode_rom_stub(name).unwrap();
+        assert_eq!(code.len(), len, "unexpected size for ROM stub '{name}'");
+        assert_eq!(code.len() % 4, 0);
+        let last = u32::from_le_bytes(code[code.len() - 4..].try_into().unwrap());
+        assert_eq!(last, 0x0000_8067, "stub '{name}' should end with ret");
+    }
+}

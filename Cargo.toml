@@ -5,6 +5,7 @@ members = [
     "crates/rsemu-cpu-unicorn",
     "crates/rsemu-ip-stm32",
     "crates/rsemu-ip-esp32",
+    "crates/rsemu-net",
     "crates/rsemu-soc",
     "crates/rsemu-svd",
     "crates/rsemu-peripherals",
@@ -25,6 +26,7 @@ rsemu-cpu-interp = { path = "crates/rsemu-cpu-interp" }
 rsemu-cpu-unicorn = { path = "crates/rsemu-cpu-unicorn" }
 rsemu-ip-stm32 = { path = "crates/rsemu-ip-stm32" }
 rsemu-ip-esp32 = { path = "crates/rsemu-ip-esp32" }
+rsemu-net = { path = "crates/rsemu-net" }
 rsemu-soc = { path = "crates/rsemu-soc" }
 rsemu-svd = { path = "crates/rsemu-svd" }
 rsemu-peripherals = { path = "crates/rsemu-peripherals" }

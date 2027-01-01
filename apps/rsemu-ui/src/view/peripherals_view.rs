@@ -151,6 +151,7 @@ fn board_editor_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
         "stm32g431cb",
         "esp32c3",
         "esp32c6",
+        "esp32s3",
     ]
     .into_iter()
     .map(|x| (x.to_string(), None))

@@ -1,0 +1,167 @@
+{
+  "id": "esp32s3",
+  "name": "ESP32-S3",
+  "arch": "xtensa",
+  "cpu_profile": "lx7",
+  "intc": "esp32_xtensa_int_matrix",
+  "intc_base": "0x600C2000",
+  "intc_core1_base": "0x600C2800",
+  "cores": 2,
+  "entry_addr": "0x40378000",
+  "cpu_clock_domain": "cpu",
+  "default_clocks": {
+    "cpu": 240000000,
+    "apb": 80000000,
+    "xtal": 40000000,
+    "systimer": 16000000
+  },
+  "memory_regions": [
+    {
+      "name": "DROM",
+      "start": "0x3C000000",
+      "size": "0x400000",
+      "writable": false,
+      "executable": true
+    },
+    {
+      "name": "DRAM",
+      "start": "0x3FC88000",
+      "size": "0x78000",
+      "writable": true,
+      "executable": false
+    },
+    {
+      "name": "IROM_MASK",
+      "start": "0x40000000",
+      "size": "0x60000",
+      "writable": false,
+      "executable": true
+    },
+    {
+      "name": "IRAM",
+      "start": "0x40370000",
+      "size": "0x70000",
+      "writable": true,
+      "executable": true
+    },
+    {
+      "name": "IROM",
+      "start": "0x42000000",
+      "size": "0x400000",
+      "writable": false,
+      "executable": true
+    },
+    {
+      "name": "RTC_FAST",
+      "start": "0x600FE000",
+      "size": "0x2000",
+      "writable": true,
+      "executable": true
+    }
+  ],
+  "fallback_ranges": [
+    {
+      "start": "0x60000000",
+      "end": "0x600FE000"
+    }
+  ],
+  "peripherals": [
+    {
+      "name": "UART0",
+      "ip": "esp32c3.uart",
+      "base": "0x60000000",
+      "size": "0x400",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "GPIO",
+      "ip": "esp32c3.gpio",
+      "base": "0x60004000",
+      "size": "0x800",
+      "params": {
+        "num_pins": "49"
+      }
+    },
+    {
+      "name": "EFUSE",
+      "ip": "esp32c3.efuse",
+      "base": "0x60007000",
+      "size": "0x800",
+      "params": {
+        "word_0x044": "0x00123457",
+        "word_0x048": "0x00000200"
+      }
+    },
+    {
+      "name": "RTC_CNTL",
+      "ip": "esp32c3.rtc_cntl",
+      "base": "0x60008000",
+      "size": "0x800"
+    },
+    {
+      "name": "TIMG0",
+      "ip": "esp32c3.timg",
+      "base": "0x6001F000",
+      "size": "0x1000",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "SYSTIMER",
+      "ip": "esp32c3.systimer",
+      "base": "0x60023000",
+      "size": "0x1000",
+      "irqs": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "name": "SPI2",
+      "ip": "esp32c3.spi",
+      "base": "0x60024000",
+      "size": "0x1000",
+      "clock_domain": "apb"
+    },
+    {
+      "name": "WIFI_MAC",
+      "ip": "esp32.wifi_mac",
+      "base": "0x60033000",
+      "size": "0x1000",
+      "irq": 0
+    },
+    {
+      "name": "RNG",
+      "ip": "esp32.rng",
+      "base": "0x60035000",
+      "size": "0x1000",
+      "params": {
+        "data_offset": "0x110"
+      }
+    },
+    {
+      "name": "PHY_FE",
+      "ip": "esp32.phy_stub",
+      "base": "0x60005000",
+      "size": "0x1000"
+    },
+    {
+      "name": "PHY_BB",
+      "ip": "esp32.phy_stub",
+      "base": "0x6001D000",
+      "size": "0x1000"
+    },
+    {
+      "name": "SYSTEM",
+      "ip": "esp32c3.system",
+      "base": "0x600C0000",
+      "size": "0x1000",
+      "irqs": [
+        79,
+        80,
+        81,
+        82
+      ]
+    }
+  ]
+}
