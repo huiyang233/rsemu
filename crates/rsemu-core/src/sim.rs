@@ -2,6 +2,7 @@
 //! `ClockTree`, `EventScheduler`, `VirtualClock`, and `RealTimePacer`.
 
 use crate::address_space::{AddressSpace, DispatchEnv};
+use crate::bus::AccessWidth;
 use crate::cpu_backend::{CpuBackend, RunContext, StopReason};
 use crate::intc::InterruptController;
 use crate::mmio::DmaMemory;
@@ -153,9 +154,48 @@ impl SimMachine {
         self.intc.as_mut()
     }
 
+    /// Borrows the address space immutably (for memory map inspection and UI views).
+    pub fn address_space(&self) -> &AddressSpace {
+        &self.address_space
+    }
+
     /// Borrows the address space mutably.
     pub fn address_space_mut(&mut self) -> &mut AddressSpace {
         &mut self.address_space
+    }
+
+    /// Reads an MMIO register directly for debugger/SVD inspection without advancing CPU time.
+    pub fn read_mmio(&mut self, addr: u64, width: AccessWidth) -> Result<u32, String> {
+        let mut stop_requested = false;
+        let mut dma_adapter = CpuDmaAdapter {
+            cpu: self.cpu.as_mut(),
+        };
+        let mut env = DispatchEnv {
+            now_ps: self.clock.now_ps(),
+            clocks: &mut self.clocks,
+            scheduler: &mut self.scheduler,
+            intc: self.intc.as_mut(),
+            stop_requested: &mut stop_requested,
+            dma_override: Some(&mut dma_adapter),
+        };
+        self.address_space.read(addr, width, &mut env)
+    }
+
+    /// Writes an MMIO register directly for debugger/SVD bit editing.
+    pub fn write_mmio(&mut self, addr: u64, width: AccessWidth, value: u32) -> Result<(), String> {
+        let mut stop_requested = false;
+        let mut dma_adapter = CpuDmaAdapter {
+            cpu: self.cpu.as_mut(),
+        };
+        let mut env = DispatchEnv {
+            now_ps: self.clock.now_ps(),
+            clocks: &mut self.clocks,
+            scheduler: &mut self.scheduler,
+            intc: self.intc.as_mut(),
+            stop_requested: &mut stop_requested,
+            dma_override: Some(&mut dma_adapter),
+        };
+        self.address_space.write(addr, width, value, &mut env)
     }
 
     /// Borrows the scheduler mutably.

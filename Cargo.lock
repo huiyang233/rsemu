@@ -358,7 +358,10 @@ dependencies = [
  "rsemu-core",
  "rsemu-peripherals",
  "rsemu-soc",
+ "rsemu-svd",
  "rune",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

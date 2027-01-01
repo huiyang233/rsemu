@@ -1,20 +1,71 @@
 //! Emulator session host wrapping `rsemu-soc` (`CpuEngine::Interp`) for `rsemu-ui`.
 //!
-//! Keeps simulation state, board peripheral adapters, and the 128x64 OLED RGBA buffer
-//! strictly decoupled from Rune view rendering so the UI stays fast and idle-free.
+//! Provides declarative board wiring, full core register snapshots with change tracking,
+//! live SVD MMIO read/write, memory hexdump, ELF symbol resolution, breakpoints, fault
+//! diagnostics, timestamped bus packet capture, and logic analyzer sampling.
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rsemu_core::{FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, SimMachine, StopReason};
-use rsemu_peripherals::{
-    LoopbackSpi, LoopbackSpiHandle, SharedDevice, Ssd1306I2c, VirtualUart, VirtualUartHandle,
+use rsemu_core::{
+    AccessWidth, FirmwareLoader, FrameUpdate, GpioListener, I2cSlave, SimMachine, SpiSlave,
+    StopReason, UartDevice,
 };
+use rsemu_peripherals::ssd1306::Ssd1306I2c;
 use rsemu_soc::schema::parse_u64_addr;
 use rsemu_soc::{BoardDevices, BoardHandles, CpuEngine, SocArchConfig, SocBuilder};
+use rsemu_svd::{SvdDevice, parse_svd};
+
+use crate::board::{BoardConfig, PeripheralBinding, PeripheralKind};
+use crate::catalog::resolve_soc_path;
+use crate::elf_info::{
+    DisasmLine, ElfSymbol, disassemble_window, load_elf_symbols, resolve_symbol,
+};
+use crate::logic::LogicAnalyzer;
 
 pub const OLED_WIDTH: u32 = 128;
 pub const OLED_HEIGHT: u32 = 64;
+
+/// Simulation pacing speed preset selectable from the top transport bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeedMode {
+    Slow,
+    #[default]
+    RealTime,
+    Fast,
+    Max,
+}
+
+impl SpeedMode {
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Slow => Self::RealTime,
+            Self::RealTime => Self::Fast,
+            Self::Fast => Self::Max,
+            Self::Max => Self::Slow,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Slow => "0.25×",
+            Self::RealTime => "1×",
+            Self::Fast => "4×",
+            Self::Max => "MAX",
+        }
+    }
+
+    /// Instruction batch size executed per ~16 ms UI tick.
+    pub const fn batch_insns(self) -> u64 {
+        match self {
+            Self::Slow => 25_000,
+            Self::RealTime => 100_000,
+            Self::Fast => 400_000,
+            Self::Max => 1_000_000,
+        }
+    }
+}
 
 /// Built-in target presets wired to the official Rust HAL firmware suites in `firmware-tests/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,92 +135,182 @@ impl BoardPreset {
         }
     }
 
-    pub const fn uart_name(self) -> &'static str {
-        match self {
-            Self::Stm32f4 | Self::Stm32f1 | Self::Stm32g4 => "USART1",
-            Self::Esp32c3 | Self::Esp32c6 => "UART0",
-        }
-    }
-
-    pub const fn spi_name(self) -> &'static str {
-        match self {
-            Self::Stm32f4 | Self::Stm32f1 | Self::Stm32g4 => "SPI1",
-            Self::Esp32c3 | Self::Esp32c6 => "SPI2",
-        }
-    }
-
-    pub const fn i2c_name(self) -> Option<&'static str> {
-        match self {
-            Self::Stm32f4 | Self::Stm32f1 | Self::Stm32g4 => Some("I2C1"),
-            Self::Esp32c3 => Some("I2C0"),
-            Self::Esp32c6 => None,
-        }
-    }
-
-    pub const fn gpio_name(self) -> &'static str {
-        match self {
-            Self::Stm32f4 | Self::Stm32f1 | Self::Stm32g4 => "GPIOA",
-            Self::Esp32c3 | Self::Esp32c6 => "GPIO",
-        }
-    }
-
-    pub const fn led_pin(self) -> u8 {
-        match self {
-            Self::Stm32f4 | Self::Stm32f1 | Self::Stm32g4 => 1,
-            Self::Esp32c3 | Self::Esp32c6 => 8,
-        }
-    }
-
-    pub const fn button_pin(self) -> u8 {
-        match self {
-            Self::Stm32f4 | Self::Stm32f1 | Self::Stm32g4 => 2,
-            Self::Esp32c3 | Self::Esp32c6 => 3,
-        }
-    }
-
     pub const fn is_riscv(self) -> bool {
         matches!(self, Self::Esp32c3 | Self::Esp32c6)
     }
+}
 
-    pub const fn pin_labels(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Stm32f4 | Self::Stm32f1 | Self::Stm32g4 => ("PA1", "PA2"),
-            Self::Esp32c3 | Self::Esp32c6 => ("GPIO8", "GPIO3"),
+/// Timestamped bus capture row displayed in the bottom dock's Bus Capture tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusPacket {
+    pub time_us: u64,
+    pub bus: String,
+    pub dir: String,
+    pub data: String,
+}
+
+/// One named architectural register entry with change detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegEntry {
+    pub name: &'static str,
+    pub value: u32,
+    pub changed: bool,
+}
+
+/// Breakpoint entry checked between instruction steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Breakpoint {
+    pub addr: u32,
+    pub label: Option<String>,
+    pub enabled: bool,
+}
+
+/// Memory region shortcut for the Hex Browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemRegionInfo {
+    pub name: String,
+    pub start: u32,
+    pub size: usize,
+}
+
+/// Diagnostic card displayed when execution hits a fatal fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaultDiagnostic {
+    pub message: String,
+    pub pc: u32,
+    pub sp: u32,
+    pub symbol: Option<String>,
+    pub hint: String,
+}
+
+struct CaptureUart {
+    tx: Arc<Mutex<Vec<u8>>>,
+    rx: Arc<Mutex<VecDeque<u8>>>,
+    packets: Arc<Mutex<VecDeque<BusPacket>>>,
+    bus_name: String,
+}
+
+impl UartDevice for CaptureUart {
+    fn on_tx(&mut self, byte: u8) {
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.push(byte);
+        }
+        if byte == b'\n' || byte == b'\r' {
+            push_packet(
+                &self.packets,
+                0,
+                &self.bus_name,
+                "TX",
+                &format!("0x{byte:02x} (EOL)"),
+            );
         }
     }
+
+    fn poll_rx(&mut self) -> Option<u8> {
+        self.rx.lock().ok()?.pop_front()
+    }
+
+    fn reset(&mut self) {}
 }
 
-struct RecordingI2c<T> {
-    inner: SharedDevice<T>,
+struct LoopbackSpi {
+    tx: Arc<Mutex<Vec<u8>>>,
+    xor_mask: u8,
+    packets: Arc<Mutex<VecDeque<BusPacket>>>,
+    bus_name: String,
+}
+
+impl SpiSlave for LoopbackSpi {
+    fn transfer(&mut self, mosi: u8) -> u8 {
+        let miso = mosi ^ self.xor_mask;
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.push(mosi);
+        }
+        push_packet(
+            &self.packets,
+            0,
+            &self.bus_name,
+            "MOSI/MISO",
+            &format!("{mosi:02x} -> {miso:02x}"),
+        );
+        miso
+    }
+
+    fn chip_select(&mut self, _active: bool) {}
+    fn reset(&mut self) {}
+}
+
+struct SharedSsd1306 {
+    inner: Arc<Mutex<Ssd1306I2c>>,
     writes: Arc<Mutex<Vec<u8>>>,
+    latest_frame: Arc<Mutex<Option<Vec<u32>>>>,
+    packets: Arc<Mutex<VecDeque<BusPacket>>>,
+    bus_name: String,
+    addr: u8,
+    txn_bytes: Vec<u8>,
 }
 
-impl<T: I2cSlave> I2cSlave for RecordingI2c<T> {
+impl I2cSlave for SharedSsd1306 {
     fn address(&mut self, addr7: u8, read: bool) -> bool {
-        self.inner.address(addr7, read)
+        self.txn_bytes.clear();
+        self.inner
+            .lock()
+            .is_ok_and(|mut d| I2cSlave::address(&mut *d, addr7, read))
     }
 
     fn write_byte(&mut self, data: u8) {
+        self.txn_bytes.push(data);
         if let Ok(mut w) = self.writes.lock() {
             w.push(data);
         }
-        self.inner.write_byte(data);
+        if let Ok(mut d) = self.inner.lock() {
+            d.write_byte(data);
+        }
     }
 
     fn read_byte(&mut self) -> u8 {
-        self.inner.read_byte()
+        self.inner.lock().map_or(0, |mut d| d.read_byte())
     }
 
     fn stop(&mut self) {
-        self.inner.stop();
+        if !self.txn_bytes.is_empty() {
+            let preview = to_hex(&self.txn_bytes[..self.txn_bytes.len().min(12)]);
+            let suffix = if self.txn_bytes.len() > 12 {
+                format!(" ... ({} B)", self.txn_bytes.len())
+            } else {
+                String::new()
+            };
+            push_packet(
+                &self.packets,
+                0,
+                &self.bus_name,
+                &format!("W 0x{:02X}", self.addr),
+                &format!("{preview}{suffix}"),
+            );
+            self.txn_bytes.clear();
+        }
+        if let Ok(mut d) = self.inner.lock() {
+            d.stop();
+            if let Some(frame) = d.latest_frame()
+                && let Ok(mut slot) = self.latest_frame.lock()
+            {
+                *slot = Some(frame);
+            }
+        }
     }
 
     fn reset(&mut self) {
-        self.inner.reset();
+        self.txn_bytes.clear();
+        if let Ok(mut d) = self.inner.lock() {
+            d.reset();
+        }
+        if let Ok(mut slot) = self.latest_frame.lock() {
+            *slot = None;
+        }
     }
 
     fn poll_frame(&mut self) -> Option<FrameUpdate> {
-        self.inner.poll_frame()
+        self.inner.lock().ok()?.poll_frame()
     }
 }
 
@@ -177,6 +318,7 @@ struct CaptureGpio {
     led_pin: u8,
     led_on: Arc<Mutex<bool>>,
     log: Arc<Mutex<Vec<String>>>,
+    packets: Arc<Mutex<VecDeque<BusPacket>>>,
 }
 
 impl GpioListener for CaptureGpio {
@@ -186,17 +328,25 @@ impl GpioListener for CaptureGpio {
         {
             *led = high;
         }
+        let pin_label = if port.is_ascii_digit() {
+            format!("GPIO{pin}")
+        } else {
+            format!("P{port}{pin}")
+        };
+        let entry = format!("{pin_label}={}", if high { 1 } else { 0 });
         if let Ok(mut log) = self.log.lock() {
-            let entry = if port.is_ascii_digit() {
-                format!("GPIO{pin}={}", if high { 1 } else { 0 })
-            } else {
-                format!("P{port}{pin}={}", if high { 1 } else { 0 })
-            };
-            log.push(entry);
-            if log.len() > 24 {
+            log.push(entry.clone());
+            if log.len() > 32 {
                 log.remove(0);
             }
         }
+        push_packet(
+            &self.packets,
+            0,
+            "GPIO",
+            &pin_label,
+            if high { "HIGH" } else { "LOW" },
+        );
     }
 }
 
@@ -205,7 +355,8 @@ impl GpioListener for CaptureGpio {
 pub struct Telemetry {
     pub pc: u32,
     pub sp: u32,
-    pub regs: [u32; 4],
+    pub active_symbol: Option<String>,
+    pub core_regs: Vec<RegEntry>,
     pub total_insns: u64,
     pub virtual_time_us: u64,
     pub cpu_hz: u64,
@@ -220,6 +371,7 @@ pub struct Telemetry {
     pub oled_nonzero_bytes: usize,
     pub oled_rgba: Vec<u8>,
     pub oled_rev: u64,
+    pub fault: Option<FaultDiagnostic>,
 }
 
 impl Default for Telemetry {
@@ -227,7 +379,8 @@ impl Default for Telemetry {
         Self {
             pc: 0,
             sp: 0,
-            regs: [0; 4],
+            active_symbol: None,
+            core_regs: Vec::new(),
             total_insns: 0,
             virtual_time_us: 0,
             cpu_hz: 0,
@@ -242,122 +395,262 @@ impl Default for Telemetry {
             oled_nonzero_bytes: 0,
             oled_rgba: blank_oled_rgba(),
             oled_rev: 0,
+            fault: None,
         }
     }
 }
 
-/// Live simulation host owning `SimMachine`, board handles, and captured device buffers.
+/// Live simulation host owning `SimMachine`, board handles, SVD device, symbols, and captures.
 pub struct SimHost {
-    pub preset: BoardPreset,
+    pub soc_name: String,
+    pub arch_tag: String,
+    pub is_riscv: bool,
+    pub fw_path: PathBuf,
+    pub board: BoardConfig,
+    pub svd: Option<SvdDevice>,
+    pub symbols: Vec<ElfSymbol>,
+    pub mem_regions: Vec<MemRegionInfo>,
+    pub breakpoints: Vec<Breakpoint>,
+    pub logic: LogicAnalyzer,
+    pub bus_packets: Arc<Mutex<VecDeque<BusPacket>>>,
     machine: SimMachine,
     handles: BoardHandles,
-    uart: VirtualUartHandle,
-    spi: LoopbackSpiHandle,
+    uart_tx: Arc<Mutex<Vec<u8>>>,
+    uart_rx: Arc<Mutex<VecDeque<u8>>>,
+    spi_tx: Arc<Mutex<Vec<u8>>>,
     i2c_writes: Arc<Mutex<Vec<u8>>>,
-    ssd1306: Option<SharedDevice<Ssd1306I2c>>,
+    ssd1306: Option<Arc<Mutex<Ssd1306I2c>>>,
+    oled_latest_frame: Arc<Mutex<Option<Vec<u32>>>>,
     led_on: Arc<Mutex<bool>>,
     gpio_log: Arc<Mutex<Vec<String>>>,
     pub button_pressed: bool,
+    pub adc_value: u16,
+    prev_regs: Vec<u32>,
     pub telemetry: Telemetry,
 }
 
 impl SimHost {
-    /// Assembles a `SimHost` for `preset` using `CpuEngine::Interp` and loads its HAL ELF.
+    /// Loads a built-in HAL preset.
     pub fn load_preset(preset: BoardPreset) -> Result<Self, String> {
-        let soc_path = resolve_soc_path(preset.soc_name())?;
+        let fw_path = repo_root().join(preset.fw_rel_path());
+        let board =
+            BoardConfig::default_for(preset.soc_name(), preset.fw_rel_path(), preset.is_riscv());
+        Self::load_custom(preset.soc_name(), &fw_path, board)
+    }
+
+    /// Loads any SoC from `configs/soc/` with a user-supplied `.elf`/`.bin` path and board config.
+    pub fn load_custom(soc_name: &str, fw_path: &Path, board: BoardConfig) -> Result<Self, String> {
+        let root = repo_root();
+        let soc_path = resolve_soc_path(&root, soc_name)?;
         let config = SocBuilder::load_config(&soc_path)?;
+        let is_riscv = config.arch == SocArchConfig::Riscv32;
+        let arch_tag = if is_riscv {
+            if soc_name.contains("c6") {
+                "RV32IMAC"
+            } else {
+                "RV32IMC"
+            }
+        } else if config.cpu_profile.contains("m3") && !config.cpu_profile.contains("m33") {
+            "Cortex-M3"
+        } else if config.cpu_profile.contains("m0") {
+            "Cortex-M0+"
+        } else {
+            "Cortex-M4"
+        }
+        .to_string();
+
         let svd_xml = config.svd_file.as_ref().and_then(|file| {
-            let p = repo_root().join("configs/svd").join(file);
+            let p = root.join("configs/svd").join(file);
             std::fs::read_to_string(p).ok()
         });
+        let svd = svd_xml.as_deref().and_then(|xml| parse_svd(xml).ok());
 
-        let uart_dev = VirtualUart::new();
-        let uart = uart_dev.handle();
-        let spi_dev = LoopbackSpi::new(0xFF);
-        let spi = spi_dev.handle();
+        let uart_tx = Arc::new(Mutex::new(Vec::new()));
+        let uart_rx = Arc::new(Mutex::new(VecDeque::from(*b"OK")));
+        let spi_tx = Arc::new(Mutex::new(Vec::new()));
         let i2c_writes = Arc::new(Mutex::new(Vec::new()));
+        let oled_latest_frame = Arc::new(Mutex::new(None));
         let led_on = Arc::new(Mutex::new(false));
         let gpio_log = Arc::new(Mutex::new(Vec::new()));
+        let bus_packets = Arc::new(Mutex::new(VecDeque::new()));
 
         let mut devices = BoardDevices::default();
-        devices
-            .uarts
-            .insert(preset.uart_name().to_string(), Box::new(uart_dev));
-        devices
-            .spi_slaves
-            .insert(preset.spi_name().to_string(), Box::new(spi_dev));
 
-        let ssd1306 = preset.i2c_name().map(|name| {
-            let disp = SharedDevice::new(Ssd1306I2c::with_address(
-                OLED_WIDTH as u16,
-                OLED_HEIGHT as u16,
-                0x3C,
-            ));
-            devices.i2c_slaves.insert(
-                name.to_string(),
-                Box::new(RecordingI2c {
-                    inner: disp.clone(),
-                    writes: i2c_writes.clone(),
+        // Wire UART console
+        let uart_bus = board
+            .peripherals
+            .iter()
+            .find(|p| p.kind == PeripheralKind::UartConsole)
+            .and_then(|p| p.bus.clone())
+            .unwrap_or_else(|| if is_riscv { "UART0" } else { "USART1" }.to_string());
+        devices.uarts.insert(
+            uart_bus.clone(),
+            Box::new(CaptureUart {
+                tx: uart_tx.clone(),
+                rx: uart_rx.clone(),
+                packets: bus_packets.clone(),
+                bus_name: uart_bus,
+            }),
+        );
+
+        // Wire SPI loopback
+        if let Some(spi_cfg) = board
+            .peripherals
+            .iter()
+            .find(|p| p.kind == PeripheralKind::SpiLoopback)
+        {
+            let spi_bus = spi_cfg
+                .bus
+                .clone()
+                .unwrap_or_else(|| if is_riscv { "SPI2" } else { "SPI1" }.to_string());
+            devices.spi_slaves.insert(
+                spi_bus.clone(),
+                Box::new(LoopbackSpi {
+                    tx: spi_tx.clone(),
+                    xor_mask: if spi_cfg.xor_mask == 0 {
+                        0xFF
+                    } else {
+                        spi_cfg.xor_mask
+                    },
+                    packets: bus_packets.clone(),
+                    bus_name: spi_bus,
                 }),
             );
-            disp
-        });
+        }
 
-        devices
-            .gpio_listeners
-            .entry(preset.gpio_name().to_string())
-            .or_default()
-            .push((
-                None,
-                Box::new(CaptureGpio {
-                    led_pin: preset.led_pin(),
-                    led_on: led_on.clone(),
-                    log: gpio_log.clone(),
-                }),
-            ));
+        // Wire SSD1306 OLED
+        let ssd1306 = board
+            .peripherals
+            .iter()
+            .find(|p| p.kind == PeripheralKind::Ssd1306)
+            .map(|oled_cfg| {
+                let i2c_bus = oled_cfg
+                    .bus
+                    .clone()
+                    .unwrap_or_else(|| if is_riscv { "I2C0" } else { "I2C1" }.to_string());
+                let addr = oled_cfg.address.unwrap_or(0x3C);
+                let disp = Arc::new(Mutex::new(Ssd1306I2c::new(
+                    OLED_WIDTH as u16,
+                    OLED_HEIGHT as u16,
+                    i2c_bus.clone(),
+                    addr,
+                )));
+                devices.i2c_slaves.insert(
+                    i2c_bus.clone(),
+                    Box::new(SharedSsd1306 {
+                        inner: disp.clone(),
+                        writes: i2c_writes.clone(),
+                        latest_frame: oled_latest_frame.clone(),
+                        packets: bus_packets.clone(),
+                        bus_name: i2c_bus,
+                        addr,
+                        txn_bytes: Vec::new(),
+                    }),
+                );
+                disp
+            });
+
+        // Wire LED GPIO listener
+        let (led_port, led_pin) = board
+            .peripherals
+            .iter()
+            .find(|p| p.kind == PeripheralKind::Led)
+            .and_then(|p| p.pin.as_deref())
+            .map(|pin| {
+                (
+                    PeripheralBinding::gpio_port(pin).to_string(),
+                    PeripheralBinding::pin_index(pin).unwrap_or(if is_riscv { 8 } else { 1 }),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    if is_riscv { "GPIO" } else { "GPIOA" }.to_string(),
+                    if is_riscv { 8 } else { 1 },
+                )
+            });
+
+        devices.gpio_listeners.entry(led_port).or_default().push((
+            None,
+            Box::new(CaptureGpio {
+                led_pin,
+                led_on: led_on.clone(),
+                log: gpio_log.clone(),
+                packets: bus_packets.clone(),
+            }),
+        ));
 
         let (mut machine, handles) =
             SocBuilder::build_with_engine(&config, svd_xml.as_deref(), devices, CpuEngine::Interp)?;
 
-        let fw_path = repo_root().join(preset.fw_rel_path());
         let default_load = parse_u64_addr(&config.entry_addr)?;
-        let image = FirmwareLoader::load_file(&fw_path, default_load)?;
+        let image = FirmwareLoader::load_file(fw_path, default_load)?;
         for seg in image.segments() {
             machine
                 .address_space_mut()
                 .load_bytes(seg.load_address, &seg.bytes)?;
         }
-        if config.arch == SocArchConfig::Riscv32
-            && let Some(ep) = image.entry_point()
-        {
+        if is_riscv && let Some(ep) = image.entry_point() {
             machine.set_entry_addr(ep);
         }
 
+        let symbols = load_elf_symbols(fw_path);
+        let mem_regions = machine
+            .address_space()
+            .segments()
+            .iter()
+            .map(|seg| MemRegionInfo {
+                name: seg.name.clone(),
+                start: seg.base() as u32,
+                size: seg.len(),
+            })
+            .collect();
+
         let mut host = Self {
-            preset,
+            soc_name: soc_name.to_string(),
+            arch_tag,
+            is_riscv,
+            fw_path: fw_path.to_path_buf(),
+            board,
+            svd,
+            symbols,
+            mem_regions,
+            breakpoints: Vec::new(),
+            logic: LogicAnalyzer::new(),
+            bus_packets,
             machine,
             handles,
-            uart,
-            spi,
+            uart_tx,
+            uart_rx,
+            spi_tx,
             i2c_writes,
             ssd1306,
+            oled_latest_frame,
             led_on,
             gpio_log,
             button_pressed: true,
+            adc_value: 2048,
+            prev_regs: Vec::new(),
             telemetry: Telemetry::default(),
         };
         host.set_button(true);
         host.machine.reset()?;
-        // Seed initial "OK" after reset so `VirtualUart::reset()` does not flush it.
-        host.uart.push_rx(b"OK");
-        host.refresh_telemetry("READY");
+        host.refresh_telemetry("READY", None);
+        host.sample_logic(None);
         Ok(host)
     }
 
-    /// Resets the machine, clears captured bus logs, and re-seeds `"OK"` into UART RX.
+    /// Resets the machine, clears captured logs, and re-seeds `"OK"` into UART RX.
     pub fn reset(&mut self) -> Result<(), String> {
-        self.uart.clear();
-        self.spi.clear();
+        if let Ok(mut tx) = self.uart_tx.lock() {
+            tx.clear();
+        }
+        if let Ok(mut rx) = self.uart_rx.lock() {
+            rx.clear();
+            rx.extend(b"OK");
+        }
+        if let Ok(mut spi) = self.spi_tx.lock() {
+            spi.clear();
+        }
         if let Ok(mut i2c) = self.i2c_writes.lock() {
             i2c.clear();
         }
@@ -367,67 +660,183 @@ impl SimHost {
         if let Ok(mut log) = self.gpio_log.lock() {
             log.clear();
         }
+        if let Ok(mut pkts) = self.bus_packets.lock() {
+            pkts.clear();
+        }
         if let Some(disp) = &self.ssd1306
-            && let Some(mut d) = disp.lock()
+            && let Ok(mut d) = disp.lock()
         {
             d.reset();
         }
+        if let Ok(mut slot) = self.oled_latest_frame.lock() {
+            *slot = None;
+        }
+        self.logic.clear();
+        self.prev_regs.clear();
         self.set_button(self.button_pressed);
         self.machine.reset()?;
-        self.uart.push_rx(b"OK");
         self.telemetry.oled_rgba = blank_oled_rgba();
         self.telemetry.oled_rev = self.telemetry.oled_rev.wrapping_add(1);
-        self.refresh_telemetry("READY");
+        self.refresh_telemetry("READY", None);
+        self.sample_logic(None);
         Ok(())
     }
 
-    /// Drives the preset's input button pin (`PA2` on STM32, `GPIO3` on ESP32).
+    /// Drives the bound button input pin (`PA2` on STM32, `GPIO3` on ESP32 by default).
     pub fn set_button(&mut self, pressed: bool) {
         self.button_pressed = pressed;
-        let port = self.preset.gpio_name();
-        let pin = self.preset.button_pin();
+        let (port, pin) = self.button_pin();
         if let Some(h) = self.handles.stm32_gpio_inputs.get(port) {
             h.set_pin(pin, pressed);
         }
         if let Some(h) = self.handles.esp32_gpio_inputs.get(port) {
             h.set_pin(pin, pressed);
         }
-        self.machine.poll_external_inputs();
+        self.sample_logic(Some((
+            if self.is_riscv { "GPIO3" } else { "PA2" },
+            if pressed { "BTN↓" } else { "BTN↑" },
+        )));
+    }
+
+    /// Updates the virtual potentiometer ADC value (`0..=4095`).
+    pub fn set_adc(&mut self, value: u16) {
+        self.adc_value = value.min(4095);
+        for handle in self.handles.stm32_adc_inputs.values() {
+            handle.set_channel(0, self.adc_value);
+        }
+        self.sample_logic(None);
     }
 
     /// Enqueues incoming UART RX bytes for the firmware to read.
     pub fn send_uart_rx(&mut self, bytes: &[u8]) {
-        self.uart.push_rx(bytes);
-        self.machine.poll_external_inputs();
-    }
-
-    /// Advances the emulator by up to `max_insns` instructions and returns whether it should keep running.
-    pub fn step_batch(&mut self, max_insns: u64) -> bool {
-        match self.machine.run_insns_with_reason(max_insns) {
-            Ok((_insns, reason)) => {
-                let (label, keep_running) = match reason {
-                    StopReason::Wfi => ("WFI", false),
-                    StopReason::Halted => ("HALTED", false),
-                    StopReason::Fault(err) => {
-                        self.refresh_telemetry(&format!("FAULT: {err}"));
-                        return false;
-                    }
-                    StopReason::BudgetReached | StopReason::MmioStop => ("RUNNING", true),
-                };
-                self.refresh_telemetry(label);
-                keep_running
-            }
-            Err(err) => {
-                self.refresh_telemetry(&format!("ERR: {err}"));
-                false
-            }
+        if let Ok(mut rx) = self.uart_rx.lock() {
+            rx.extend(bytes);
+        }
+        let ascii = String::from_utf8_lossy(bytes).trim().to_string();
+        if !ascii.is_empty() {
+            push_packet(
+                &self.bus_packets,
+                self.telemetry.virtual_time_us,
+                "UART",
+                "RX",
+                &ascii,
+            );
+            self.sample_logic(Some((if self.is_riscv { "GPIO21" } else { "PA9" }, "RX")));
         }
     }
 
-    /// Runs the firmware for a bounded batch so scenes render completed HAL output cleanly.
+    /// Clears captured UART TX console text.
+    pub fn clear_uart(&mut self) {
+        if let Ok(mut tx) = self.uart_tx.lock() {
+            tx.clear();
+        }
+        self.telemetry.uart_text.clear();
+    }
+
+    /// Clears captured bus packets.
+    pub fn clear_bus_packets(&mut self) {
+        if let Ok(mut pkts) = self.bus_packets.lock() {
+            pkts.clear();
+        }
+    }
+
+    /// Adds or toggles a breakpoint at `addr`.
+    pub fn toggle_breakpoint(&mut self, addr: u32, label: Option<String>) {
+        let aligned = addr & !1;
+        if let Some(idx) = self.breakpoints.iter().position(|bp| bp.addr == aligned) {
+            self.breakpoints.remove(idx);
+        } else {
+            self.breakpoints.push(Breakpoint {
+                addr: aligned,
+                label,
+                enabled: true,
+            });
+        }
+    }
+
+    /// Advances the emulator by up to `max_insns`, honoring breakpoints and recording telemetry.
+    pub fn step_batch(&mut self, max_insns: u64) -> bool {
+        let chunk = if self.breakpoints.iter().any(|b| b.enabled) {
+            max_insns.min(1_000)
+        } else {
+            max_insns
+        };
+        let mut executed = 0u64;
+        let mut last_label = "RUNNING";
+        let mut keep_running = true;
+        let mut fault = None;
+
+        while executed < max_insns {
+            let step = chunk.min(max_insns - executed);
+            match self.machine.run_insns_with_reason(step) {
+                Ok((insns, reason)) => {
+                    executed = executed.saturating_add(insns.max(1));
+                    let pc = (self.machine.pc() as u32) & !1;
+                    if self.breakpoints.iter().any(|b| b.enabled && b.addr == pc) {
+                        last_label = "BREAKPOINT";
+                        keep_running = false;
+                        break;
+                    }
+                    match reason {
+                        StopReason::Wfi => {
+                            last_label = "WFI";
+                            keep_running = false;
+                            break;
+                        }
+                        StopReason::Halted => {
+                            last_label = "HALTED";
+                            keep_running = false;
+                            break;
+                        }
+                        StopReason::Fault(err) => {
+                            let sym = resolve_symbol(&self.symbols, pc);
+                            fault = Some(FaultDiagnostic {
+                                message: err,
+                                pc,
+                                sp: self.machine.sp() as u32,
+                                symbol: sym,
+                                hint: "Check unmapped MMIO access, stack overflow, or invalid jump target.".to_string(),
+                            });
+                            last_label = "FAULT";
+                            keep_running = false;
+                            break;
+                        }
+                        StopReason::BudgetReached | StopReason::MmioStop => {
+                            last_label = "RUNNING";
+                        }
+                    }
+                }
+                Err(err) => {
+                    let pc = self.machine.pc() as u32;
+                    fault = Some(FaultDiagnostic {
+                        message: err,
+                        pc,
+                        sp: self.machine.sp() as u32,
+                        symbol: resolve_symbol(&self.symbols, pc),
+                        hint: "CPU backend returned an error during execution.".to_string(),
+                    });
+                    last_label = "ERR";
+                    keep_running = false;
+                    break;
+                }
+            }
+        }
+
+        let prev_i2c = self.telemetry.oled_bytes_written;
+        self.refresh_telemetry(last_label, fault);
+        let event = if self.telemetry.oled_bytes_written > prev_i2c {
+            Some((if self.is_riscv { "GPIO5" } else { "PB6" }, "I2C"))
+        } else {
+            None
+        };
+        self.sample_logic(event);
+        keep_running
+    }
+
+    /// Runs a bounded batch for scenes so HAL presets display completed PASS output.
     pub fn run_demo_to_pass(&mut self) {
         for _ in 0..40 {
-            let keep = self.step_batch(500_000);
+            let keep = self.step_batch(100_000);
             if !keep || self.telemetry.uart_text.contains(":PASS") {
                 break;
             }
@@ -437,21 +846,171 @@ impl SimHost {
         }
     }
 
-    fn refresh_telemetry(&mut self, stop_label: &str) {
-        self.telemetry.pc = self.machine.pc() as u32;
-        self.telemetry.sp = self.machine.sp() as u32;
-        let base_reg = if self.preset.is_riscv() { 10 } else { 0 };
-        for i in 0..4u32 {
-            self.telemetry.regs[i as usize] =
-                self.machine.read_reg(base_reg + i).unwrap_or(0) as u32;
+    /// Reads a live 32-bit MMIO register value (used by the SVD Register Browser).
+    pub fn read_mmio_u32(&mut self, addr: u64) -> Option<u32> {
+        self.machine.read_mmio(addr, AccessWidth::Word).ok()
+    }
+
+    /// Flips a single bit in a live 32-bit MMIO register via `write_mmio`.
+    pub fn toggle_mmio_bit(&mut self, addr: u64, bit: u8) {
+        if bit >= 32 {
+            return;
         }
+        let cur = self.read_mmio_u32(addr).unwrap_or(0);
+        let next = cur ^ (1u32 << bit);
+        let _ = self.machine.write_mmio(addr, AccessWidth::Word, next);
+        self.refresh_telemetry(&self.telemetry.stop_label.clone(), None);
+        self.sample_logic(None);
+    }
+
+    /// Reads bytes from RAM/Flash (or falls back to word MMIO reads) and formats a Hexdump.
+    pub fn read_hexdump(&mut self, start_addr: u32, len: usize) -> String {
+        let len = len.clamp(16, 256);
+        let mut buf = vec![0u8; len];
+        let mem_ok = self
+            .machine
+            .read_mem(u64::from(start_addr), &mut buf)
+            .is_ok();
+        if !mem_ok {
+            for off in (0..len).step_by(4) {
+                let word = self
+                    .machine
+                    .read_mmio(
+                        u64::from(start_addr.wrapping_add(off as u32)),
+                        AccessWidth::Word,
+                    )
+                    .unwrap_or(0);
+                let bytes = word.to_le_bytes();
+                for j in 0..4 {
+                    if off + j < len {
+                        buf[off + j] = bytes[j];
+                    }
+                }
+            }
+        }
+        let mut lines = Vec::new();
+        for row_off in (0..len).step_by(16) {
+            let addr = start_addr.wrapping_add(row_off as u32);
+            let slice = &buf[row_off..(row_off + 16).min(len)];
+            let hex_part = slice
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let ascii_part: String = slice
+                .iter()
+                .map(|&b| {
+                    if (0x20..=0x7E).contains(&b) {
+                        b as char
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            lines.push(format!("{addr:08X}: {hex_part:<47}  |{ascii_part}|"));
+        }
+        lines.join("\n")
+    }
+
+    /// Disassembles instructions starting around the current `PC`.
+    pub fn disassembly(&self, max_lines: usize) -> Vec<DisasmLine> {
+        let pc = (self.machine.pc() as u32) & !1;
+        let base = pc.saturating_sub(8);
+        let mut buf = vec![0u8; 64];
+        if self.machine.read_mem(u64::from(base), &mut buf).is_err() {
+            return Vec::new();
+        }
+        disassemble_window(base, &buf, self.is_riscv, &self.symbols, max_lines)
+    }
+
+    pub fn bus_packet_snapshot(&self, limit: usize) -> Vec<BusPacket> {
+        self.bus_packets
+            .lock()
+            .map(|q| q.iter().rev().take(limit).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn button_pin(&self) -> (&'static str, u8) {
+        self.board
+            .peripherals
+            .iter()
+            .find(|p| p.kind == PeripheralKind::Button)
+            .and_then(|p| p.pin.as_deref())
+            .map(|pin| {
+                (
+                    PeripheralBinding::gpio_port(pin),
+                    PeripheralBinding::pin_index(pin).unwrap_or(if self.is_riscv { 3 } else { 2 }),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    if self.is_riscv { "GPIO" } else { "GPIOA" },
+                    if self.is_riscv { 3 } else { 2 },
+                )
+            })
+    }
+
+    fn sample_logic(&mut self, event: Option<(&str, &str)>) {
+        let led_val = if self.telemetry.led_on { 1.0 } else { 0.0 };
+        let btn_val = if self.button_pressed { 1.0 } else { 0.0 };
+        let adc_val = f32::from(self.adc_value) / 4095.0;
+        let uart_val = if self.telemetry.uart_text.is_empty() {
+            1.0
+        } else {
+            ((self.telemetry.uart_text.len() % 2) as f32).clamp(0.0, 1.0)
+        };
+        let i2c_val = if self.telemetry.oled_bytes_written > 0 {
+            1.0
+        } else {
+            0.0
+        };
+        if self.is_riscv {
+            self.logic.record(
+                &[
+                    ("GPIO8", led_val),
+                    ("GPIO3", btn_val),
+                    ("GPIO5", i2c_val),
+                    ("GPIO21", uart_val),
+                    ("GPIO0", adc_val),
+                ],
+                event,
+            );
+        } else {
+            self.logic.record(
+                &[
+                    ("PA1", led_val),
+                    ("PA2", btn_val),
+                    ("PB6", i2c_val),
+                    ("PB7", i2c_val),
+                    ("PA9", uart_val),
+                    ("PA0", adc_val),
+                ],
+                event,
+            );
+        }
+    }
+
+    fn refresh_telemetry(&mut self, stop_label: &str, fault: Option<FaultDiagnostic>) {
+        let pc = self.machine.pc() as u32;
+        let sp = self.machine.sp() as u32;
+        let core_regs = self.read_core_regs(pc, sp);
+
+        self.telemetry.pc = pc;
+        self.telemetry.sp = sp;
+        self.telemetry.active_symbol = resolve_symbol(&self.symbols, pc);
+        self.telemetry.core_regs = core_regs;
         self.telemetry.total_insns = self.machine.total_insns();
         self.telemetry.virtual_time_us = self.machine.now_ps() / 1_000_000;
         self.telemetry.cpu_hz = self.machine.clocks().hz("cpu");
         self.telemetry.stop_label = stop_label.to_string();
+        self.telemetry.fault = fault;
         self.telemetry.led_on = self.led_on.lock().map(|v| *v).unwrap_or(false);
-        self.telemetry.uart_text = self.uart.tx_string();
-        self.telemetry.spi_hex = to_hex(&self.spi.tx_bytes());
+        self.telemetry.uart_text = self
+            .uart_tx
+            .lock()
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .unwrap_or_default();
+        self.telemetry.spi_hex = self.spi_tx.lock().map(|v| to_hex(&v)).unwrap_or_default();
         self.telemetry.i2c_hex = self
             .i2c_writes
             .lock()
@@ -464,22 +1023,27 @@ impl SimHost {
             .unwrap_or_default();
 
         if let Some(disp) = &self.ssd1306
-            && let Some(mut d) = disp.lock()
+            && let Ok(mut d) = disp.lock()
         {
             self.telemetry.oled_bytes_written = d.data_bytes_written() as usize;
             self.telemetry.oled_nonzero_bytes = d.nonzero_bytes();
-            if let Some(frame) = d.latest_frame() {
+            let pending = self
+                .oled_latest_frame
+                .lock()
+                .ok()
+                .and_then(|mut s| s.take())
+                .or_else(|| d.latest_frame());
+            if let Some(frame) = pending {
                 self.telemetry.ssd1306_ready = true;
                 let mut next = vec![0u8; (OLED_WIDTH * OLED_HEIGHT * 4) as usize];
-                for (idx, &rgba) in frame
+                for (idx, &argb) in frame
                     .iter()
                     .take((OLED_WIDTH * OLED_HEIGHT) as usize)
                     .enumerate()
                 {
-                    let on = (rgba & 0x00FF_FFFF) != 0;
+                    let on = (argb & 0x00FF_FFFF) != 0;
                     let off = idx * 4;
                     if on {
-                        // Crisp cyan-tinted OLED emitter pixel.
                         next[off] = 0x5E;
                         next[off + 1] = 0xE7;
                         next[off + 2] = 0xFF;
@@ -496,6 +1060,91 @@ impl SimHost {
                     self.telemetry.oled_rev = self.telemetry.oled_rev.wrapping_add(1);
                 }
             }
+        }
+    }
+
+    fn read_core_regs(&mut self, pc: u32, sp: u32) -> Vec<RegEntry> {
+        let specs: &[(&'static str, u32)] = if self.is_riscv {
+            &[
+                ("pc", u32::MAX),
+                ("ra", 1),
+                ("sp", 2),
+                ("gp", 3),
+                ("tp", 4),
+                ("t0", 5),
+                ("t1", 6),
+                ("t2", 7),
+                ("s0", 8),
+                ("s1", 9),
+                ("a0", 10),
+                ("a1", 11),
+                ("a2", 12),
+                ("a3", 13),
+                ("a4", 14),
+                ("a5", 15),
+                ("a6", 16),
+                ("a7", 17),
+            ]
+        } else {
+            &[
+                ("PC", u32::MAX),
+                ("SP", 13),
+                ("LR", 14),
+                ("R0", 0),
+                ("R1", 1),
+                ("R2", 2),
+                ("R3", 3),
+                ("R4", 4),
+                ("R5", 5),
+                ("R6", 6),
+                ("R7", 7),
+                ("R8", 8),
+                ("R9", 9),
+                ("R10", 10),
+                ("R11", 11),
+                ("R12", 12),
+            ]
+        };
+
+        let mut next_vals = Vec::with_capacity(specs.len());
+        let mut entries = Vec::with_capacity(specs.len());
+        for (i, &(name, idx)) in specs.iter().enumerate() {
+            let val = if idx == u32::MAX {
+                pc
+            } else if (!self.is_riscv && idx == 13) || (self.is_riscv && idx == 2) {
+                sp
+            } else {
+                self.machine.read_reg(idx).unwrap_or(0) as u32
+            };
+            let changed = self.prev_regs.get(i).is_some_and(|&old| old != val);
+            next_vals.push(val);
+            entries.push(RegEntry {
+                name,
+                value: val,
+                changed,
+            });
+        }
+        self.prev_regs = next_vals;
+        entries
+    }
+}
+
+fn push_packet(
+    q: &Arc<Mutex<VecDeque<BusPacket>>>,
+    time_us: u64,
+    bus: &str,
+    dir: &str,
+    data: &str,
+) {
+    if let Ok(mut list) = q.lock() {
+        list.push_back(BusPacket {
+            time_us,
+            bus: bus.to_string(),
+            dir: dir.to_string(),
+            data: data.to_string(),
+        });
+        if list.len() > 80 {
+            list.pop_front();
         }
     }
 }
@@ -519,30 +1168,11 @@ fn to_hex(bytes: &[u8]) -> String {
         .join(" ")
 }
 
-fn repo_root() -> PathBuf {
+pub fn repo_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if manifest.join("configs/soc").exists() {
         manifest
     } else {
         manifest.join("../..")
     }
-}
-
-fn resolve_soc_path(soc: &str) -> Result<PathBuf, String> {
-    let root = repo_root().join("configs/soc");
-    let filename = format!("{soc}.json");
-    for sub in ["", "stm32f1", "stm32f4", "stm32g4", "esp32"] {
-        let candidate = if sub.is_empty() {
-            root.join(&filename)
-        } else {
-            root.join(sub).join(&filename)
-        };
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Err(format!(
-        "SoC manifest '{soc}' not found under '{}'",
-        root.display()
-    ))
 }
