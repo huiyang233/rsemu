@@ -40,6 +40,16 @@ pub struct QuantumReport {
     pub stop_reason: StopReason,
 }
 
+/// Aggregated deterministic execution counters across one or more simulation quanta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStats {
+    pub insns_executed: u64,
+    pub events_fired: u64,
+    pub interrupts_delivered: u64,
+    pub quantum_count: u64,
+    pub stop_reason: StopReason,
+}
+
 /// Specification for one CPU core passed to `SimMachine::new_smp`.
 pub struct CoreSpec {
     pub cpu: Box<dyn CpuBackend>,
@@ -694,32 +704,57 @@ impl SimMachine {
         })
     }
 
-    /// Runs until virtual time reaches `now_ps + duration_ps` or a fatal fault/halt occurs.
-    pub fn run_for_ps(&mut self, duration_ps: SimTimePs) -> Result<StopReason, String> {
+    /// Runs until virtual time reaches `now_ps + duration_ps` or a fatal fault/halt occurs,
+    /// returning aggregated deterministic execution counters.
+    pub fn run_for_ps_stats(&mut self, duration_ps: SimTimePs) -> Result<RunStats, String> {
+        let start_insns = self.total_insns;
         let target_ps = self.clock.now_ps().saturating_add(duration_ps);
+        let mut events_fired = 0u64;
+        let mut interrupts_delivered = 0u64;
+        let mut quantum_count = 0u64;
         let mut last_reason = StopReason::BudgetReached;
         while self.clock.now_ps() < target_ps {
             let cpu_hz = self.clocks.hz(&self.cpu_clock_domain).max(1);
             let remaining_ps = target_ps - self.clock.now_ps();
             let max_insns = ps_to_cycles(remaining_ps, cpu_hz).clamp(1, DEFAULT_MAX_QUANTUM_INSNS);
             let report = self.step_quantum(max_insns)?;
-            last_reason = report.stop_reason.clone();
-            match report.stop_reason {
-                StopReason::Halted | StopReason::Fault(_) => return Ok(last_reason),
-                _ => {}
+            events_fired = events_fired.saturating_add(report.events_fired);
+            interrupts_delivered = interrupts_delivered.saturating_add(report.interrupts_delivered);
+            quantum_count = quantum_count.saturating_add(1);
+            last_reason = report.stop_reason;
+            if matches!(last_reason, StopReason::Halted | StopReason::Fault(_)) {
+                break;
             }
         }
-        Ok(last_reason)
+        Ok(RunStats {
+            insns_executed: self.total_insns.saturating_sub(start_insns),
+            events_fired,
+            interrupts_delivered,
+            quantum_count,
+            stop_reason: last_reason,
+        })
     }
 
-    /// Runs up to `max_insns` instructions total (or until halt/fault), returning `(insns, stop_reason)`.
-    pub fn run_insns_with_reason(&mut self, max_insns: u64) -> Result<(u64, StopReason), String> {
+    /// Runs until virtual time reaches `now_ps + duration_ps` or a fatal fault/halt occurs.
+    pub fn run_for_ps(&mut self, duration_ps: SimTimePs) -> Result<StopReason, String> {
+        self.run_for_ps_stats(duration_ps).map(|s| s.stop_reason)
+    }
+
+    /// Runs up to `max_insns` instructions total (or until halt/fault), returning aggregated
+    /// deterministic execution counters.
+    pub fn run_insns_stats(&mut self, max_insns: u64) -> Result<RunStats, String> {
         let start = self.total_insns;
         let target = start.saturating_add(max_insns);
+        let mut events_fired = 0u64;
+        let mut interrupts_delivered = 0u64;
+        let mut quantum_count = 0u64;
         let mut last_reason = StopReason::BudgetReached;
         while self.total_insns < target {
             let remaining = target - self.total_insns;
             let report = self.step_quantum(remaining)?;
+            events_fired = events_fired.saturating_add(report.events_fired);
+            interrupts_delivered = interrupts_delivered.saturating_add(report.interrupts_delivered);
+            quantum_count = quantum_count.saturating_add(1);
             last_reason = report.stop_reason.clone();
             if matches!(
                 report.stop_reason,
@@ -734,7 +769,19 @@ impl SimMachine {
                 break;
             }
         }
-        Ok((self.total_insns - start, last_reason))
+        Ok(RunStats {
+            insns_executed: self.total_insns.saturating_sub(start),
+            events_fired,
+            interrupts_delivered,
+            quantum_count,
+            stop_reason: last_reason,
+        })
+    }
+
+    /// Runs up to `max_insns` instructions total (or until halt/fault), returning `(insns, stop_reason)`.
+    pub fn run_insns_with_reason(&mut self, max_insns: u64) -> Result<(u64, StopReason), String> {
+        self.run_insns_stats(max_insns)
+            .map(|s| (s.insns_executed, s.stop_reason))
     }
 
     /// Runs up to `max_insns` instructions total (or until halt/fault).
@@ -1193,5 +1240,65 @@ mod tests {
         let r3 = machine.step_quantum(16).unwrap();
         assert_eq!(r3.insns_executed, 1);
         assert_eq!(r3.stop_reason, StopReason::BudgetReached);
+    }
+
+    #[test]
+    fn run_stats_aggregates_insns_events_and_quanta() {
+        use crate::scheduler::PeriphId;
+
+        struct NoopPeriph;
+        impl MmioPeripheral for NoopPeriph {
+            fn name(&self) -> &str {
+                "NOOP"
+            }
+            fn read(
+                &mut self,
+                _offset: u64,
+                _width: AccessWidth,
+                _ctx: &mut SimContext<'_>,
+            ) -> u32 {
+                0
+            }
+            fn write(
+                &mut self,
+                _offset: u64,
+                _width: AccessWidth,
+                _value: u32,
+                _ctx: &mut SimContext<'_>,
+            ) {
+            }
+        }
+
+        let mut space = AddressSpace::new();
+        space.register_peripheral(0x5000_0000, 0x100, Box::new(NoopPeriph));
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("cpu", 10_000_000);
+        let mut machine = SimMachine::new(
+            Box::new(MockCpu::new(None)),
+            space,
+            Box::new(NullInterruptController),
+            clocks,
+            "cpu",
+            0,
+        );
+        machine
+            .scheduler_mut()
+            .schedule_after(0, 200_000, PeriphId(0), 1);
+        machine
+            .scheduler_mut()
+            .schedule_after(0, 400_000, PeriphId(0), 2);
+
+        let stats = machine.run_insns_stats(3).unwrap();
+        assert_eq!(stats.insns_executed, 3);
+        assert_eq!(stats.events_fired, 1);
+        assert_eq!(stats.interrupts_delivered, 0);
+        assert_eq!(stats.quantum_count, 3);
+        assert_eq!(stats.stop_reason, StopReason::BudgetReached);
+
+        let time_stats = machine.run_for_ps_stats(200_000).unwrap();
+        assert_eq!(time_stats.insns_executed, 2);
+        assert_eq!(time_stats.events_fired, 1);
+        assert_eq!(time_stats.interrupts_delivered, 0);
+        assert_eq!(time_stats.quantum_count, 2);
     }
 }

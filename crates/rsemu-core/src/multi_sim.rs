@@ -26,6 +26,12 @@ pub struct MultiStepReport {
     pub global_ps: SimTimePs,
     /// Total instructions executed across all nodes during this call.
     pub total_insns: u64,
+    /// Total discrete scheduler events fired across all nodes during this call.
+    pub events_fired: u64,
+    /// Total interrupts delivered across all nodes during this call.
+    pub interrupts_delivered: u64,
+    /// Number of synchronization windows executed during this call.
+    pub windows_executed: u64,
     /// First node fault encountered, as `(node_id, fault_message)`, if any.
     pub fault: Option<(String, String)>,
     /// True if all nodes are in `StopReason::Halted`.
@@ -153,6 +159,9 @@ impl MultiMachine {
             return Ok(MultiStepReport {
                 global_ps: self.global_ps,
                 total_insns: 0,
+                events_fired: 0,
+                interrupts_delivered: 0,
+                windows_executed: 0,
                 fault: None,
                 all_halted: true,
                 all_wfi: false,
@@ -169,6 +178,8 @@ impl MultiMachine {
         }
 
         let mut total_insns = 0u64;
+        let mut events_fired = 0u64;
+        let mut interrupts_delivered = 0u64;
         let mut fault: Option<(String, String)> = None;
         let mut halted_count = 0usize;
         let mut wfi_count = 0usize;
@@ -182,6 +193,8 @@ impl MultiMachine {
             active_count += 1;
             let report = node.machine.run_until_ps(target_ps)?;
             total_insns = total_insns.saturating_add(report.insns_executed);
+            events_fired = events_fired.saturating_add(report.events_fired);
+            interrupts_delivered = interrupts_delivered.saturating_add(report.interrupts_delivered);
             node.last_stop = report.stop_reason.clone();
             match &report.stop_reason {
                 StopReason::Fault(msg) => {
@@ -255,6 +268,9 @@ impl MultiMachine {
         Ok(MultiStepReport {
             global_ps: self.global_ps,
             total_insns,
+            events_fired,
+            interrupts_delivered,
+            windows_executed: 1,
             fault,
             all_halted,
             all_wfi,
@@ -284,9 +300,15 @@ impl MultiMachine {
         F: FnMut(&MultiMachine) -> bool,
     {
         let mut total_insns = 0u64;
+        let mut total_events = 0u64;
+        let mut total_irqs = 0u64;
+        let mut total_windows = 0u64;
         let mut last = MultiStepReport {
             global_ps: self.global_ps,
             total_insns: 0,
+            events_fired: 0,
+            interrupts_delivered: 0,
+            windows_executed: 0,
             fault: None,
             all_halted: self.nodes.is_empty(),
             all_wfi: false,
@@ -298,6 +320,9 @@ impl MultiMachine {
             }
             let step = self.step_window_capped(Some(max_ps))?;
             total_insns = total_insns.saturating_add(step.total_insns);
+            total_events = total_events.saturating_add(step.events_fired);
+            total_irqs = total_irqs.saturating_add(step.interrupts_delivered);
+            total_windows = total_windows.saturating_add(step.windows_executed);
             last = step;
             if last.fault.is_some() || last.all_halted {
                 break;
@@ -305,6 +330,9 @@ impl MultiMachine {
         }
 
         last.total_insns = total_insns;
+        last.events_fired = total_events;
+        last.interrupts_delivered = total_irqs;
+        last.windows_executed = total_windows;
         Ok(last)
     }
 }
