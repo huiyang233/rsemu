@@ -93,8 +93,9 @@ impl SocBuilder {
     }
 
     /// Synthesizes a 24-byte `esp_image_header_t` (+ 8-byte first segment header) at
-    /// `seg.load_address - 0x20` for any ESP32 DROM/IROM segment aligned to `0x10000 + 0x20`
-    /// when those 32 bytes are currently all zero.
+    /// `page_addr` for any ESP32 DROM/IROM 64 KB page that contains an `esp_app_desc_t`
+    /// (`magic_word = 0xABCD5432` at `page_addr + 0x20`) or starts at `page_addr + 0x20`,
+    /// when `page_addr..page_addr+0x20` is currently all zero.
     pub fn apply_esp32_image_header(
         config: &SocConfig,
         image: &FirmwareImage,
@@ -112,24 +113,43 @@ impl SocBuilder {
         };
         let entry = image.entry_point().unwrap_or(0) as u32;
         let seg_count = image.segments().len().clamp(1, 16) as u8;
+        const ESP_APP_DESC_MAGIC: [u8; 4] = 0xABCD_5432u32.to_le_bytes();
+        let mut target_pages: Vec<(u64, u64, usize)> = Vec::new();
         for seg in image.segments() {
-            if (seg.load_address & 0xFFFF) != 0x0020 {
-                continue;
-            }
             let in_flash = config.memory_regions.iter().any(|r| {
                 !r.writable
                     && matches!(r.name.as_str(), "DROM" | "IROM" | "ROM")
                     && parse_u64_addr(&r.start)
                         .ok()
                         .zip(parse_u64_addr(&r.size).ok())
-                        .is_some_and(|(s, sz)| {
-                            seg.load_address >= s + 0x20 && seg.load_address < s + sz
-                        })
+                        .is_some_and(|(s, sz)| seg.load_address >= s && seg.load_address < s + sz)
             });
             if !in_flash {
                 continue;
             }
-            let hdr_addr = seg.load_address - 0x20;
+            if (seg.load_address & 0xFFFF) == 0x0020 {
+                let hdr_addr = seg.load_address - 0x20;
+                // Prefer the page carrying esp_app_desc_t (handles merged dummy+appdesc segments
+                // like ESP-IDF's 0x3c000020 PT_LOAD whose real appdesc sits at 0x3c020020).
+                let mut found_appdesc = false;
+                let mut off = 0usize;
+                while off + 0x24 <= seg.bytes.len() {
+                    if seg.bytes[off..off + 4] == ESP_APP_DESC_MAGIC
+                        && ((seg.load_address + off as u64) & 0xFFFF) == 0x0020
+                    {
+                        let page = seg.load_address + off as u64 - 0x20;
+                        target_pages.push((page, page + 0x20, seg.bytes.len() - off));
+                        found_appdesc = true;
+                        break;
+                    }
+                    off += 0x10000;
+                }
+                if !found_appdesc {
+                    target_pages.push((hdr_addr, seg.load_address, seg.bytes.len()));
+                }
+            }
+        }
+        for (hdr_addr, data_addr, data_len) in target_pages {
             let mut cur = [0u8; 32];
             if space.read_mem_bytes(hdr_addr, &mut cur).is_ok() && cur != [0u8; 32] {
                 continue;
@@ -143,8 +163,8 @@ impl SocBuilder {
             hdr[8] = 0xEE; // wp_pin disabled
             hdr[12..14].copy_from_slice(&chip_id.to_le_bytes());
             hdr[18..20].copy_from_slice(&0x00C7u16.to_le_bytes()); // max_chip_rev_full = v1.99
-            hdr[24..28].copy_from_slice(&(seg.load_address as u32).to_le_bytes());
-            hdr[28..32].copy_from_slice(&(seg.bytes.len() as u32).to_le_bytes());
+            hdr[24..28].copy_from_slice(&(data_addr as u32).to_le_bytes());
+            hdr[28..32].copy_from_slice(&(data_len as u32).to_le_bytes());
             space.load_bytes(hdr_addr, &hdr)?;
         }
         Ok(())
