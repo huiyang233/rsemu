@@ -7,7 +7,8 @@
 //! Uses lazy baud-rate timestamps in polling mode and `EventScheduler` when IRQ bits are enabled.
 
 use rsemu_core::{
-    AccessWidth, EventToken, MmioPeripheral, SimContext, SimTimePs, UartDevice, cycles_to_ps,
+    AccessWidth, DmaReqState, EventToken, MmioPeripheral, SimContext, SimTimePs, UartDevice,
+    cycles_to_ps,
 };
 
 use crate::{extract_read, merge_write};
@@ -24,6 +25,8 @@ const CR1_TE: u32 = 1 << 3;
 const CR1_RXNEIE: u32 = 1 << 5;
 const CR1_TCIE: u32 = 1 << 6;
 const CR1_TXEIE: u32 = 1 << 7;
+const CR3_DMAR: u32 = 1 << 6;
+const CR3_DMAT: u32 = 1 << 7;
 
 const TAG_TX_DONE: u32 = 1;
 
@@ -115,6 +118,10 @@ impl Stm32UsartV2 {
     fn tx_irq_enabled(&self) -> bool {
         (self.cr1 & (CR1_TXEIE | CR1_TCIE)) != 0
     }
+
+    fn tx_async_enabled(&self) -> bool {
+        self.tx_irq_enabled() || (self.cr3 & CR3_DMAT) != 0
+    }
 }
 
 impl MmioPeripheral for Stm32UsartV2 {
@@ -169,7 +176,19 @@ impl MmioPeripheral for Stm32UsartV2 {
                 }
             }
             0x04 => self.cr2 = merge_write(self.cr2, offset, width, value),
-            0x08 => self.cr3 = merge_write(self.cr3, offset, width, value),
+            0x08 => {
+                self.cr3 = merge_write(self.cr3, offset, width, value);
+                let isr = self.isr_word(ctx);
+                if self.tx_busy && (self.cr3 & CR3_DMAT) != 0 && self.tx_event.is_none() {
+                    let delay = self.tx_done_ps.saturating_sub(ctx.now_ps()).max(1);
+                    self.tx_event = Some(ctx.schedule_after(delay, TAG_TX_DONE));
+                }
+                if ((self.cr3 & CR3_DMAT) != 0 && (isr & ISR_TXE) != 0)
+                    || ((self.cr3 & CR3_DMAR) != 0 && (isr & ISR_RXNE) != 0)
+                {
+                    ctx.notify_dma_req();
+                }
+            }
             0x0C => self.brr = merge_write(self.brr, offset, width, value) & 0xFFFF,
             0x10 => self.gtpr = merge_write(self.gtpr, offset, width, value),
             0x14 => self.rtor = merge_write(self.rtor, offset, width, value),
@@ -196,7 +215,7 @@ impl MmioPeripheral for Stm32UsartV2 {
                 self.tx_busy = true;
                 self.txe_latched = false;
                 self.tc_latched = false;
-                if self.tx_irq_enabled() {
+                if self.tx_async_enabled() {
                     if let Some(tok) = self.tx_event.take() {
                         ctx.cancel_event(tok);
                     }
@@ -219,19 +238,58 @@ impl MmioPeripheral for Stm32UsartV2 {
             {
                 ctx.raise_irq(irq);
             }
+            if (self.cr3 & CR3_DMAT) != 0 {
+                ctx.notify_dma_req();
+            }
         }
     }
 
     fn poll_external(&mut self, ctx: &mut SimContext<'_>) {
-        if (self.cr1 & CR1_RXNEIE) == 0 || self.last_rx.is_some() {
+        let want_rx = (self.cr1 & CR1_RXNEIE) != 0 || (self.cr3 & CR3_DMAR) != 0;
+        if !want_rx || self.last_rx.is_some() {
             return;
         }
         if let Some(dev) = self.device.as_mut()
             && let Some(b) = dev.poll_rx()
         {
             self.last_rx = Some(b);
-            if let Some(irq) = self.irq {
+            if (self.cr1 & CR1_RXNEIE) != 0
+                && let Some(irq) = self.irq
+            {
                 ctx.raise_irq(irq);
+            }
+            if (self.cr3 & CR3_DMAR) != 0 {
+                ctx.notify_dma_req();
+            }
+        }
+    }
+
+    fn dma_req_state(
+        &mut self,
+        offset: u64,
+        is_write: bool,
+        ctx: &mut SimContext<'_>,
+    ) -> DmaReqState {
+        let reg = offset & !3;
+        if is_write {
+            if reg != 0x28 {
+                return DmaReqState::AlwaysReady;
+            }
+            let isr = self.isr_word(ctx);
+            if (self.cr3 & CR3_DMAT) != 0 && (isr & ISR_TXE) != 0 {
+                DmaReqState::Ready
+            } else {
+                DmaReqState::NotReady
+            }
+        } else {
+            if reg != 0x24 {
+                return DmaReqState::AlwaysReady;
+            }
+            let isr = self.isr_word(ctx);
+            if (self.cr3 & CR3_DMAR) != 0 && (isr & ISR_RXNE) != 0 {
+                DmaReqState::Ready
+            } else {
+                DmaReqState::NotReady
             }
         }
     }

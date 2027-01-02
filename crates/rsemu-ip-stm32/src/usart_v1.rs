@@ -10,7 +10,8 @@
 //! - **Interrupt mode**: schedules a completion event via `EventScheduler` to raise `irq`.
 
 use rsemu_core::{
-    AccessWidth, EventToken, MmioPeripheral, SimContext, SimTimePs, UartDevice, cycles_to_ps,
+    AccessWidth, DmaReqState, EventToken, MmioPeripheral, SimContext, SimTimePs, UartDevice,
+    cycles_to_ps,
 };
 
 use crate::{extract_read, merge_write};
@@ -18,11 +19,16 @@ use crate::{extract_read, merge_write};
 const SR_RXNE: u32 = 1 << 5;
 const SR_TC: u32 = 1 << 6;
 const SR_TXE: u32 = 1 << 7;
+const CR1_RE: u32 = 1 << 2;
 const CR1_RXNEIE: u32 = 1 << 5;
 const CR1_TCIE: u32 = 1 << 6;
 const CR1_TXEIE: u32 = 1 << 7;
+const CR1_UE: u32 = 1 << 13;
+const CR3_DMAR: u32 = 1 << 6;
+const CR3_DMAT: u32 = 1 << 7;
 
 const TAG_TX_DONE: u32 = 1;
+const TAG_RX_READY: u32 = 2;
 
 /// STM32 USART v1 peripheral.
 pub struct Stm32UsartV1 {
@@ -38,6 +44,8 @@ pub struct Stm32UsartV1 {
     last_rx: Option<u8>,
     tx_done_ps: SimTimePs,
     tx_event: Option<EventToken>,
+    rx_ready_after_ps: SimTimePs,
+    rx_event: Option<EventToken>,
     tx_busy: bool,
     tc_latched: bool,
     txe_latched: bool,
@@ -64,6 +72,8 @@ impl Stm32UsartV1 {
             last_rx: None,
             tx_done_ps: 0,
             tx_event: None,
+            rx_ready_after_ps: 0,
+            rx_event: None,
             tx_busy: false,
             tc_latched: true,
             txe_latched: true,
@@ -75,6 +85,22 @@ impl Stm32UsartV1 {
         let div = u64::from((self.brr & 0xFFFF).max(1));
         let baud = (pclk / div).max(1);
         cycles_to_ps(10, baud).max(1)
+    }
+
+    fn rx_gate_open(&self, ctx: &SimContext<'_>) -> bool {
+        self.brr == 0
+            || (self.cr1 & (CR1_UE | CR1_RE)) != (CR1_UE | CR1_RE)
+            || ctx.now_ps() >= self.rx_ready_after_ps
+    }
+
+    fn schedule_rx_ready_if_needed(&mut self, ctx: &mut SimContext<'_>) {
+        if ((self.cr3 & CR3_DMAR) != 0 || (self.cr1 & CR1_RXNEIE) != 0)
+            && !self.rx_gate_open(ctx)
+            && self.rx_event.is_none()
+        {
+            let delay = self.rx_ready_after_ps.saturating_sub(ctx.now_ps()).max(1);
+            self.rx_event = Some(ctx.schedule_after(delay, TAG_RX_READY));
+        }
     }
 
     fn status_word(&mut self, ctx: &SimContext<'_>) -> u32 {
@@ -91,12 +117,13 @@ impl Stm32UsartV1 {
             sr |= SR_TC;
         }
         if self.last_rx.is_none()
+            && self.rx_gate_open(ctx)
             && let Some(dev) = self.device.as_mut()
         {
-            // Peek lazily: pull next RX byte only when none buffered yet.
+            // Peek lazily: pull next RX byte only when none buffered yet and first frame elapsed.
             self.last_rx = dev.poll_rx();
         }
-        if self.last_rx.is_some() {
+        if self.rx_gate_open(ctx) && self.last_rx.is_some() {
             sr |= SR_RXNE;
         }
         sr
@@ -104,6 +131,10 @@ impl Stm32UsartV1 {
 
     fn tx_irq_enabled(&self) -> bool {
         (self.cr1 & (CR1_TXEIE | CR1_TCIE)) != 0
+    }
+
+    fn tx_async_enabled(&self) -> bool {
+        self.tx_irq_enabled() || (self.cr3 & CR3_DMAT) != 0
     }
 }
 
@@ -117,12 +148,16 @@ impl MmioPeripheral for Stm32UsartV1 {
         let word = match reg {
             0x00 => self.status_word(ctx),
             0x04 => {
-                let b = self
-                    .last_rx
-                    .take()
-                    .or_else(|| self.device.as_mut().and_then(|d| d.poll_rx()))
-                    .unwrap_or(0);
-                u32::from(b)
+                if !self.rx_gate_open(ctx) {
+                    0
+                } else {
+                    let b = self
+                        .last_rx
+                        .take()
+                        .or_else(|| self.device.as_mut().and_then(|d| d.poll_rx()))
+                        .unwrap_or(0);
+                    u32::from(b)
+                }
             }
             0x08 => self.brr,
             0x0C => self.cr1,
@@ -154,7 +189,7 @@ impl MmioPeripheral for Stm32UsartV1 {
                 self.tx_busy = true;
                 self.txe_latched = false;
                 self.tc_latched = false;
-                if self.tx_irq_enabled() {
+                if self.tx_async_enabled() {
                     if let Some(tok) = self.tx_event.take() {
                         ctx.cancel_event(tok);
                     }
@@ -162,14 +197,34 @@ impl MmioPeripheral for Stm32UsartV1 {
                     self.tx_event = Some(ctx.schedule_after(delay, TAG_TX_DONE));
                 }
             }
-            0x08 => self.brr = merge_write(self.brr, offset, width, value) & 0xFFFF,
+            0x08 => {
+                let prev_brr = self.brr;
+                self.brr = merge_write(self.brr, offset, width, value) & 0xFFFF;
+                if prev_brr == 0
+                    && self.brr > 0
+                    && (self.cr1 & (CR1_UE | CR1_RE)) == (CR1_UE | CR1_RE)
+                {
+                    self.rx_ready_after_ps = ctx.now_ps().saturating_add(self.frame_time_ps(ctx));
+                }
+            }
             0x0C => {
+                let prev_rx_on = (self.cr1 & (CR1_UE | CR1_RE)) == (CR1_UE | CR1_RE);
                 self.cr1 = merge_write(self.cr1, offset, width, value);
+                let now_rx_on = (self.cr1 & (CR1_UE | CR1_RE)) == (CR1_UE | CR1_RE);
+                if !prev_rx_on && now_rx_on && self.brr > 0 {
+                    // Model one 8N1 frame time after enabling RX so immediate __HAL_UART_CLEAR_OREFLAG
+                    // reads during HAL_UART_Receive_DMA do not consume pre-buffered bytes.
+                    self.rx_ready_after_ps = ctx.now_ps().saturating_add(self.frame_time_ps(ctx));
+                    if let Some(tok) = self.rx_event.take() {
+                        ctx.cancel_event(tok);
+                    }
+                }
                 let _ = self.status_word(ctx);
                 if self.tx_busy && self.tx_irq_enabled() && self.tx_event.is_none() {
                     let delay = self.tx_done_ps.saturating_sub(ctx.now_ps()).max(1);
                     self.tx_event = Some(ctx.schedule_after(delay, TAG_TX_DONE));
                 }
+                self.schedule_rx_ready_if_needed(ctx);
                 if (self.cr1 & CR1_RXNEIE) != 0
                     && self.last_rx.is_some()
                     && let Some(irq) = self.irq
@@ -184,13 +239,46 @@ impl MmioPeripheral for Stm32UsartV1 {
                 }
             }
             0x10 => self.cr2 = merge_write(self.cr2, offset, width, value),
-            0x14 => self.cr3 = merge_write(self.cr3, offset, width, value),
+            0x14 => {
+                self.cr3 = merge_write(self.cr3, offset, width, value);
+                let sr = self.status_word(ctx);
+                if self.tx_busy && (self.cr3 & CR3_DMAT) != 0 && self.tx_event.is_none() {
+                    let delay = self.tx_done_ps.saturating_sub(ctx.now_ps()).max(1);
+                    self.tx_event = Some(ctx.schedule_after(delay, TAG_TX_DONE));
+                }
+                if ((self.cr3 & CR3_DMAT) != 0 && (sr & SR_TXE) != 0)
+                    || ((self.cr3 & CR3_DMAR) != 0 && (sr & SR_RXNE) != 0)
+                {
+                    ctx.notify_dma_req();
+                }
+                self.schedule_rx_ready_if_needed(ctx);
+            }
             0x18 => self.gtpr = merge_write(self.gtpr, offset, width, value),
             _ => {}
         }
     }
 
     fn on_event(&mut self, tag: u32, ctx: &mut SimContext<'_>) {
+        if tag == TAG_RX_READY {
+            self.rx_event = None;
+            if self.last_rx.is_none()
+                && self.rx_gate_open(ctx)
+                && let Some(dev) = self.device.as_mut()
+            {
+                self.last_rx = dev.poll_rx();
+            }
+            if self.last_rx.is_some() {
+                if (self.cr1 & CR1_RXNEIE) != 0
+                    && let Some(irq) = self.irq
+                {
+                    ctx.raise_irq(irq);
+                }
+                if (self.cr3 & CR3_DMAR) != 0 {
+                    ctx.notify_dma_req();
+                }
+            }
+            return;
+        }
         if tag == TAG_TX_DONE {
             self.tx_event = None;
             self.tx_busy = false;
@@ -201,20 +289,51 @@ impl MmioPeripheral for Stm32UsartV1 {
             {
                 ctx.raise_irq(irq);
             }
+            if (self.cr3 & CR3_DMAT) != 0 {
+                ctx.notify_dma_req();
+            }
         }
     }
 
     fn poll_external(&mut self, ctx: &mut SimContext<'_>) {
-        if (self.cr1 & CR1_RXNEIE) == 0 || self.last_rx.is_some() {
+        let want_rx = (self.cr1 & CR1_RXNEIE) != 0 || (self.cr3 & CR3_DMAR) != 0;
+        if !want_rx || self.last_rx.is_some() || !self.rx_gate_open(ctx) {
             return;
         }
         if let Some(dev) = self.device.as_mut()
             && let Some(b) = dev.poll_rx()
         {
             self.last_rx = Some(b);
-            if let Some(irq) = self.irq {
+            if (self.cr1 & CR1_RXNEIE) != 0
+                && let Some(irq) = self.irq
+            {
                 ctx.raise_irq(irq);
             }
+            if (self.cr3 & CR3_DMAR) != 0 {
+                ctx.notify_dma_req();
+            }
+        }
+    }
+
+    fn dma_req_state(
+        &mut self,
+        offset: u64,
+        is_write: bool,
+        ctx: &mut SimContext<'_>,
+    ) -> DmaReqState {
+        if (offset & !3) != 0x04 {
+            return DmaReqState::AlwaysReady;
+        }
+        let sr = self.status_word(ctx);
+        let ready = if is_write {
+            (self.cr3 & CR3_DMAT) != 0 && (sr & SR_TXE) != 0
+        } else {
+            (self.cr3 & CR3_DMAR) != 0 && (sr & SR_RXNE) != 0
+        };
+        if ready {
+            DmaReqState::Ready
+        } else {
+            DmaReqState::NotReady
         }
     }
 
@@ -227,6 +346,8 @@ impl MmioPeripheral for Stm32UsartV1 {
         self.last_rx = None;
         self.tx_done_ps = 0;
         self.tx_event = None;
+        self.rx_ready_after_ps = 0;
+        self.rx_event = None;
         self.tx_busy = false;
         self.tc_latched = true;
         self.txe_latched = true;

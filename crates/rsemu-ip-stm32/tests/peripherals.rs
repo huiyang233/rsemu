@@ -998,6 +998,7 @@ fn dma_m2p_p2m_fixed_src_and_circ_via_address_space() {
     };
 
     // M2P: RAM 0x2000_0000 -> USART1.DR 0x4001_1004 (MINC=1, PINC=0, byte, count=3)
+    // Enable DMA stream first while USART1.CR3.DMAT=0: no bytes may transfer before DRQ.
     space
         .write(0x4002_6400 + 0x14, AccessWidth::Word, 3, &mut env)
         .unwrap();
@@ -1015,17 +1016,25 @@ fn dma_m2p_p2m_fixed_src_and_circ_via_address_space() {
             &mut env,
         )
         .unwrap();
+    assert!(tx.lock().unwrap().is_empty());
+
+    // Now enable USART1.CR3.DMAT (bit 7): TX DRQ drives all 3 bytes over frame time.
+    space
+        .write(0x4001_1000 + 0x14, AccessWidth::Word, 1 << 7, &mut env)
+        .unwrap();
+    for _ in 0..8 {
+        if tx.lock().unwrap().len() == 3 {
+            break;
+        }
+        let Some(ev) = env.scheduler.pop_due(ms_to_ps(10)) else {
+            break;
+        };
+        env.now_ps = ev.fire_at_ps;
+        space.dispatch_event(ev.target, ev.tag, &mut env);
+    }
     assert_eq!(*tx.lock().unwrap(), b"HI!");
 
-    // Trigger ADC1 conversion so DR holds 0x0ABC, then P2M ADC1.DR -> RAM 0x2000_0100 (CIRC=1, count=2)
-    space
-        .write(0x4001_2000 + 0x08, AccessWidth::Word, 1 << 30, &mut env)
-        .unwrap();
-    env.now_ps = ms_to_ps(1);
-    let _ = space
-        .read(0x4001_2000, AccessWidth::Word, &mut env)
-        .unwrap();
-
+    // Arm P2M ADC1.DR -> RAM 0x2000_0100 (CIRC=1, count=2) before ADC1 starts: must not read 0.
     space
         .write(0x4002_6400 + 0x2C, AccessWidth::Word, 2, &mut env)
         .unwrap(); // S1NDTR
@@ -1047,6 +1056,34 @@ fn dma_m2p_p2m_fixed_src_and_circ_via_address_space() {
         space
             .read(0x2000_0100, AccessWidth::HalfWord, &mut env)
             .unwrap(),
+        0
+    );
+
+    // Enable ADC1 DMA + CONT and trigger SWSTART: EOC DRQs transfer 2 samples and reload NDTR=2.
+    space
+        .write(
+            0x4001_2000 + 0x08,
+            AccessWidth::Word,
+            (1 << 30) | (1 << 8) | (1 << 1) | 1, // SWSTART | DMA | CONT | ADON
+            &mut env,
+        )
+        .unwrap();
+    let mut adc_events = 0;
+    while adc_events < 2 {
+        let ev = env
+            .scheduler
+            .pop_due(ms_to_ps(10))
+            .expect("expected ADC EOC event");
+        env.now_ps = ev.fire_at_ps;
+        space.dispatch_event(ev.target, ev.tag, &mut env);
+        if ev.target.0 == 1 {
+            adc_events += 1;
+        }
+    }
+    assert_eq!(
+        space
+            .read(0x2000_0100, AccessWidth::HalfWord, &mut env)
+            .unwrap(),
         0x0ABC
     );
     assert_eq!(
@@ -1055,18 +1092,6 @@ fn dma_m2p_p2m_fixed_src_and_circ_via_address_space() {
             .unwrap(),
         0x0ABC
     );
-
-    // Fire TC event: in CIRC mode, S1NDTR reloads to 2 and EN stays 1.
-    let mut fired = false;
-    while let Some(ev) = env.scheduler.pop_due(ms_to_ps(2)) {
-        if ev.target.0 == 2 && ev.tag == 101 {
-            env.now_ps = ev.fire_at_ps;
-            space.dispatch_event(ev.target, ev.tag, &mut env);
-            fired = true;
-            break;
-        }
-    }
-    assert!(fired);
     assert_eq!(
         space
             .read(0x4002_6400 + 0x2C, AccessWidth::Word, &mut env)
@@ -1146,4 +1171,310 @@ fn gpio_exti_edge_poll_external() {
         gpio1.poll_external(&mut ctx);
     }
     assert_eq!(intc.next_pending().map(|p| p.number), Some(7 + 16));
+}
+
+#[test]
+fn dma_v1_circular_defers_until_tc_acked_and_level_reasserts_irq() {
+    let state = ArmNvicState::shared(0x410F_C231);
+    let mut intc = ArmNvicController::new(state.clone());
+    let mut nvic = rsemu_ip_stm32::NvicMmio::new(state);
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("hclk", 72_000_000);
+    let mut sched = EventScheduler::new();
+    let mut stop = false;
+    let mut mem = MemBuf(vec![0u8; 64]);
+    mem.0[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let mut dma = Stm32DmaV1::new(
+        "DMA1",
+        "hclk",
+        [Some(11), None, None, None, None, None, None],
+    );
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            Some(&mut mem),
+        );
+        nvic.write(0x00, AccessWidth::Word, 1 << 11, &mut ctx);
+        dma.write(0x0C, AccessWidth::Word, 2, &mut ctx); // CNDTR=2 words
+        dma.write(0x10, AccessWidth::Word, 0, &mut ctx); // CPAR
+        dma.write(0x14, AccessWidth::Word, 32, &mut ctx); // CMAR
+        // M2M | MINC | PINC | PSIZE=32 | MSIZE=32 | CIRC | HTIE | TCIE | EN
+        dma.write(
+            0x08,
+            AccessWidth::Word,
+            (1 << 14)
+                | (1 << 10)
+                | (1 << 8)
+                | (1 << 7)
+                | (1 << 6)
+                | (1 << 5)
+                | (1 << 2)
+                | (1 << 1)
+                | 1,
+            &mut ctx,
+        );
+    }
+
+    // Fire HT then TC without clearing IFCR yet.
+    let ev_ht = sched.pop_due(ms_to_ps(1)).unwrap();
+    let ev_tc = sched.pop_due(ms_to_ps(1)).unwrap();
+    {
+        let mut ctx = SimContext::new(
+            ev_ht.fire_at_ps,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            Some(&mut mem),
+        );
+        dma.on_event(ev_ht.tag, &mut ctx);
+    }
+    intc.acknowledge(11 + 16);
+    {
+        let mut ctx = SimContext::new(
+            ev_tc.fire_at_ps,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            Some(&mut mem),
+        );
+        dma.on_event(ev_tc.tag, &mut ctx);
+    }
+    intc.complete(11 + 16);
+    // Round 2 must NOT have scheduled HT/TC before TCIF is acknowledged!
+    assert!(sched.next_fire_time().is_none());
+
+    // Clearing HTIF must keep IRQ 11 asserted because TCIF && TCIE is still active.
+    intc.acknowledge(11 + 16);
+    {
+        let mut ctx = SimContext::new(
+            ev_tc.fire_at_ps,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            Some(&mut mem),
+        );
+        dma.write(0x04, AccessWidth::Word, 1 << 2, &mut ctx); // CHTIF1
+    }
+    intc.complete(11 + 16);
+    assert_eq!(intc.next_pending().map(|p| p.number), Some(11 + 16));
+    assert!(sched.next_fire_time().is_none());
+
+    // Clearing TCIF resumes circular round 2 and lowers IRQ 11.
+    intc.acknowledge(11 + 16);
+    {
+        let mut ctx = SimContext::new(
+            ev_tc.fire_at_ps,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            Some(&mut mem),
+        );
+        dma.write(0x04, AccessWidth::Word, 1 << 1, &mut ctx); // CTCIF1
+    }
+    intc.complete(11 + 16);
+    assert!(intc.next_pending().is_none());
+    assert!(sched.next_fire_time().is_some());
+
+    // Clearing EN cancels scheduled round 2 HT/TC events.
+    {
+        let mut ctx = SimContext::new(
+            ev_tc.fire_at_ps,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            Some(&mut mem),
+        );
+        dma.write(0x08, AccessWidth::Word, 0, &mut ctx);
+    }
+    assert!(sched.next_fire_time().is_none());
+}
+
+#[test]
+fn dma_v2_en_clear_cancels_scheduled_events_and_lowers_irq() {
+    let state = ArmNvicState::shared(0x410F_C241);
+    let mut intc = ArmNvicController::new(state.clone());
+    let mut nvic = rsemu_ip_stm32::NvicMmio::new(state);
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("hclk", 168_000_000);
+    let mut sched = EventScheduler::new();
+    let mut stop = false;
+    let mut mem = MemBuf(vec![0u8; 64]);
+    mem.0[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let mut dma = Stm32DmaV2::new(
+        "DMA2",
+        "hclk",
+        [Some(56), None, None, None, None, None, None, None],
+    );
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            Some(&mut mem),
+        );
+        nvic.write(0x04, AccessWidth::Word, 1 << (56 - 32), &mut ctx);
+        dma.write(0x14, AccessWidth::Word, 8, &mut ctx); // S0NDTR
+        dma.write(0x18, AccessWidth::Word, 0, &mut ctx); // S0PAR
+        dma.write(0x1C, AccessWidth::Word, 32, &mut ctx); // S0M0AR
+        // M2M | MINC | PINC | CIRC | TCIE | HTIE | EN
+        dma.write(
+            0x10,
+            AccessWidth::Word,
+            (2 << 6) | (1 << 10) | (1 << 9) | (1 << 8) | (1 << 4) | (1 << 3) | 1,
+            &mut ctx,
+        );
+    }
+    assert!(sched.next_fire_time().is_some());
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            Some(&mut mem),
+        );
+        dma.write(0x10, AccessWidth::Word, 0, &mut ctx); // EN=0
+    }
+    assert!(sched.next_fire_time().is_none());
+}
+
+#[test]
+fn spi16_full_duplex_dma_drq_gating_v1_and_v2() {
+    use rsemu_core::{AddressSpace, DispatchEnv, MemorySegment};
+
+    let mut space = AddressSpace::new();
+    space.add_segment(MemorySegment::new("ram", 0x2000_0000, 0x1000, true, false));
+    space
+        .load_bytes(0x2000_0000, &[0x34, 0x12, 0x5A, 0xA5])
+        .unwrap();
+
+    let spi = Stm32SpiV1::new("SPI1", "pclk2", None, Some(Box::new(XorSpi(0xFF))));
+    space.register_peripheral(0x4001_3000, 0x400, Box::new(spi));
+    space.register_peripheral(
+        0x4002_6400,
+        0x400,
+        Box::new(Stm32DmaV2::new("DMA2", "hclk", [None; 8])),
+    );
+
+    let mut clocks = ClockTree::new();
+    clocks.set_hz("hclk", 168_000_000);
+    clocks.set_hz("pclk2", 84_000_000);
+    let mut sched = EventScheduler::new();
+    let mut intc = NullInterruptController;
+    let mut stop = false;
+    let mut env = DispatchEnv {
+        now_ps: 0,
+        clocks: &mut clocks,
+        scheduler: &mut sched,
+        intc: &mut intc,
+        stop_requested: &mut stop,
+        dma_override: None,
+    };
+
+    // Configure SPI1 16-bit master (SPE=0, RXDMAEN=0, TXDMAEN=0).
+    space
+        .write(
+            0x4001_3000,
+            AccessWidth::Word,
+            (1 << 11) | (3 << 3) | (1 << 2),
+            &mut env,
+        )
+        .unwrap();
+    // Arm RX stream (S0) and TX stream (S3) BEFORE enabling SPI DRQ bits.
+    space
+        .write(0x4002_6400 + 0x14, AccessWidth::Word, 2, &mut env)
+        .unwrap();
+    space
+        .write(0x4002_6400 + 0x18, AccessWidth::Word, 0x4001_300C, &mut env)
+        .unwrap();
+    space
+        .write(0x4002_6400 + 0x1C, AccessWidth::Word, 0x2000_0100, &mut env)
+        .unwrap();
+    space
+        .write(
+            0x4002_6400 + 0x10,
+            AccessWidth::Word,
+            (2 << 16) | (1 << 13) | (1 << 11) | (1 << 10) | 1, // PL=HIGH | 16b | MINC | EN
+            &mut env,
+        )
+        .unwrap();
+    space
+        .write(0x4002_6400 + 0x5C, AccessWidth::Word, 2, &mut env)
+        .unwrap();
+    space
+        .write(0x4002_6400 + 0x60, AccessWidth::Word, 0x4001_300C, &mut env)
+        .unwrap();
+    space
+        .write(0x4002_6400 + 0x64, AccessWidth::Word, 0x2000_0000, &mut env)
+        .unwrap();
+    space
+        .write(
+            0x4002_6400 + 0x58,
+            AccessWidth::Word,
+            (1 << 16) | (1 << 13) | (1 << 11) | (1 << 10) | (1 << 6) | 1, // PL=MED | 16b | MINC | M2P | EN
+            &mut env,
+        )
+        .unwrap();
+
+    // Nothing must have transferred yet!
+    assert_eq!(
+        space
+            .read(0x2000_0100, AccessWidth::HalfWord, &mut env)
+            .unwrap(),
+        0
+    );
+
+    // Enable SPI1 RXDMAEN + TXDMAEN + SPE.
+    space
+        .write(0x4001_3000 + 0x04, AccessWidth::Word, 0x3, &mut env)
+        .unwrap();
+    space
+        .write(
+            0x4001_3000,
+            AccessWidth::Word,
+            (1 << 11) | (1 << 6) | (3 << 3) | (1 << 2),
+            &mut env,
+        )
+        .unwrap();
+    for _ in 0..4 {
+        let Some(ev) = env.scheduler.pop_due(ms_to_ps(1)) else {
+            break;
+        };
+        env.now_ps = ev.fire_at_ps;
+        space.dispatch_event(ev.target, ev.tag, &mut env);
+    }
+    assert_eq!(
+        space
+            .read(0x2000_0100, AccessWidth::HalfWord, &mut env)
+            .unwrap(),
+        0xEDCB
+    );
+    assert_eq!(
+        space
+            .read(0x2000_0102, AccessWidth::HalfWord, &mut env)
+            .unwrap(),
+        0x5AA5
+    );
 }

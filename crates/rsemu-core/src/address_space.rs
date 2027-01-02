@@ -6,7 +6,8 @@ use std::ops::Range;
 use crate::bus::AccessWidth;
 use crate::intc::InterruptController;
 use crate::mmio::{
-    CoreControlOp, DmaMemory, FallbackMmioBank, MmioBusAccess, MmioPeripheral, SimContext,
+    CoreControlOp, DmaMemory, DmaReqState, FallbackMmioBank, MmioBusAccess, MmioPeripheral,
+    SimContext,
 };
 use crate::scheduler::{EventScheduler, PeriphId};
 use crate::target::PeripheralSpec;
@@ -270,6 +271,42 @@ impl MmioBusAccess for MmioBusRouter<'_> {
         }
         None
     }
+
+    fn dma_req_state(
+        &mut self,
+        addr: u64,
+        is_write: bool,
+        now_ps: SimTimePs,
+        clocks: &mut ClockTree,
+        scheduler: &mut EventScheduler,
+        intc: &mut dyn InterruptController,
+        stop_requested: &mut bool,
+    ) -> Option<DmaReqState> {
+        let resolved = self.resolve_alias(addr);
+        if let Some(idx) = self.peripherals.iter().position(|s| s.contains(resolved)) {
+            let base = self.peripherals[idx].base;
+            let mut periph = self.peripherals[idx].periph.take()?;
+            let offset = resolved - base;
+            let state = {
+                let mut ctx = SimContext::new(
+                    now_ps,
+                    clocks,
+                    scheduler,
+                    intc,
+                    PeriphId(idx),
+                    stop_requested,
+                    None,
+                );
+                periph.dma_req_state(offset, is_write, &mut ctx)
+            };
+            self.peripherals[idx].periph = Some(periph);
+            return Some(state);
+        }
+        if self.fallback_ranges.iter().any(|r| r.contains(&resolved)) {
+            return Some(DmaReqState::AlwaysReady);
+        }
+        None
+    }
 }
 
 /// Bundle of runtime references needed to route an MMIO access or scheduled event.
@@ -339,6 +376,8 @@ pub struct AddressSpace {
     fallback_bank: FallbackMmioBank,
     mmio_trace: Option<MmioTrace>,
     pending_core_ops: Vec<CoreControlOp>,
+    dma_controllers: Vec<PeriphId>,
+    pending_drq: Vec<PeriphId>,
 }
 
 impl Default for AddressSpace {
@@ -359,6 +398,8 @@ impl AddressSpace {
             fallback_bank: FallbackMmioBank::new(),
             mmio_trace: None,
             pending_core_ops: Vec::new(),
+            dma_controllers: Vec::new(),
+            pending_drq: Vec::new(),
         }
     }
 
@@ -471,6 +512,9 @@ impl AddressSpace {
         periph: Box<dyn MmioPeripheral>,
     ) -> PeriphId {
         let id = PeriphId(self.peripherals.len());
+        if periph.handles_dma_notify() {
+            self.dma_controllers.push(id);
+        }
         self.peripherals.push(PeripheralSlot {
             base,
             size,
@@ -589,10 +633,12 @@ impl AddressSpace {
                     Some(dma_ref),
                 )
                 .with_mmio_bus(&mut mmio_router)
-                .with_core_ops(&mut self.pending_core_ops);
+                .with_core_ops(&mut self.pending_core_ops)
+                .with_pending_drq(&mut self.pending_drq);
                 periph.read(offset, width, &mut ctx)
             };
             self.peripherals[idx].periph = Some(periph);
+            self.drain_dma_notifications(env);
             let masked = val & width.mask();
             if let Some(trace) = &mut self.mmio_trace {
                 trace.record_read(resolved, masked);
@@ -680,10 +726,12 @@ impl AddressSpace {
                     Some(dma_ref),
                 )
                 .with_mmio_bus(&mut mmio_router)
-                .with_core_ops(&mut self.pending_core_ops);
+                .with_core_ops(&mut self.pending_core_ops)
+                .with_pending_drq(&mut self.pending_drq);
                 periph.write(offset, width, value & width.mask(), &mut ctx);
             }
             self.peripherals[idx].periph = Some(periph);
+            self.drain_dma_notifications(env);
             if let Some(trace) = &mut self.mmio_trace {
                 trace.record_write(resolved, value & width.mask());
             }
@@ -734,12 +782,14 @@ impl AddressSpace {
                 Some(dma_ref),
             )
             .with_mmio_bus(&mut mmio_router)
-            .with_core_ops(&mut self.pending_core_ops);
+            .with_core_ops(&mut self.pending_core_ops)
+            .with_pending_drq(&mut self.pending_drq);
             periph.on_event(tag, &mut ctx);
         }
         if let Some(slot) = self.peripherals.get_mut(target.0) {
             slot.periph = Some(periph);
         }
+        self.drain_dma_notifications(env);
     }
 
     /// Polls all registered peripherals for asynchronous external inputs (UART RX, GPIO edges, etc.).
@@ -764,17 +814,83 @@ impl AddressSpace {
                     PeriphId(idx),
                     env.stop_requested,
                     Some(dma_ref),
-                );
+                )
+                .with_pending_drq(&mut self.pending_drq);
                 periph.poll_external(&mut ctx);
             }
             self.peripherals[idx].periph = Some(periph);
         }
+        self.drain_dma_notifications(env);
+    }
+
+    fn drain_dma_notifications(&mut self, env: &mut DispatchEnv<'_>) {
+        if self.dma_controllers.is_empty() || self.pending_drq.is_empty() {
+            self.pending_drq.clear();
+            return;
+        }
+        const MAX_DRQ_ROUNDS: usize = 64;
+        for _ in 0..MAX_DRQ_ROUNDS {
+            let Some(src_id) = self.pending_drq.pop() else {
+                break;
+            };
+            let Some(slot) = self.peripherals.get(src_id.0) else {
+                continue;
+            };
+            let src_base = slot.base;
+            let src_size = slot.size;
+            for dma_idx in 0..self.dma_controllers.len() {
+                let dma_id = self.dma_controllers[dma_idx];
+                if dma_id == src_id {
+                    continue;
+                }
+                let Some(mut dma) = self
+                    .peripherals
+                    .get_mut(dma_id.0)
+                    .and_then(|s| s.periph.take())
+                else {
+                    continue;
+                };
+                {
+                    let mut local_dma = RamRomDmaView {
+                        segments: &mut self.segments,
+                    };
+                    let dma_ref: &mut dyn DmaMemory = match env.dma_override.as_deref_mut() {
+                        Some(override_mem) => override_mem,
+                        None => &mut local_dma,
+                    };
+                    let mut mmio_router = MmioBusRouter {
+                        aliases: &self.aliases,
+                        peripherals: &mut self.peripherals,
+                        fallback_ranges: &self.fallback_ranges,
+                        fallback_bank: &mut self.fallback_bank,
+                    };
+                    let mut ctx = SimContext::new(
+                        env.now_ps,
+                        env.clocks,
+                        env.scheduler,
+                        env.intc,
+                        dma_id,
+                        env.stop_requested,
+                        Some(dma_ref),
+                    )
+                    .with_mmio_bus(&mut mmio_router)
+                    .with_core_ops(&mut self.pending_core_ops)
+                    .with_pending_drq(&mut self.pending_drq);
+                    dma.on_dma_notify(src_base, src_size, &mut ctx);
+                }
+                if let Some(slot) = self.peripherals.get_mut(dma_id.0) {
+                    slot.periph = Some(dma);
+                }
+            }
+        }
+        self.pending_drq.clear();
     }
 
     /// Resets all registered MMIO peripherals.
     pub fn reset_peripherals(&mut self) {
         self.clear_mmio_trace();
         self.pending_core_ops.clear();
+        self.pending_drq.clear();
         for slot in &mut self.peripherals {
             if let Some(p) = slot.periph.as_mut() {
                 p.reset();

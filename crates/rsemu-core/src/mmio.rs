@@ -19,6 +19,17 @@ pub trait DmaMemory: Send {
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), String>;
 }
 
+/// Readiness state of a peripheral data register for DMA request (DRQ) handshaking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmaReqState {
+    /// No DMA request gating applies (e.g., RAM/ROM or un-gated peripheral).
+    AlwaysReady,
+    /// Peripheral currently asserts a DMA request for one transfer beat.
+    Ready,
+    /// Peripheral does not currently assert a DMA request; DMA must wait until notified.
+    NotReady,
+}
+
 /// Bus-level MMIO router exposed to DMA-capable peripherals inside `SimContext`.
 ///
 /// Allows DMA controllers to execute real memory-to-peripheral (M2P) and peripheral-to-memory
@@ -55,6 +66,33 @@ pub trait MmioBusAccess: Send {
         intc: &mut dyn InterruptController,
         stop_requested: &mut bool,
     ) -> Option<Result<(), String>>;
+
+    /// Queries whether a DMA transfer at `addr` (`is_write`: `true` for M2P, `false` for P2M)
+    /// is currently requested/ready by the owning MMIO peripheral.
+    ///
+    /// Returns `None` when `addr` does not map to a registered MMIO peripheral.
+    #[allow(clippy::too_many_arguments)]
+    fn dma_req_state(
+        &mut self,
+        addr: u64,
+        is_write: bool,
+        now_ps: SimTimePs,
+        clocks: &mut ClockTree,
+        scheduler: &mut EventScheduler,
+        intc: &mut dyn InterruptController,
+        stop_requested: &mut bool,
+    ) -> Option<DmaReqState> {
+        let _ = (
+            addr,
+            is_write,
+            now_ps,
+            clocks,
+            scheduler,
+            intc,
+            stop_requested,
+        );
+        None
+    }
 }
 
 /// Dynamic CPU core start/halt request emitted by power/system control peripherals.
@@ -80,6 +118,7 @@ pub struct SimContext<'a> {
     dma_mem: Option<&'a mut dyn DmaMemory>,
     mmio_bus: Option<&'a mut dyn MmioBusAccess>,
     core_ops: Option<&'a mut Vec<CoreControlOp>>,
+    pending_drq: Option<&'a mut Vec<PeriphId>>,
 }
 
 impl<'a> SimContext<'a> {
@@ -104,6 +143,7 @@ impl<'a> SimContext<'a> {
             dma_mem,
             mmio_bus: None,
             core_ops: None,
+            pending_drq: None,
         }
     }
 
@@ -117,6 +157,43 @@ impl<'a> SimContext<'a> {
     pub fn with_core_ops(mut self, core_ops: &'a mut Vec<CoreControlOp>) -> Self {
         self.core_ops = Some(core_ops);
         self
+    }
+
+    /// Attaches a queue for peripheral DMA request (DRQ) notifications.
+    pub fn with_pending_drq(mut self, pending_drq: &'a mut Vec<PeriphId>) -> Self {
+        self.pending_drq = Some(pending_drq);
+        self
+    }
+
+    /// Signals that this peripheral may now assert a DMA request (DRQ), waking any
+    /// armed DMA controller targeting this peripheral's address range.
+    pub fn notify_dma_req(&mut self) {
+        if let Some(q) = self.pending_drq.as_deref_mut()
+            && !q.contains(&self.current_periph)
+        {
+            q.push(self.current_periph);
+        }
+    }
+
+    /// Queries whether the peripheral owning `addr` currently asserts a DMA request.
+    ///
+    /// Returns `DmaReqState::AlwaysReady` for RAM/ROM, fallback ranges, or peripherals
+    /// without DRQ gating.
+    pub fn dma_req_state(&mut self, addr: u64, is_write: bool) -> DmaReqState {
+        if let Some(bus) = self.mmio_bus.as_deref_mut()
+            && let Some(state) = bus.dma_req_state(
+                addr,
+                is_write,
+                self.now_ps,
+                self.clocks,
+                self.scheduler,
+                self.intc,
+                self.stop_requested,
+            )
+        {
+            return state;
+        }
+        DmaReqState::AlwaysReady
     }
 
     /// Requests starting (and optionally resetting to `entry_addr`) a CPU core.
@@ -289,6 +366,29 @@ pub trait MmioPeripheral: Send {
     /// Polls asynchronous external inputs (e.g., UART RX bytes, GPIO pin injections)
     /// and raises enabled interrupts so sleeping CPUs wake promptly.
     fn poll_external(&mut self, _ctx: &mut SimContext<'_>) {}
+
+    /// Queries whether this peripheral currently asserts a DMA request at `offset`.
+    ///
+    /// `is_write` is `true` for memory-to-peripheral (M2P) writes and `false` for
+    /// peripheral-to-memory (P2M) reads.
+    fn dma_req_state(
+        &mut self,
+        _offset: u64,
+        _is_write: bool,
+        _ctx: &mut SimContext<'_>,
+    ) -> DmaReqState {
+        DmaReqState::AlwaysReady
+    }
+
+    /// Returns `true` if this peripheral acts as a DMA controller and should receive
+    /// `on_dma_notify` signals when other peripherals assert DMA requests.
+    fn handles_dma_notify(&self) -> bool {
+        false
+    }
+
+    /// Notifies a DMA controller that a peripheral covering
+    /// `[periph_base, periph_base + periph_size)` may now have an asserted DMA request.
+    fn on_dma_notify(&mut self, _periph_base: u64, _periph_size: u64, _ctx: &mut SimContext<'_>) {}
 
     /// Resets the peripheral back to its hardware power-on defaults.
     fn reset(&mut self) {}

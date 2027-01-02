@@ -16,7 +16,8 @@
 use std::sync::{Arc, Mutex};
 
 use rsemu_core::{
-    AccessWidth, AnalogSource, EventToken, MmioPeripheral, SimContext, SimTimePs, cycles_to_ps,
+    AccessWidth, AnalogSource, DmaReqState, EventToken, MmioPeripheral, SimContext, SimTimePs,
+    cycles_to_ps,
 };
 
 use crate::{extract_read, merge_write};
@@ -28,6 +29,7 @@ const CR2_ADON: u32 = 1 << 0;
 const CR2_CONT: u32 = 1 << 1;
 const CR2_CAL: u32 = 1 << 2;
 const CR2_RSTCAL: u32 = 1 << 3;
+const CR2_DMA: u32 = 1 << 8;
 const CR2_SWSTART_F1: u32 = 1 << 22;
 const CR2_SWSTART_F4: u32 = 1 << 30;
 
@@ -51,6 +53,7 @@ const G4_CR_W1S_MASK: u32 = G4_CR_ADEN
     | G4_CR_ADSTP
     | G4_CR_JADSTP
     | G4_CR_ADCAL;
+const G4_CFGR_DMAEN: u32 = 1 << 0;
 const G4_CFGR_CONT: u32 = 1 << 13;
 
 const TAG_EOC: u32 = 1;
@@ -164,8 +167,78 @@ impl Stm32Adc {
 
     fn conv_time_ps(&self, ctx: &SimContext<'_>) -> SimTimePs {
         let adc_clk = ctx.clock_hz(&self.clock_domain).max(1);
-        // Typical 12-bit SAR conversion time: ~15 ADC clock cycles.
-        cycles_to_ps(15, adc_clk).max(1)
+        let ch = self.channel_at(self.scan_idx);
+        let cycles: u64 = match self.variant {
+            AdcVariant::F1 => {
+                // RM0008 §11.12.4/5: SMPR2 (ch 0..9), SMPR1 (ch 10..17), plus 12.5 SAR cycles.
+                let smp = if ch < 10 {
+                    (self.smpr2 >> (u32::from(ch) * 3)) & 0x7
+                } else {
+                    (self.smpr1 >> (u32::from(ch - 10) * 3)) & 0x7
+                };
+                match smp {
+                    0 => 14,
+                    1 => 20,
+                    2 => 26,
+                    3 => 41,
+                    4 => 54,
+                    5 => 68,
+                    6 => 84,
+                    _ => 252,
+                }
+            }
+            AdcVariant::F4 => {
+                // RM0090 §13.13.4/5: SMPR2 (ch 0..9), SMPR1 (ch 10..18), plus 12 SAR cycles.
+                let smp = if ch < 10 {
+                    (self.smpr2 >> (u32::from(ch) * 3)) & 0x7
+                } else {
+                    (self.smpr1 >> (u32::from(ch - 10) * 3)) & 0x7
+                };
+                match smp {
+                    0 => 15,
+                    1 => 27,
+                    2 => 40,
+                    3 => 68,
+                    4 => 96,
+                    5 => 124,
+                    6 => 156,
+                    _ => 492,
+                }
+            }
+            AdcVariant::G4 => {
+                // RM0440 §21.7.6/7: SMPR1 (ch 0..9), SMPR2 (ch 10..18), plus 12.5 SAR cycles.
+                let smp = if ch < 10 {
+                    (self.smpr1 >> (u32::from(ch) * 3)) & 0x7
+                } else {
+                    (self.smpr2 >> (u32::from(ch - 10) * 3)) & 0x7
+                };
+                match smp {
+                    0 => 15,
+                    1 => 19,
+                    2 => 25,
+                    3 => 37,
+                    4 => 60,
+                    5 => 105,
+                    6 => 260,
+                    _ => 653,
+                }
+            }
+        };
+        cycles_to_ps(cycles, adc_clk).max(1)
+    }
+
+    fn eoc_bit(&self) -> u32 {
+        match self.variant {
+            AdcVariant::F1 | AdcVariant::F4 => SR_EOC,
+            AdcVariant::G4 => G4_ISR_EOC,
+        }
+    }
+
+    fn dma_enabled(&self) -> bool {
+        match self.variant {
+            AdcVariant::F1 | AdcVariant::F4 => (self.cr2 & CR2_DMA) != 0,
+            AdcVariant::G4 => (self.cfgr & G4_CFGR_DMAEN) != 0,
+        }
     }
 
     fn sequence_len(&self) -> u8 {
@@ -234,7 +307,7 @@ impl Stm32Adc {
         if let Some(tok) = self.event.take() {
             ctx.cancel_event(tok);
         }
-        if self.irq_enabled() {
+        if self.irq_enabled() || self.dma_enabled() {
             self.event = Some(ctx.schedule_after(delay_ps, TAG_EOC));
         }
     }
@@ -304,6 +377,9 @@ impl Stm32Adc {
         if should_raise && let Some(irq) = self.irq {
             ctx.raise_irq(irq);
         }
+        if self.dma_enabled() {
+            ctx.notify_dma_req();
+        }
     }
 
     fn read_g4(&mut self, reg: u64, ctx: &mut SimContext<'_>) -> u32 {
@@ -372,7 +448,22 @@ impl Stm32Adc {
                     self.start_sequence(ctx);
                 }
             }
-            0x0C => self.cfgr = merge_write(self.cfgr, offset, width, value),
+            0x0C => {
+                let prev_dma = self.dma_enabled();
+                self.cfgr = merge_write(self.cfgr, offset, width, value);
+                let now_dma = self.dma_enabled();
+                if now_dma && !prev_dma && (self.sr & G4_ISR_EOC) != 0 {
+                    ctx.notify_dma_req();
+                } else if !now_dma
+                    && !self.irq_enabled()
+                    && let Some(tok) = self.event.take()
+                {
+                    ctx.cancel_event(tok);
+                } else if now_dma && self.conv_pending && self.event.is_none() {
+                    let delay = self.conv_done_ps.saturating_sub(ctx.now_ps()).max(1);
+                    self.event = Some(ctx.schedule_after(delay, TAG_EOC));
+                }
+            }
             0x14 => self.smpr1 = merge_write(self.smpr1, offset, width, value),
             0x18 => self.smpr2 = merge_write(self.smpr2, offset, width, value),
             0x30 => self.sqr1 = merge_write(self.sqr1, offset, width, value),
@@ -427,6 +518,7 @@ impl MmioPeripheral for Stm32Adc {
             0x04 => self.cr1 = merge_write(self.cr1, offset, width, value),
             0x08 => {
                 let prev_adon = (self.cr2 & CR2_ADON) != 0;
+                let prev_dma = self.dma_enabled();
                 let next = merge_write(self.cr2, offset, width, value);
                 let (swstart_bit, start) = match self.variant {
                     AdcVariant::F1 => {
@@ -446,8 +538,26 @@ impl MmioPeripheral for Stm32Adc {
                 } else {
                     next & !swstart_bit
                 };
-                if start {
+                let now_adon = (self.cr2 & CR2_ADON) != 0;
+                let now_dma = self.dma_enabled();
+                if prev_adon && !now_adon {
+                    self.conv_pending = false;
+                    self.next_step_after_dr = false;
+                    if let Some(tok) = self.event.take() {
+                        ctx.cancel_event(tok);
+                    }
+                } else if start {
                     self.start_sequence(ctx);
+                } else if now_dma && !prev_dma && (self.sr & SR_EOC) != 0 {
+                    ctx.notify_dma_req();
+                } else if !now_dma
+                    && !self.irq_enabled()
+                    && let Some(tok) = self.event.take()
+                {
+                    ctx.cancel_event(tok);
+                } else if now_dma && self.conv_pending && self.event.is_none() {
+                    let delay = self.conv_done_ps.saturating_sub(ctx.now_ps()).max(1);
+                    self.event = Some(ctx.schedule_after(delay, TAG_EOC));
                 }
             }
             0x0C => self.smpr1 = merge_write(self.smpr1, offset, width, value),
@@ -465,6 +575,27 @@ impl MmioPeripheral for Stm32Adc {
         }
         self.event = None;
         self.finish_conversion_if_due(self.conv_done_ps, ctx);
+    }
+
+    fn dma_req_state(
+        &mut self,
+        offset: u64,
+        is_write: bool,
+        ctx: &mut SimContext<'_>,
+    ) -> DmaReqState {
+        let dr_off = match self.variant {
+            AdcVariant::F1 | AdcVariant::F4 => 0x4C,
+            AdcVariant::G4 => 0x40,
+        };
+        if (offset & !3) != dr_off || is_write {
+            return DmaReqState::AlwaysReady;
+        }
+        self.finish_conversion_if_due(ctx.now_ps(), ctx);
+        if self.dma_enabled() && (self.sr & self.eoc_bit()) != 0 {
+            DmaReqState::Ready
+        } else {
+            DmaReqState::NotReady
+        }
     }
 
     fn reset(&mut self) {
@@ -516,7 +647,10 @@ mod tests {
             );
             adc.write(0x30, AccessWidth::Word, 1 << 6, &mut ctx); // L=0, SQ1=1
             adc.write(0x08, AccessWidth::Word, G4_CR_ADEN, &mut ctx);
-            assert_ne!(adc.read(0x00, AccessWidth::Word, &mut ctx) & G4_ISR_ADRDY, 0);
+            assert_ne!(
+                adc.read(0x00, AccessWidth::Word, &mut ctx) & G4_ISR_ADRDY,
+                0
+            );
             // Write ADVREGEN (bit 28) | ADSTART with ADEN bit 0 = 0.
             let advregen = 1 << 28;
             adc.write(0x08, AccessWidth::Word, advregen | G4_CR_ADSTART, &mut ctx);

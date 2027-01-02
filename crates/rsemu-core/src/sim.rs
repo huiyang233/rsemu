@@ -55,6 +55,7 @@ struct CoreSlot {
     initial_sp: Option<(u32, u64)>,
     initial_started: bool,
     started: bool,
+    wfi_waiting: bool,
 }
 
 /// Vendor-agnostic simulation machine runtime (single-core or deterministic SMP multi-core).
@@ -87,6 +88,7 @@ impl SimMachine {
                 initial_sp: None,
                 initial_started: true,
                 started: true,
+                wfi_waiting: false,
             }],
             address_space,
             clocks,
@@ -117,6 +119,7 @@ impl SimMachine {
                 initial_sp: None,
                 initial_started: spec.started,
                 started: spec.started,
+                wfi_waiting: false,
             })
             .collect();
         Ok(Self {
@@ -153,6 +156,7 @@ impl SimMachine {
         slot.intc.reset();
         slot.cpu.reset(&self.address_space, slot.entry_addr)?;
         slot.started = true;
+        slot.wfi_waiting = false;
         Ok(())
     }
 
@@ -160,6 +164,7 @@ impl SimMachine {
     pub fn halt_core(&mut self, core: usize) {
         if let Some(slot) = self.cores.get_mut(core) {
             slot.started = false;
+            slot.wfi_waiting = false;
         }
     }
 
@@ -184,6 +189,7 @@ impl SimMachine {
         for slot in &mut self.cores {
             slot.intc.reset();
             slot.started = slot.initial_started;
+            slot.wfi_waiting = false;
             slot.cpu.reset(&self.address_space, slot.entry_addr)?;
             if let Some((reg_idx, sp_val)) = slot.initial_sp {
                 let _ = slot.cpu.write_reg(reg_idx, sp_val);
@@ -365,9 +371,33 @@ impl SimMachine {
         let events_fired = self.dispatch_due_events();
         self.apply_pending_core_ops()?;
         let interrupts_delivered = self.try_deliver_interrupt()?;
+        if interrupts_delivered > 0 || self.cores[0].intc.has_wake_event() {
+            self.cores[0].wfi_waiting = false;
+        }
 
         let cpu_hz = self.clocks.hz(&self.cpu_clock_domain).max(1);
         let cap = max_insns.clamp(1, DEFAULT_MAX_QUANTUM_INSNS);
+        // Remain asleep across no-op scheduled events until a real wake event or IRQ arrives.
+        if self.cores[0].wfi_waiting {
+            if let Some(next_ps) = self.scheduler.next_fire_time() {
+                self.clock.fast_forward_to(next_ps);
+            } else {
+                self.clock.advance_ps(cycles_to_ps(cap, cpu_hz));
+            }
+            let extra_events = self.dispatch_due_events();
+            self.apply_pending_core_ops()?;
+            let extra_irqs = self.try_deliver_interrupt()?;
+            if extra_irqs > 0 || self.cores[0].intc.has_wake_event() {
+                self.cores[0].wfi_waiting = false;
+            }
+            self.pacer.pace(self.clock.now_ps());
+            return Ok(QuantumReport {
+                insns_executed: 0,
+                events_fired: events_fired + extra_events,
+                interrupts_delivered: interrupts_delivered + extra_irqs,
+                stop_reason: StopReason::Wfi,
+            });
+        }
         let budget = match self.scheduler.next_fire_time() {
             Some(next_ps) if next_ps > self.clock.now_ps() => {
                 let delta_ps = next_ps - self.clock.now_ps();
@@ -416,6 +446,12 @@ impl SimMachine {
         let extra_events = self.dispatch_due_events();
         self.apply_pending_core_ops()?;
         let extra_irqs = self.try_deliver_interrupt()?;
+        if outcome.stop_reason == StopReason::Wfi
+            && extra_irqs == 0
+            && !self.cores[0].intc.has_wake_event()
+        {
+            self.cores[0].wfi_waiting = true;
+        }
         self.pacer.pace(self.clock.now_ps());
 
         Ok(QuantumReport {
@@ -431,6 +467,11 @@ impl SimMachine {
         let events_fired = self.dispatch_due_events();
         self.apply_pending_core_ops()?;
         let interrupts_delivered = self.try_deliver_all_interrupts()?;
+        for slot in &mut self.cores {
+            if slot.started && slot.intc.has_wake_event() {
+                slot.wfi_waiting = false;
+            }
+        }
 
         let cpu_hz = self.clocks.hz(&self.cpu_clock_domain).max(1);
         let cap = max_insns.clamp(1, DEFAULT_MAX_QUANTUM_INSNS);
@@ -468,6 +509,10 @@ impl SimMachine {
                 continue;
             }
             active_cores += 1;
+            if self.cores[idx].wfi_waiting {
+                wfi_cores += 1;
+                continue;
+            }
             let outcome = {
                 let slot = &mut self.cores[idx];
                 let mut run_ctx = RunContext {
@@ -491,7 +536,10 @@ impl SimMachine {
                     aggregate_reason = StopReason::Fault(msg);
                     break;
                 }
-                StopReason::Wfi => wfi_cores += 1,
+                StopReason::Wfi => {
+                    wfi_cores += 1;
+                    self.cores[idx].wfi_waiting = true;
+                }
                 StopReason::Halted => halted_cores += 1,
                 StopReason::MmioStop if !matches!(aggregate_reason, StopReason::Fault(_)) => {
                     aggregate_reason = StopReason::MmioStop;
@@ -522,6 +570,11 @@ impl SimMachine {
         let extra_events = self.dispatch_due_events();
         self.apply_pending_core_ops()?;
         let extra_irqs = self.try_deliver_all_interrupts()?;
+        for slot in &mut self.cores {
+            if slot.started && slot.intc.has_wake_event() {
+                slot.wfi_waiting = false;
+            }
+        }
         self.pacer.pace(self.clock.now_ps());
 
         Ok(QuantumReport {
@@ -670,6 +723,7 @@ impl SimMachine {
         };
         if entered {
             self.cores[core].intc.acknowledge(pending.number);
+            self.cores[core].wfi_waiting = false;
             Ok(1)
         } else {
             Ok(0)
@@ -867,5 +921,168 @@ mod tests {
         machine.reset().unwrap();
         assert_eq!(machine.read_reg(2).unwrap(), 0x3FCE_FFF0);
         assert_eq!(machine.sp(), 0x3FCE_FFF0);
+    }
+
+    #[test]
+    fn wfi_stays_asleep_across_noop_event_until_wake_irq() {
+        use crate::intc::PendingException;
+        use crate::scheduler::PeriphId;
+
+        struct WfiCpu {
+            entered_wfi: bool,
+            steps_after_wfi: u32,
+        }
+        impl CpuBackend for WfiCpu {
+            fn reset(&mut self, _as: &AddressSpace, _entry_addr: u64) -> Result<(), String> {
+                self.entered_wfi = false;
+                self.steps_after_wfi = 0;
+                Ok(())
+            }
+            fn run_budget(
+                &mut self,
+                _budget: u64,
+                _ctx: &mut RunContext<'_>,
+            ) -> Result<StepOutcome, String> {
+                if !self.entered_wfi {
+                    self.entered_wfi = true;
+                    return Ok(StepOutcome {
+                        insns_executed: 1,
+                        stop_reason: StopReason::Wfi,
+                    });
+                }
+                self.steps_after_wfi += 1;
+                Ok(StepOutcome {
+                    insns_executed: 1,
+                    stop_reason: StopReason::BudgetReached,
+                })
+            }
+            fn pc(&self) -> u64 {
+                0
+            }
+            fn sp(&self) -> u64 {
+                0
+            }
+            fn read_reg(&self, _index: u32) -> Result<u64, String> {
+                Ok(0)
+            }
+            fn write_reg(&mut self, _index: u32, _value: u64) -> Result<(), String> {
+                Ok(())
+            }
+            fn read_mem(&self, _addr: u64, _buf: &mut [u8]) -> Result<(), String> {
+                Err("unused".to_string())
+            }
+            fn write_mem(&mut self, _addr: u64, _data: &[u8]) -> Result<(), String> {
+                Err("unused".to_string())
+            }
+            fn can_accept_exception(&self, _priority: u8) -> bool {
+                false
+            }
+            fn in_exception(&self) -> bool {
+                false
+            }
+            fn deliver_exception(
+                &mut self,
+                _exception_num: u32,
+                _ctx: &mut RunContext<'_>,
+            ) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+
+        struct WakeIntc {
+            pending: Option<u32>,
+        }
+        impl InterruptController for WakeIntc {
+            fn raise_irq(&mut self, irq: u32) {
+                self.pending = Some(irq);
+            }
+            fn lower_irq(&mut self, _irq: u32) {
+                self.pending = None;
+            }
+            fn next_pending(&self) -> Option<PendingException> {
+                self.pending.map(|number| PendingException {
+                    number,
+                    priority: 0,
+                })
+            }
+            fn acknowledge(&mut self, _exc_num: u32) {
+                self.pending = None;
+            }
+            fn complete(&mut self, _exc_num: u32) {}
+            fn has_wake_event(&self) -> bool {
+                self.pending.is_some()
+            }
+            fn reset(&mut self) {
+                self.pending = None;
+            }
+        }
+
+        struct EventPeriph;
+        impl MmioPeripheral for EventPeriph {
+            fn name(&self) -> &str {
+                "EV"
+            }
+            fn read(
+                &mut self,
+                _offset: u64,
+                _width: AccessWidth,
+                _ctx: &mut SimContext<'_>,
+            ) -> u32 {
+                0
+            }
+            fn write(
+                &mut self,
+                _offset: u64,
+                _width: AccessWidth,
+                _value: u32,
+                _ctx: &mut SimContext<'_>,
+            ) {
+            }
+            fn on_event(&mut self, tag: u32, ctx: &mut SimContext<'_>) {
+                if tag == 2 {
+                    ctx.raise_irq(7);
+                }
+            }
+        }
+
+        let mut space = AddressSpace::new();
+        space.register_peripheral(0x5000_0000, 0x100, Box::new(EventPeriph));
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("cpu", 10_000_000);
+        let mut machine = SimMachine::new(
+            Box::new(WfiCpu {
+                entered_wfi: false,
+                steps_after_wfi: 0,
+            }),
+            space,
+            Box::new(WakeIntc { pending: None }),
+            clocks,
+            "cpu",
+            0,
+        );
+        machine
+            .scheduler_mut()
+            .schedule_after(0, 500_000, PeriphId(0), 1); // no-op at 5 cycles
+        machine
+            .scheduler_mut()
+            .schedule_after(0, 2_000_000, PeriphId(0), 2); // raises IRQ 7 at 20 cycles
+
+        // Step 1: enters WFI (100_000ps), fast-forwards to no-op event at 500_000ps, stays asleep.
+        let r1 = machine.step_quantum(16).unwrap();
+        assert_eq!(r1.stop_reason, StopReason::Wfi);
+        assert_eq!(machine.now_ps(), 500_000);
+        assert_eq!(r1.events_fired, 1);
+
+        // Step 2: remains asleep across no-op, fast-forwards to wake event at 2_000_000ps, wakes!
+        let r2 = machine.step_quantum(16).unwrap();
+        assert_eq!(r2.insns_executed, 0);
+        assert_eq!(r2.stop_reason, StopReason::Wfi);
+        assert_eq!(machine.now_ps(), 2_000_000);
+        assert!(machine.intc_mut().has_wake_event());
+
+        // Step 3: now woken up, CPU executes instruction after WFI.
+        let r3 = machine.step_quantum(16).unwrap();
+        assert_eq!(r3.insns_executed, 1);
+        assert_eq!(r3.stop_reason, StopReason::BudgetReached);
     }
 }

@@ -9,14 +9,18 @@
 //! - Schedules an event only when `TXEIE` or `RXNEIE` is enabled.
 
 use rsemu_core::{
-    AccessWidth, EventToken, MmioPeripheral, SimContext, SimTimePs, SpiSlave, cycles_to_ps,
+    AccessWidth, DmaReqState, EventToken, MmioPeripheral, SimContext, SimTimePs, SpiSlave,
+    cycles_to_ps,
 };
 
 use crate::{extract_read, merge_write};
 
+const CR1_SPE: u32 = 1 << 6;
 const SR_RXNE: u32 = 1 << 0;
 const SR_TXE: u32 = 1 << 1;
 const SR_BSY: u32 = 1 << 7;
+const CR2_RXDMAEN: u32 = 1 << 0;
+const CR2_TXDMAEN: u32 = 1 << 1;
 const CR2_RXNEIE: u32 = 1 << 6;
 const CR2_TXEIE: u32 = 1 << 7;
 const TAG_DONE: u32 = 1;
@@ -77,6 +81,26 @@ impl Stm32SpiV1 {
         }
         sr
     }
+
+    fn dma_enabled(&self) -> bool {
+        (self.cr2 & (CR2_RXDMAEN | CR2_TXDMAEN)) != 0
+    }
+
+    fn irq_enabled(&self) -> bool {
+        (self.cr2 & (CR2_RXNEIE | CR2_TXEIE)) != 0
+    }
+
+    fn maybe_notify_dma(&self, ctx: &mut SimContext<'_>) {
+        if (self.cr1 & CR1_SPE) == 0 || !self.dma_enabled() {
+            return;
+        }
+        let done = ctx.now_ps() >= self.busy_until_ps;
+        let tx_ready = (self.cr2 & CR2_TXDMAEN) != 0 && done;
+        let rx_ready = (self.cr2 & CR2_RXDMAEN) != 0 && done && self.rx_latch.is_some();
+        if tx_ready || rx_ready {
+            ctx.notify_dma_req();
+        }
+    }
 }
 
 impl MmioPeripheral for Stm32SpiV1 {
@@ -103,8 +127,30 @@ impl MmioPeripheral for Stm32SpiV1 {
     fn write(&mut self, offset: u64, width: AccessWidth, value: u32, ctx: &mut SimContext<'_>) {
         let reg = offset & !3;
         match reg {
-            0x00 => self.cr1 = merge_write(self.cr1, offset, width, value),
-            0x04 => self.cr2 = merge_write(self.cr2, offset, width, value),
+            0x00 => {
+                self.cr1 = merge_write(self.cr1, offset, width, value);
+                self.maybe_notify_dma(ctx);
+                if (self.cr1 & CR1_SPE) != 0
+                    && self.dma_enabled()
+                    && ctx.now_ps() < self.busy_until_ps
+                    && self.event.is_none()
+                {
+                    let delay = self.busy_until_ps.saturating_sub(ctx.now_ps()).max(1);
+                    self.event = Some(ctx.schedule_after(delay, TAG_DONE));
+                }
+            }
+            0x04 => {
+                self.cr2 = merge_write(self.cr2, offset, width, value);
+                self.maybe_notify_dma(ctx);
+                if (self.cr1 & CR1_SPE) != 0
+                    && self.dma_enabled()
+                    && ctx.now_ps() < self.busy_until_ps
+                    && self.event.is_none()
+                {
+                    let delay = self.busy_until_ps.saturating_sub(ctx.now_ps()).max(1);
+                    self.event = Some(ctx.schedule_after(delay, TAG_DONE));
+                }
+            }
             0x0C => {
                 let dff16 = (self.cr1 & (1 << 11)) != 0;
                 let lsbfirst = (self.cr1 & (1 << 7)) != 0;
@@ -128,7 +174,7 @@ impl MmioPeripheral for Stm32SpiV1 {
                 let byte_ps = self.byte_time_ps(ctx);
                 let start = ctx.now_ps().max(self.busy_until_ps);
                 self.busy_until_ps = start.saturating_add(byte_ps);
-                if (self.cr2 & (CR2_RXNEIE | CR2_TXEIE)) != 0 {
+                if self.irq_enabled() || self.dma_enabled() {
                     if let Some(tok) = self.event.take() {
                         ctx.cancel_event(tok);
                     }
@@ -143,11 +189,37 @@ impl MmioPeripheral for Stm32SpiV1 {
     fn on_event(&mut self, tag: u32, ctx: &mut SimContext<'_>) {
         if tag == TAG_DONE {
             self.event = None;
-            if (self.cr2 & (CR2_RXNEIE | CR2_TXEIE)) != 0
+            if self.irq_enabled()
                 && let Some(irq) = self.irq
             {
                 ctx.raise_irq(irq);
             }
+            self.maybe_notify_dma(ctx);
+        }
+    }
+
+    fn dma_req_state(
+        &mut self,
+        offset: u64,
+        is_write: bool,
+        ctx: &mut SimContext<'_>,
+    ) -> DmaReqState {
+        if (offset & !3) != 0x0C {
+            return DmaReqState::AlwaysReady;
+        }
+        if (self.cr1 & CR1_SPE) == 0 {
+            return DmaReqState::NotReady;
+        }
+        let done = ctx.now_ps() >= self.busy_until_ps;
+        let ready = if is_write {
+            (self.cr2 & CR2_TXDMAEN) != 0 && done
+        } else {
+            (self.cr2 & CR2_RXDMAEN) != 0 && done && self.rx_latch.is_some()
+        };
+        if ready {
+            DmaReqState::Ready
+        } else {
+            DmaReqState::NotReady
         }
     }
 

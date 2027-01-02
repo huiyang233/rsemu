@@ -24,7 +24,8 @@ pub use image::{FirmwareFormat, FirmwareLoader};
 pub use intc::{InterruptController, NullInterruptController, PendingException};
 pub use memory::{FirmwareImage, FirmwareSegment};
 pub use mmio::{
-    CoreControlOp, DmaMemory, FallbackMmioBank, MmioBusAccess, MmioPeripheral, SimContext,
+    CoreControlOp, DmaMemory, DmaReqState, FallbackMmioBank, MmioBusAccess, MmioPeripheral,
+    SimContext,
 };
 pub use pacer::{PacingMode, RealTimePacer};
 pub use scheduler::{EventScheduler, EventToken, PeriphId, ScheduledEvent};
