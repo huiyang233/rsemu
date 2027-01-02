@@ -15,6 +15,7 @@ rsemu-cpu-unicorn = { workspace = true, optional = true }
 rsemu-ip-stm32.workspace = true
 rsemu-ip-esp32.workspace = true
 rsemu-peripherals = { workspace = true, default-features = false }
+rsemu-net = { workspace = true, default-features = false }
 rsemu-svd.workspace = true
 serde.workspace = true
 serde_json = "1.0"

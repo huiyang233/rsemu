@@ -16,7 +16,7 @@ use rsemu_core::{
 use rsemu_net::{PortForward, VirtualWifiMedium, WifiConfig};
 use rsemu_peripherals::{LoopbackSpi, PinMapping, SharedDevice, Ssd1306I2c, St7789, VirtualUart};
 use rsemu_soc::schema::parse_u64_addr;
-use rsemu_soc::{BoardDevices, CpuEngine, SocArchConfig, SocBuilder};
+use rsemu_soc::{BoardDevices, CpuEngine, SocArchConfig, SocBuilder, TopologyBuilder};
 
 struct RecordingI2c<T> {
     inner: SharedDevice<T>,
@@ -438,7 +438,128 @@ fn resolve_soc_path(soc: &str) -> Result<std::path::PathBuf, String> {
     ))
 }
 
+fn maybe_run_topology() -> Result<Option<()>, String> {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let Some(pos) = raw_args.iter().position(|a| a == "--topology") else {
+        return Ok(None);
+    };
+    let topo_path = raw_args
+        .get(pos + 1)
+        .ok_or_else(|| "missing value after --topology".to_string())?;
+    let mut backend = "interp".to_string();
+    let mut run_ms_override: Option<u64> = None;
+
+    let mut idx = 0usize;
+    while idx < raw_args.len() {
+        match raw_args[idx].as_str() {
+            "--topology" => idx += 2,
+            "--backend" => {
+                backend = raw_args
+                    .get(idx + 1)
+                    .ok_or_else(|| "missing value after --backend".to_string())?
+                    .clone();
+                idx += 2;
+            }
+            "--run-ms" => {
+                let v = raw_args
+                    .get(idx + 1)
+                    .ok_or_else(|| "missing value after --run-ms".to_string())?;
+                run_ms_override = Some(
+                    v.parse::<u64>()
+                        .map_err(|e| format!("invalid --run-ms '{v}': {e}"))?,
+                );
+                idx += 2;
+            }
+            other => return Err(format!("unknown --topology argument '{other}'")),
+        }
+    }
+
+    let engine = match backend.as_str() {
+        "interp" => CpuEngine::Interp,
+        #[cfg(feature = "unicorn")]
+        "unicorn" => CpuEngine::Unicorn,
+        other => return Err(format!("unknown or disabled --backend '{other}'")),
+    };
+
+    let cfg = TopologyBuilder::load(Path::new(topo_path))?;
+    let max_ms = run_ms_override.unwrap_or(cfg.max_sim_ms);
+    let mut assembled = TopologyBuilder::build(cfg, engine)?;
+    let report = assembled.multi.run_for_ps(ms_to_ps(max_ms))?;
+
+    println!("topology={}", assembled.config.name);
+    println!("global_sim_ms={:.3}", report.global_ps as f64 / 1e9);
+    println!("total_insns={}", report.total_insns);
+    if let Some((node_id, msg)) = &report.fault {
+        println!("fault={node_id}:{msg}");
+    }
+    for node in assembled.multi.nodes() {
+        println!("node.{}.insns={}", node.id, node.machine.total_insns());
+        println!("node.{}.stop={:?}", node.id, node.last_stop);
+        if let Some(console) = assembled.consoles.get(&node.id) {
+            let text = console.tx_string();
+            println!("node.{}.uart_tx_utf8={}", node.id, text.escape_debug());
+        }
+    }
+    for (i, link) in assembled.uart_links.iter().enumerate() {
+        let s = link.stats();
+        println!(
+            "uart_link.{i}=a2b:{}/{}(drop:{}) b2a:{}/{}(drop:{})",
+            s.a_to_b_delivered,
+            s.a_to_b_sent,
+            s.a_to_b_dropped,
+            s.b_to_a_delivered,
+            s.b_to_a_sent,
+            s.b_to_a_dropped
+        );
+    }
+    for (i, rf) in assembled.rf_media.iter().enumerate() {
+        let s = rf.stats();
+        println!(
+            "rf_medium.{i}=sent:{} delivered:{} dropped:{}",
+            s.packets_sent, s.packets_delivered, s.packets_dropped
+        );
+    }
+    for (i, lan) in assembled.wifi_lans.iter().enumerate() {
+        println!(
+            "wifi_lan.{i}=associated:{} leases:{} l2_fwd:{}",
+            lan.associated_count(),
+            lan.leased_ips().len(),
+            lan.l2_forwarded_frames()
+        );
+    }
+    for (i, air) in assembled.wifi_airs.iter().enumerate() {
+        println!("wifi_air.{i}=relayed:{}", air.frames_relayed());
+    }
+
+    // Evaluate optional declarative expectations.
+    let mut failures = Vec::new();
+    for (node_id, exp) in &assembled.config.expect {
+        let text = assembled
+            .consoles
+            .get(node_id)
+            .map(|c| c.tx_string())
+            .unwrap_or_default();
+        for needle in &exp.uart_contains {
+            if !text.contains(needle) {
+                failures.push(format!(
+                    "node '{node_id}' console missing expected substring '{needle}'"
+                ));
+            }
+        }
+    }
+    if let Some((node_id, msg)) = report.fault {
+        failures.push(format!("node '{node_id}' faulted: {msg}"));
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("; "));
+    }
+    Ok(Some(()))
+}
+
 fn main() -> Result<(), String> {
+    if maybe_run_topology()?.is_some() {
+        return Ok(());
+    }
     let args = parse_args()?;
     let soc_path = resolve_soc_path(&args.soc)?;
     let config = SocBuilder::load_config(&soc_path)?;

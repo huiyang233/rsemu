@@ -1,0 +1,33 @@
+{
+  "name": "stm32f407-esp32c3-uart-demo",
+  "sync_quantum_us": 200,
+  "max_sim_ms": 50,
+  "nodes": [
+    {
+      "id": "fc",
+      "board": "configs/boards/stm32f407-devkit.json",
+      "soc": "stm32f407vg",
+      "elf": "firmware-tests/prebuilt/stm32/stm32f407vg/cube_stm32f407.elf"
+    },
+    {
+      "id": "comm",
+      "board": "configs/boards/esp32c3-devkit.json",
+      "soc": "esp32c3",
+      "elf": "firmware-tests/prebuilt/esp32/esp32c3/hal-esp32c3.elf"
+    }
+  ],
+  "links": [
+    {
+      "type": "uart",
+      "a": { "node": "fc", "uart": "USART2" },
+      "b": { "node": "comm", "uart": "UART1" },
+      "baud": 115200,
+      "loss_rate": 0.0
+    },
+    {
+      "type": "gpio",
+      "from": { "node": "fc", "port": "GPIOA", "pin": 1 },
+      "to": { "node": "comm", "port": "GPIO", "pin": 3 }
+    }
+  ]
+}

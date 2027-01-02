@@ -6,9 +6,14 @@
 
 pub mod builder;
 pub mod schema;
+pub mod topology;
 
 pub use builder::{BoardDevices, BoardHandles, CpuEngine, SocBuilder};
 pub use schema::{
     AliasConfig, BitBandConfig, FallbackRangeConfig, IntcConfig, MemoryRegionEntryConfig,
     SocArchConfig, SocConfig, SocPeripheralConfig,
+};
+pub use topology::{
+    AssembledTopology, GpioEndpointRef, LinkConfig, LocalPinRef, NodeExpectation, RfEndpointRef,
+    TopologyBuilder, TopologyConfig, TopologyNodeConfig, UartEndpointRef,
 };
