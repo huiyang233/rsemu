@@ -66,7 +66,7 @@
 | **RNG / eFuse** | RNG / eFuse MAC 读取（`c6`/`h2` 阻塞：RNG=0） | `[x]` | `[ ]` | `[ ]` | `[x]` | `[ ]` |
 | | eFuse 校准字段 | `[ ]` | `[ ]` | `[ ]` | `[ ]` | `[ ]` |
 | **Wi-Fi / 网络** | STA / SoftAP / WPA2 / HTTP (`wifi_xtensa` 9/9 通过) | `[x]` | `[ ]` | `—` | `[ ]` | `[ ]` |
-| **ESP-IDF** | Flash Cache + FreeRTOS 启动（见 `#34`） | `[ ]` | `[ ]` | `[ ]` | `[ ]` | `[ ]` |
+| **ESP-IDF** | Flash Cache + FreeRTOS 启动（`#34`/`#45`） | `[x]` | `[x]` | `[x]` | `[x]` | `[ ]` |
 | **板级外设** | SSD1306 (I2C)（`s3` 在 `ext_periph`） | `[x]` | `[x]` | `[x]` | `[ ]` | `[ ]` |
 | | ST7789 (SPI)（`c3`/`c6`/`h2`/`s3` 已在 `ext_periph`） | `[ ]` | `[ ]` | `[ ]` | `[ ]` | `[ ]` |
 
@@ -74,6 +74,6 @@
 
 ## 3. 通用引擎与兼容性清单
 
-- `[x]` `interp` 纯 Rust 解释器后端（29 / 29 活跃固件通过，15 项受模拟器缺陷阻塞保留在 `manifest.json`）
+- `[x]` `interp` 纯 Rust 解释器后端（`hal-esp32p4` 与 `idf-esp32c3/c6/h2/s3` 已提升为 `active` 并通过）
 - ~~`unicorn` 双引擎一致性对拍~~（已弃用，计划移除，不再维护；默认以 `interp` 纯 Rust 解释器为唯一优先后端）
 - `[ ]` `wasm32-unknown-unknown` 编译验证（`cargo check --target wasm32-unknown-unknown -p rsemu-soc --no-default-features`）

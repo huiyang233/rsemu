@@ -1058,8 +1058,8 @@
         "0xFF",
         "--ssd1306-i2c",
         "I2C0",
-        "--max-insns",
-        "2000000",
+        "--run-ms",
+        "200",
         "--dump-mem",
         "0x50001F00:16"
       ],
@@ -1071,8 +1071,8 @@
         "ssd1306": false,
         "st7789": false
       },
-      "status": "blocked",
-      "issue": "#34"
+      "status": "active",
+      "issue": null
     },
     {
       "id": "idf-esp32c6",
@@ -1099,8 +1099,8 @@
         "0xFF",
         "--ssd1306-i2c",
         "I2C0",
-        "--max-insns",
-        "2000000",
+        "--run-ms",
+        "200",
         "--dump-mem",
         "0x50003F00:16"
       ],
@@ -1112,8 +1112,8 @@
         "ssd1306": false,
         "st7789": false
       },
-      "status": "blocked",
-      "issue": "#34"
+      "status": "active",
+      "issue": null
     },
     {
       "id": "idf-esp32s3",
@@ -1138,8 +1138,8 @@
         "SPI2",
         "--spi-xor",
         "0xFF",
-        "--max-insns",
-        "2000000",
+        "--run-ms",
+        "200",
         "--dump-mem",
         "0x600FFF00:16"
       ],
@@ -1151,8 +1151,8 @@
         "ssd1306": false,
         "st7789": false
       },
-      "status": "blocked",
-      "issue": "#34"
+      "status": "active",
+      "issue": null
     },
     {
       "id": "idf-esp32h2",
@@ -1179,8 +1179,8 @@
         "0xFF",
         "--ssd1306-i2c",
         "I2C0",
-        "--max-insns",
-        "2000000",
+        "--run-ms",
+        "200",
         "--dump-mem",
         "0x50003F00:16"
       ],
@@ -1192,8 +1192,8 @@
         "ssd1306": false,
         "st7789": false
       },
-      "status": "blocked",
-      "issue": "#34"
+      "status": "active",
+      "issue": null
     },
     {
       "id": "cube-f103/ext",
@@ -1476,6 +1476,47 @@
         "uart_contains_pass": true,
         "mailbox_addr": "0x4084f000",
         "mailbox_prefix": "610cfeca",
+        "ssd1306": true,
+        "st7789": false
+      },
+      "status": "active",
+      "issue": null
+    },
+    {
+      "id": "hal-esp32p4",
+      "suite": "esp32",
+      "soc": "esp32p4",
+      "stack": "esp-hal",
+      "prebuilt": "prebuilt/esp32p4/hal-esp32p4.elf",
+      "source_dir": "hal-esp32p4",
+      "build_output": "hal-esp32p4/target/riscv32imafc-unknown-none-elf/release/hal-esp32p4",
+      "strip_arch": "riscv32",
+      "sha256": "b0505a14f6de1805ea31acc2913f2479dbcdcfbead937119e544f983681904f1",
+      "args": [
+        "--uart",
+        "UART0",
+        "--uart-rx",
+        "OK",
+        "--gpio-watch",
+        "GPIO",
+        "--gpio-in",
+        "GPIO:3:1",
+        "--spi-loopback",
+        "SPI2",
+        "--spi-xor",
+        "0xFF",
+        "--ssd1306-i2c",
+        "I2C0",
+        "--run-ms",
+        "50",
+        "--dump-mem",
+        "0x4FFBF000:16"
+      ],
+      "expect": {
+        "uart": "HAL_P4:",
+        "uart_contains_pass": true,
+        "mailbox_addr": "0x4ffbf000",
+        "mailbox_prefix": "b400feca",
         "ssd1306": true,
         "st7789": false
       },
