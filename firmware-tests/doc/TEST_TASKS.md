@@ -78,4 +78,25 @@
 - ~~`unicorn` 双引擎一致性对拍~~（已弃用，计划移除，不再维护；默认以 `interp` 纯 Rust 解释器为唯一优先后端）
 - `[ ]` `wasm32-unknown-unknown` 编译验证（`cargo check --target wasm32-unknown-unknown -p rsemu-soc --no-default-features`）
 - `[ ]` GitHub Actions 抗噪声性能基准与防退化门禁（详见 [docs/perf-benchmark-ci-plan.md](../../docs/perf-benchmark-ci-plan.md)）
-- `[ ]` 多设备/多芯片联动测试框架（详见 [docs/multi-device-linkage-roadmap.md](../../docs/multi-device-linkage-roadmap.md)：UART 互联、双芯片 Wi-Fi/TCP/UDP、通用 `RfMedium` + nRF24/SX1280）
+
+---
+
+## 4. 多设备 / 多芯片联动固件测试清单
+
+> 本节仅跟踪**真实编译固件的端到端多板卡联动测试**（通过 `fw_runner --topology <file.json>` 与 `run_tests.py` 执行；引擎/外设开发任务见开发规划文档）。  
+> 验证子代理发现模拟器与硬件行为不符时，严禁私自修改模拟器代码，须按 `agent.md` §6.2 提 GitHub Issue。
+
+| 联动类别 | 测试用例 / 拓扑场景 | 芯片组合示例 | 状态 |
+| --- | --- | --- | :---: |
+| **测试框架** | `run_tests.py` 支持 `--topology` 多节点清单调度与哈希校验 | 通用 | `[ ]` |
+| **有线串口** | 双机双向 UART 帧交互（请求/应答/CRC 校验、波特率延迟、丢包重传） | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
+| **有线 GPIO** | 跨板 GPIO 输出触发对端 EXTI 外部边沿中断唤醒 `WFI` | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
+| **Wi-Fi LAN** | 双机连入同一 `wifi_lan` 虚拟 AP，DHCP 分配独立 IP 并完成真实 **TCP** 双向收发 | `esp32c3` ↔ `esp32c3` | `[ ]` |
+| **Wi-Fi LAN** | 双机经 `wifi_lan` 完成真实 **UDP** 单播与局域网广播互发 | `esp32c3` ↔ `esp32c3` | `[ ]` |
+| **Wi-Fi LAN** | 开启 WPA2-PSK 加密的双机 `wifi_lan` TCP/UDP 通信 | `esp32c3` ↔ `esp32c3` | `[ ]` |
+| **Wi-Fi 直连** | 经 `wifi_air` 实现 MCU SoftAP ↔ MCU STA 直连通信 / ESP-NOW 广播 | `esp32c3` ↔ `esp32c3` | `[ ]` |
+| **SPI 射频 (nRF24)** | 双机真实 SPI 驱动操作 `nrf24l01` 经 `RfMedium` 双向收发 + `IRQ` 中断触发 | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
+| **SPI 射频 (SX1262)** | 双机 Sub-GHz LoRa（915MHz）经 `RfMedium` 双向收发 + `DIO1` 中断 | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
+| **SPI 射频 (SX1280)** | 双机 2.4GHz FLRC/LoRa（ELRS 风格）经 `RfMedium` 高频双向收发 + `DIO1` | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
+| **串口透传电台** | 经 `transparent_uart`（SiK / MAVLink 或 CRSF 帧）双机无线透传与 NetID 隔离 | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
+| **CAN 总线** | 多节点 DroneCAN 广播联调（待片上 STM32 bxCAN / ESP32 TWAI 建模完成后解锁） | `stm32f407vg` ↔ `stm32g431cb` | `[ ]` |
