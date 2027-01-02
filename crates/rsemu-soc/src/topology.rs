@@ -13,7 +13,9 @@ use rsemu_core::{FirmwareLoader, MultiMachine, us_to_ps};
 use rsemu_net::{WifiAirMedium, WifiLanConfig, WifiLanSwitch};
 use rsemu_peripherals::{
     GpioWire, GpioWireHandle, Nrf24Config, Nrf24Handle, Nrf24l01, PinMapping, RfMedium,
-    RfMediumConfig, UartCrossLink, UartLinkConfig, VirtualUart, VirtualUartHandle,
+    RfMediumConfig, Sx1262, Sx1262Config, Sx1262Handle, Sx1280, Sx1280Config, Sx1280Handle,
+    TransparentRadio, TransparentRadioConfig, UartCrossLink, UartLinkConfig, VirtualUart,
+    VirtualUartHandle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -130,20 +132,33 @@ pub struct LocalPinRef {
 pub struct RfEndpointRef {
     /// Node id in `TopologyConfig::nodes`.
     pub node: String,
-    /// Radio transceiver model (currently `"nrf24l01"`).
+    /// Radio transceiver model (`"nrf24l01"`, `"sx1262"`, `"sx1280"`, `"transparent_uart"`).
     #[serde(default = "default_rf_kind")]
     pub kind: String,
-    /// SPI peripheral name on the MCU (e.g. `"SPI1"`, `"SPI2"`).
-    pub spi: String,
-    /// Optional `CE` (Chip Enable) GPIO pin.
+    /// SPI peripheral name on the MCU (required for SPI radios: `nrf24l01`, `sx1262`, `sx1280`).
+    #[serde(default)]
+    pub spi: Option<String>,
+    /// UART peripheral name on the MCU (required for `transparent_uart` radios).
+    #[serde(default)]
+    pub uart: Option<String>,
+    /// Optional `CE` (Chip Enable) GPIO pin (`nrf24l01`).
     #[serde(default)]
     pub ce: Option<LocalPinRef>,
     /// Optional `CSN` (active-low Chip Select) GPIO pin.
     #[serde(default)]
     pub csn: Option<LocalPinRef>,
-    /// Optional `IRQ` (active-low interrupt) GPIO pin driven into the MCU.
+    /// Optional `IRQ` / `DIO1` interrupt GPIO pin driven into the MCU.
     #[serde(default)]
     pub irq: Option<LocalPinRef>,
+    /// Optional carrier frequency in Hz (`transparent_uart`).
+    #[serde(default)]
+    pub freq_hz: Option<u64>,
+    /// Optional network ID byte (`transparent_uart`, default `0x19`).
+    #[serde(default)]
+    pub net_id: Option<u8>,
+    /// Optional over-the-air baud rate (`transparent_uart`, default `64000`).
+    #[serde(default)]
+    pub baud: Option<u32>,
 }
 
 fn default_rf_kind() -> String {
@@ -244,6 +259,8 @@ pub struct AssembledTopology {
     pub gpio_wires: Vec<GpioWireHandle>,
     pub rf_media: Vec<RfMedium>,
     pub nrf24_handles: Vec<(String, Nrf24Handle)>,
+    pub sx1262_handles: Vec<(String, Sx1262Handle)>,
+    pub sx1280_handles: Vec<(String, Sx1280Handle)>,
     pub wifi_lans: Vec<WifiLanSwitch>,
     pub wifi_airs: Vec<WifiAirMedium>,
 }
@@ -369,7 +386,9 @@ impl TopologyBuilder {
         let mut pending_gpio_wires: Vec<(GpioWireHandle, GpioEndpointRef)> = Vec::new();
         let mut rf_media: Vec<RfMedium> = Vec::new();
         let mut nrf24_handles: Vec<(String, Nrf24Handle)> = Vec::new();
-        let mut pending_rf_irqs: Vec<(Nrf24Handle, GpioEndpointRef)> = Vec::new();
+        let mut sx1262_handles: Vec<(String, Sx1262Handle)> = Vec::new();
+        let mut sx1280_handles: Vec<(String, Sx1280Handle)> = Vec::new();
+        let mut pending_rf_irqs: Vec<(PendingRfIrq, GpioEndpointRef)> = Vec::new();
         let mut wifi_lans: Vec<WifiLanSwitch> = Vec::new();
         let mut wifi_airs: Vec<WifiAirMedium> = Vec::new();
 
@@ -455,51 +474,153 @@ impl TopologyBuilder {
                     }
                     let medium = RfMedium::new(rf_cfg);
                     for ep in endpoints {
-                        if !ep.kind.eq_ignore_ascii_case("nrf24l01") {
-                            return Err(format!(
-                                "unsupported RF transceiver kind '{}' on node '{}'",
-                                ep.kind, ep.node
-                            ));
-                        }
                         let dev = node_devices.get_mut(&ep.node).ok_or_else(|| {
                             format!("RF link references unknown node '{}'", ep.node)
                         })?;
-                        if dev.spi_slaves.contains_key(&ep.spi) {
-                            return Err(format!(
-                                "SPI '{}:{}' is already bound to another device",
-                                ep.node, ep.spi
-                            ));
+                        let kind = ep.kind.to_ascii_lowercase();
+                        match kind.as_str() {
+                            "nrf24l01" => {
+                                let spi = ep.spi.as_deref().ok_or_else(|| {
+                                    format!("nrf24l01 endpoint on '{}' missing 'spi'", ep.node)
+                                })?;
+                                if dev.spi_slaves.contains_key(spi) {
+                                    return Err(format!(
+                                        "SPI '{}:{spi}' is already bound to another device",
+                                        ep.node
+                                    ));
+                                }
+                                let nrf_cfg = Nrf24Config {
+                                    ce_pin: ep.ce.as_ref().map(local_pin_to_mapping),
+                                    csn_pin: ep.csn.as_ref().map(local_pin_to_mapping),
+                                };
+                                let radio = Nrf24l01::new(medium.clone(), nrf_cfg);
+                                let handle = radio.handle();
+                                if let Some(ce) = &ep.ce {
+                                    dev.gpio_listeners
+                                        .entry(ce.port.clone())
+                                        .or_default()
+                                        .push((Some(ce.pin), Box::new(radio.clone())));
+                                }
+                                if let Some(csn) = &ep.csn {
+                                    dev.gpio_listeners
+                                        .entry(csn.port.clone())
+                                        .or_default()
+                                        .push((Some(csn.pin), Box::new(radio.clone())));
+                                }
+                                dev.spi_slaves.insert(spi.to_string(), Box::new(radio));
+                                if let Some(irq) = &ep.irq {
+                                    pending_rf_irqs.push((
+                                        PendingRfIrq::Nrf24(handle.clone()),
+                                        GpioEndpointRef {
+                                            node: ep.node.clone(),
+                                            port: irq.port.clone(),
+                                            pin: irq.pin,
+                                        },
+                                    ));
+                                }
+                                nrf24_handles.push((ep.node.clone(), handle));
+                            }
+                            "sx1262" => {
+                                let spi = ep.spi.as_deref().ok_or_else(|| {
+                                    format!("sx1262 endpoint on '{}' missing 'spi'", ep.node)
+                                })?;
+                                if dev.spi_slaves.contains_key(spi) {
+                                    return Err(format!(
+                                        "SPI '{}:{spi}' is already bound to another device",
+                                        ep.node
+                                    ));
+                                }
+                                let cfg = Sx1262Config {
+                                    csn_pin: ep.csn.as_ref().map(local_pin_to_mapping),
+                                };
+                                let radio = Sx1262::new(medium.clone(), cfg);
+                                let handle = radio.handle();
+                                if let Some(csn) = &ep.csn {
+                                    dev.gpio_listeners
+                                        .entry(csn.port.clone())
+                                        .or_default()
+                                        .push((Some(csn.pin), Box::new(radio.clone())));
+                                }
+                                dev.spi_slaves.insert(spi.to_string(), Box::new(radio));
+                                if let Some(irq) = &ep.irq {
+                                    pending_rf_irqs.push((
+                                        PendingRfIrq::Sx1262(handle.clone()),
+                                        GpioEndpointRef {
+                                            node: ep.node.clone(),
+                                            port: irq.port.clone(),
+                                            pin: irq.pin,
+                                        },
+                                    ));
+                                }
+                                sx1262_handles.push((ep.node.clone(), handle));
+                            }
+                            "sx1280" => {
+                                let spi = ep.spi.as_deref().ok_or_else(|| {
+                                    format!("sx1280 endpoint on '{}' missing 'spi'", ep.node)
+                                })?;
+                                if dev.spi_slaves.contains_key(spi) {
+                                    return Err(format!(
+                                        "SPI '{}:{spi}' is already bound to another device",
+                                        ep.node
+                                    ));
+                                }
+                                let cfg = Sx1280Config {
+                                    csn_pin: ep.csn.as_ref().map(local_pin_to_mapping),
+                                };
+                                let radio = Sx1280::new(medium.clone(), cfg);
+                                let handle = radio.handle();
+                                if let Some(csn) = &ep.csn {
+                                    dev.gpio_listeners
+                                        .entry(csn.port.clone())
+                                        .or_default()
+                                        .push((Some(csn.pin), Box::new(radio.clone())));
+                                }
+                                dev.spi_slaves.insert(spi.to_string(), Box::new(radio));
+                                if let Some(irq) = &ep.irq {
+                                    pending_rf_irqs.push((
+                                        PendingRfIrq::Sx1280(handle.clone()),
+                                        GpioEndpointRef {
+                                            node: ep.node.clone(),
+                                            port: irq.port.clone(),
+                                            pin: irq.pin,
+                                        },
+                                    ));
+                                }
+                                sx1280_handles.push((ep.node.clone(), handle));
+                            }
+                            "transparent_uart" => {
+                                let uart = ep.uart.as_deref().ok_or_else(|| {
+                                    format!(
+                                        "transparent_uart endpoint on '{}' missing 'uart'",
+                                        ep.node
+                                    )
+                                })?;
+                                if dev.uarts.contains_key(uart) {
+                                    return Err(format!(
+                                        "UART '{}:{uart}' is already bound to another device",
+                                        ep.node
+                                    ));
+                                }
+                                let mut cfg = TransparentRadioConfig::default();
+                                if let Some(f) = ep.freq_hz {
+                                    cfg.freq_hz = f;
+                                }
+                                if let Some(id) = ep.net_id {
+                                    cfg.net_id = vec![id];
+                                }
+                                if let Some(b) = ep.baud {
+                                    cfg.air_baud = b;
+                                }
+                                let radio = TransparentRadio::new(medium.clone(), cfg);
+                                dev.uarts.insert(uart.to_string(), Box::new(radio));
+                            }
+                            other => {
+                                return Err(format!(
+                                    "unsupported RF transceiver kind '{other}' on node '{}'",
+                                    ep.node
+                                ));
+                            }
                         }
-                        let nrf_cfg = Nrf24Config {
-                            ce_pin: ep.ce.as_ref().map(local_pin_to_mapping),
-                            csn_pin: ep.csn.as_ref().map(local_pin_to_mapping),
-                        };
-                        let radio = Nrf24l01::new(medium.clone(), nrf_cfg);
-                        let handle = radio.handle();
-                        if let Some(ce) = &ep.ce {
-                            dev.gpio_listeners
-                                .entry(ce.port.clone())
-                                .or_default()
-                                .push((Some(ce.pin), Box::new(radio.clone())));
-                        }
-                        if let Some(csn) = &ep.csn {
-                            dev.gpio_listeners
-                                .entry(csn.port.clone())
-                                .or_default()
-                                .push((Some(csn.pin), Box::new(radio.clone())));
-                        }
-                        dev.spi_slaves.insert(ep.spi.clone(), Box::new(radio));
-                        if let Some(irq) = &ep.irq {
-                            pending_rf_irqs.push((
-                                handle.clone(),
-                                GpioEndpointRef {
-                                    node: ep.node.clone(),
-                                    port: irq.port.clone(),
-                                    pin: irq.pin,
-                                },
-                            ));
-                        }
-                        nrf24_handles.push((ep.node.clone(), handle));
                     }
                     rf_media.push(medium);
                 }
@@ -636,23 +757,29 @@ impl TopologyBuilder {
             gpio_wires.push(handle);
         }
 
-        // Bind target GPIO input handles for RF IRQ outputs.
-        for (handle, target) in pending_rf_irqs {
+        // Bind target GPIO input handles for RF IRQ / DIO1 outputs.
+        for (pending, target) in pending_rf_irqs {
             let target_handles = all_handles
                 .get(&target.node)
                 .ok_or_else(|| format!("RF IRQ target node '{}' missing handles", target.node))?;
-            if let Some(stm32_in) = target_handles.stm32_gpio_inputs.get(&target.port).cloned() {
-                let pin = target.pin;
-                handle.set_irq_sink(move |level| stm32_in.set_pin(pin, level));
+            let pin = target.pin;
+            let sink: Box<dyn FnMut(bool) + Send> = if let Some(stm32_in) =
+                target_handles.stm32_gpio_inputs.get(&target.port).cloned()
+            {
+                Box::new(move |level| stm32_in.set_pin(pin, level))
             } else if let Some(esp_in) = target_handles.esp32_gpio_inputs.get(&target.port).cloned()
             {
-                let pin = target.pin;
-                handle.set_irq_sink(move |level| esp_in.set_pin(pin, level));
+                Box::new(move |level| esp_in.set_pin(pin, level))
             } else {
                 return Err(format!(
                     "RF IRQ target '{}:{}' has no matching GPIO input peripheral",
                     target.node, target.port
                 ));
+            };
+            match pending {
+                PendingRfIrq::Nrf24(h) => h.set_irq_sink(sink),
+                PendingRfIrq::Sx1262(h) => h.set_dio1_sink(sink),
+                PendingRfIrq::Sx1280(h) => h.set_dio1_sink(sink),
             }
         }
 
@@ -667,10 +794,18 @@ impl TopologyBuilder {
             gpio_wires,
             rf_media,
             nrf24_handles,
+            sx1262_handles,
+            sx1280_handles,
             wifi_lans,
             wifi_airs,
         })
     }
+}
+
+enum PendingRfIrq {
+    Nrf24(Nrf24Handle),
+    Sx1262(Sx1262Handle),
+    Sx1280(Sx1280Handle),
 }
 
 fn local_pin_to_mapping(pin: &LocalPinRef) -> PinMapping {

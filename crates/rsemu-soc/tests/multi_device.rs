@@ -3,7 +3,10 @@
 use std::path::PathBuf;
 
 use rsemu_core::{MultiMachine, ms_to_ps, us_to_ps};
-use rsemu_peripherals::{UartCrossLink, UartLinkConfig};
+use rsemu_peripherals::{
+    RfMedium, RfMediumConfig, TransparentRadio, TransparentRadioConfig, UartCrossLink,
+    UartLinkConfig,
+};
 use rsemu_soc::{BoardDevices, CpuEngine, SocBuilder, TopologyBuilder};
 
 fn workspace_root() -> PathBuf {
@@ -277,4 +280,144 @@ fn topology_builder_wires_wifi_lan_and_rf_nrf24_links() {
     assert_eq!(assembled.wifi_lans.len(), 1);
     assert_eq!(assembled.rf_media.len(), 1);
     assert_eq!(assembled.nrf24_handles.len(), 2);
+}
+
+#[test]
+fn dual_stm32f407_transparent_telemetry_radio_over_rf_medium() {
+    let soc_path = workspace_root().join("configs/soc/stm32f4/stm32f407vg.json");
+    let soc_cfg = SocBuilder::load_config(&soc_path).expect("load stm32f407vg");
+
+    let medium = RfMedium::new(RfMediumConfig::default());
+    let radio_fc = TransparentRadio::new(medium.clone(), TransparentRadioConfig::default());
+    let radio_gcs = TransparentRadio::new(medium.clone(), TransparentRadioConfig::default());
+
+    let mut dev_fc = BoardDevices::default();
+    dev_fc
+        .uarts
+        .insert("USART1".to_string(), Box::new(radio_fc));
+    let (mut m_fc, _) =
+        SocBuilder::build_with_engine(&soc_cfg, None, dev_fc, CpuEngine::Interp).expect("build fc");
+    m_fc.address_space_mut()
+        .load_bytes(0x0800_0000, &make_stm32f4_usart1_peer_image(0x3C))
+        .expect("load fc image");
+
+    let mut dev_gcs = BoardDevices::default();
+    dev_gcs
+        .uarts
+        .insert("USART1".to_string(), Box::new(radio_gcs));
+    let (mut m_gcs, _) = SocBuilder::build_with_engine(&soc_cfg, None, dev_gcs, CpuEngine::Interp)
+        .expect("build gcs");
+    m_gcs
+        .address_space_mut()
+        .load_bytes(0x0800_0000, &make_stm32f4_usart1_peer_image(0xC3))
+        .expect("load gcs image");
+
+    let mut multi = MultiMachine::new(us_to_ps(50));
+    multi.add_medium(Box::new(medium.clone()));
+    multi.add_node("fc", m_fc).expect("add fc");
+    multi.add_node("gcs", m_gcs).expect("add gcs");
+    multi.reset().expect("reset");
+
+    let report = multi.run_for_ps(ms_to_ps(5)).expect("run");
+    assert_eq!(report.fault, None);
+
+    let mut rx_fc = [0u8; 4];
+    let mut rx_gcs = [0u8; 4];
+    multi
+        .node("fc")
+        .expect("fc")
+        .read_mem(0x2000_0100, &mut rx_fc)
+        .expect("read fc SRAM");
+    multi
+        .node("gcs")
+        .expect("gcs")
+        .read_mem(0x2000_0100, &mut rx_gcs)
+        .expect("read gcs SRAM");
+
+    assert_eq!(u32::from_le_bytes(rx_fc), 0xC3);
+    assert_eq!(u32::from_le_bytes(rx_gcs), 0x3C);
+    assert_eq!(medium.stats().packets_delivered, 2);
+}
+
+#[test]
+fn topology_builder_wires_sx1262_sx1280_and_transparent_uart() {
+    let root = workspace_root();
+    let board_stm32 = root.join("configs/boards/stm32f407-devkit.json");
+    let board_esp32 = root.join("configs/boards/esp32c3-devkit.json");
+    let elf_stm32 = root.join("firmware-tests/prebuilt/stm32/stm32f407vg/cube_stm32f407.elf");
+    let elf_esp32 = root.join("firmware-tests/prebuilt/esp32/esp32c3/hal-esp32c3.elf");
+    let soc_stm32 = root.join("configs/soc/stm32f4/stm32f407vg.json");
+    let soc_esp32 = root.join("configs/soc/esp32/esp32c3.json");
+
+    let topo_json = serde_json::json!({
+        "name": "fc-elrs-lora-telemetry",
+        "sync_quantum_us": 200,
+        "max_sim_ms": 10,
+        "nodes": [
+            {
+                "id": "fc",
+                "board": board_stm32.to_string_lossy(),
+                "soc": soc_stm32.to_string_lossy(),
+                "elf": elf_stm32.to_string_lossy()
+            },
+            {
+                "id": "gcs",
+                "board": board_esp32.to_string_lossy(),
+                "soc": soc_esp32.to_string_lossy(),
+                "elf": elf_esp32.to_string_lossy()
+            }
+        ],
+        "links": [
+            {
+                "type": "rf",
+                "endpoints": [
+                    {
+                        "node": "fc",
+                        "kind": "sx1280",
+                        "spi": "SPI1",
+                        "csn": { "port": "GPIOA", "pin": 4 },
+                        "irq": { "port": "GPIOB", "pin": 0 }
+                    },
+                    {
+                        "node": "gcs",
+                        "kind": "sx1280",
+                        "spi": "SPI2",
+                        "csn": { "port": "GPIO", "pin": 10 },
+                        "irq": { "port": "GPIO", "pin": 5 }
+                    }
+                ]
+            },
+            {
+                "type": "rf",
+                "endpoints": [
+                    {
+                        "node": "fc",
+                        "kind": "transparent_uart",
+                        "uart": "USART2",
+                        "freq_hz": 915000000,
+                        "net_id": 25,
+                        "baud": 57600
+                    },
+                    {
+                        "node": "gcs",
+                        "kind": "transparent_uart",
+                        "uart": "UART1",
+                        "freq_hz": 915000000,
+                        "net_id": 25,
+                        "baud": 57600
+                    }
+                ]
+            }
+        ]
+    });
+
+    let cfg = TopologyBuilder::load_str(&topo_json.to_string()).expect("parse phase4 topology");
+    let mut assembled = TopologyBuilder::build(cfg, CpuEngine::Interp).expect("build phase4");
+    let report = assembled
+        .multi
+        .run_for_ps(ms_to_ps(10))
+        .expect("run phase4 topology");
+    assert_eq!(report.fault, None);
+    assert_eq!(assembled.rf_media.len(), 2);
+    assert_eq!(assembled.sx1280_handles.len(), 2);
 }
