@@ -64,6 +64,9 @@ struct Sx1262State {
     tx_payload_len: u8,
     last_rx_len: u8,
     last_rx_start: u8,
+    last_rssi_dbm: i8,
+    rx_continuous: bool,
+    tx_done_at_ps: Option<u64>,
     irq_mask: u16,
     dio1_mask: u16,
     irq_status: u16,
@@ -92,6 +95,9 @@ impl Sx1262State {
             tx_payload_len: 0,
             last_rx_len: 0,
             last_rx_start: 0,
+            last_rssi_dbm: -55,
+            rx_continuous: false,
+            tx_done_at_ps: None,
             irq_mask: 0xFFFF,
             dio1_mask: 0x0003,
             irq_status: 0,
@@ -187,8 +193,19 @@ impl Sx1262State {
             is_ack: false,
         };
         self.medium.transmit(pkt);
-        self.mode = ChipMode::Standby;
-        self.set_irq(IRQ_TX_DONE);
+        self.tx_done_at_ps = Some(self.medium.now_ps().saturating_add(airtime_ps));
+    }
+
+    fn on_tick(&mut self, now_ps: u64) {
+        if let Some(deadline) = self.tx_done_at_ps
+            && now_ps >= deadline
+        {
+            self.tx_done_at_ps = None;
+            if self.mode == ChipMode::Tx {
+                self.mode = ChipMode::Standby;
+            }
+            self.set_irq(IRQ_TX_DONE);
+        }
     }
 
     fn on_rf_receive(&mut self, pkt: &RfPacket) {
@@ -209,7 +226,10 @@ impl Sx1262State {
         }
         self.last_rx_start = self.rx_base_addr;
         self.last_rx_len = len as u8;
-        self.mode = ChipMode::Standby;
+        self.last_rssi_dbm = pkt.rssi_dbm;
+        if !self.rx_continuous {
+            self.mode = ChipMode::Standby;
+        }
         self.set_irq(IRQ_RX_DONE);
     }
 
@@ -236,9 +256,9 @@ impl Sx1262State {
             },
             OP_GET_PACKET_STATUS => match idx {
                 1 => self.status_byte(),
-                2 => 110, // -55 dBm * -2
-                3 => 40,  // +10 dB SNR * 4
-                4 => 110,
+                2 => (-(self.last_rssi_dbm as i16) * 2).clamp(0, 255) as u8,
+                3 => 40, // +10 dB SNR * 4
+                4 => (-(self.last_rssi_dbm as i16) * 2).clamp(0, 255) as u8,
                 _ => 0,
             },
             OP_READ_BUFFER => {
@@ -268,8 +288,16 @@ impl Sx1262State {
             return;
         };
         match op {
-            OP_SET_STANDBY => self.mode = ChipMode::Standby,
-            OP_SET_RX => self.mode = ChipMode::Rx,
+            OP_SET_STANDBY => {
+                self.mode = ChipMode::Standby;
+                self.rx_continuous = false;
+                self.tx_done_at_ps = None;
+            }
+            OP_SET_RX => {
+                self.mode = ChipMode::Rx;
+                self.rx_continuous =
+                    cmd.len() >= 4 && cmd[1] == 0xFF && cmd[2] == 0xFF && cmd[3] == 0xFF;
+            }
             OP_SET_TX => {
                 self.mode = ChipMode::Tx;
                 self.transmit_now();
@@ -282,13 +310,13 @@ impl Sx1262State {
                 self.freq_hz = (u64::from(rf_freq) * 32_000_000) >> 25;
             }
             OP_SET_MODULATION_PARAMS => {}
-            OP_SET_PACKET_PARAMS if cmd.len() >= 4 => {
-                // LoRa PacketParams: [preamble_hi, preamble_lo, header_type, payload_len, ...]
-                // GFSK PacketParams: [..., payload_len at byte 6]
-                if self.packet_type == 1 && cmd.len() >= 5 {
+            OP_SET_PACKET_PARAMS if cmd.len() >= 5 => {
+                // LoRa PacketParams: [op, preamble_hi, preamble_lo, header_type, payload_len, ...]
+                // GFSK PacketParams (SX1262 §13.4.6): [op, pre_hi, pre_lo, pre_det, sync_len, addr_cmp, pkt_type, payload_len, ...]
+                if self.packet_type == 1 {
                     self.tx_payload_len = cmd[4];
-                } else if cmd.len() >= 7 {
-                    self.tx_payload_len = cmd[6];
+                } else if cmd.len() >= 8 {
+                    self.tx_payload_len = cmd[7];
                 }
             }
             OP_SET_BUFFER_BASE_ADDR if cmd.len() >= 3 => {
@@ -374,6 +402,16 @@ impl Sx1262 {
                 s.on_rf_receive(pkt);
             }
         });
+        let tick_state = state.clone();
+        medium.set_endpoint_tick(endpoint_id, move |now_ps| {
+            if let Ok(mut s) = tick_state.lock() {
+                s.on_tick(now_ps);
+            }
+        });
+        let next_tick_state = state.clone();
+        medium.set_endpoint_next_tick(endpoint_id, move || {
+            next_tick_state.try_lock().ok()?.tx_done_at_ps
+        });
         if let Ok(mut s) = state.lock() {
             s.endpoint_id = endpoint_id;
         }
@@ -428,6 +466,10 @@ impl SpiSlave for Sx1262 {
         {
             self.chip_select(!high);
         }
+    }
+
+    fn uses_manual_cs(&self) -> bool {
+        self.config.csn_pin.is_some()
     }
 }
 

@@ -190,8 +190,10 @@ impl MultiMachine {
                     }
                 }
                 StopReason::Halted => halted_count += 1,
-                StopReason::Wfi => wfi_count += 1,
                 _ => {}
+            }
+            if !matches!(node.last_stop, StopReason::Halted) && node.machine.all_cores_wfi() {
+                wfi_count += 1;
             }
         }
 
@@ -200,9 +202,20 @@ impl MultiMachine {
 
         self.global_ps = target_ps;
 
-        // Global WFI fast-forward: if every active node is sleeping, leap directly to the
-        // earliest scheduled node timer or in-flight medium delivery (capped by limit_ps).
-        if all_wfi {
+        // Deliver any medium events due up to target_ps BEFORE deciding to WFI fast-forward,
+        // so packets arriving inside this window wake sleeping nodes on time.
+        for medium in &mut self.media {
+            medium.sync_time(self.global_ps);
+        }
+
+        // Global WFI fast-forward: if every active node is still sleeping after media sync,
+        // leap directly to the earliest scheduled node timer or pending medium delivery.
+        if all_wfi
+            && self
+                .nodes
+                .iter()
+                .all(|n| matches!(n.last_stop, StopReason::Halted) || n.machine.all_cores_wfi())
+        {
             let mut next_wake: Option<SimTimePs> = None;
             for node in &mut self.nodes {
                 if !matches!(node.last_stop, StopReason::Halted)
@@ -213,9 +226,11 @@ impl MultiMachine {
                 }
             }
             for medium in &self.media {
-                if let Some(ev) = medium.next_delivery_ps()
-                    && ev > self.global_ps
-                {
+                if let Some(ev) = medium.next_delivery_ps() {
+                    if ev <= self.global_ps {
+                        next_wake = None;
+                        break;
+                    }
                     next_wake = Some(next_wake.map_or(ev, |cur| cur.min(ev)));
                 }
             }
@@ -230,12 +245,11 @@ impl MultiMachine {
                             node.machine.fast_forward_to(jump_ps);
                         }
                     }
+                    for medium in &mut self.media {
+                        medium.sync_time(self.global_ps);
+                    }
                 }
             }
-        }
-
-        for medium in &mut self.media {
-            medium.sync_time(self.global_ps);
         }
 
         Ok(MultiStepReport {

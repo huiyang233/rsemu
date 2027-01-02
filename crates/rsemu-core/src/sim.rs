@@ -540,6 +540,9 @@ impl SimMachine {
         {
             self.cores[0].wfi_waiting = true;
         }
+        if extra_irqs > 0 || self.cores[0].intc.has_wake_event() {
+            self.cores[0].wfi_waiting = false;
+        }
         self.pacer.pace(self.clock.now_ps());
 
         Ok(QuantumReport {
@@ -640,12 +643,23 @@ impl SimMachine {
             }
         }
 
-        if active_cores > 0 && !matches!(aggregate_reason, StopReason::Fault(_)) {
+        if active_cores == 0 {
+            aggregate_reason = StopReason::Halted;
+        } else if !matches!(aggregate_reason, StopReason::Fault(_)) {
             if halted_cores == active_cores {
                 aggregate_reason = StopReason::Halted;
             } else if wfi_cores == active_cores {
                 aggregate_reason = StopReason::Wfi;
             }
+        }
+        // Re-check wake events across all started cores after the slice completes,
+        // because a later core may have raised an IPI/IRQ targeting an earlier sleeping core.
+        if self
+            .cores
+            .iter()
+            .any(|s| s.started && s.intc.has_wake_event())
+        {
+            any_wake = true;
         }
 
         self.total_insns = self.total_insns.saturating_add(total_slice_insns);

@@ -75,7 +75,10 @@ impl Esp32C3Spi {
         let bits = (self.ms_dlen & 0x0003_FFFF).saturating_add(1);
         let nbytes = bits.div_ceil(8).min(64) as usize;
         if let Some(slave) = self.slave.as_mut() {
-            slave.chip_select(true);
+            let manual_cs = slave.uses_manual_cs();
+            if !manual_cs {
+                slave.chip_select(true);
+            }
             for i in 0..nbytes {
                 let word_idx = i / 4;
                 let shift = (i % 4) * 8;
@@ -84,7 +87,9 @@ impl Esp32C3Spi {
                 self.data_buf[word_idx] =
                     (self.data_buf[word_idx] & !(0xFFu32 << shift)) | (u32::from(miso) << shift);
             }
-            slave.chip_select(false);
+            if !manual_cs {
+                slave.chip_select(false);
+            }
         }
         let sck = self.sck_hz(ctx);
         let dur_ps = cycles_to_ps(u64::from(bits), sck).max(1);

@@ -303,10 +303,13 @@ impl LinkMedium for WifiLanSwitch {
 
     fn reset(&mut self) {
         if let Ok(mut s) = self.state.lock() {
+            let ch = s.ap_profile.channel;
             for slot in &mut s.ports {
                 slot.ap.reset();
+                slot.active_channel = ch;
                 slot.mac = None;
             }
+            s.gateway.reset();
             s.mac_to_port.clear();
             s.mac_to_ip.clear();
             s.next_ip_offset = 0;
@@ -346,7 +349,11 @@ impl WifiMedium for WifiLanPort {
         }
         s.gateway.poll(now_ps);
         s.drain_gateway_outbound();
+        let ap_ch = s.ap_profile.channel;
         let slot = s.ports.get_mut(self.port_idx)?;
+        if slot.active_channel != ap_ch {
+            return None;
+        }
         slot.ap.poll_beacon(now_ps);
         slot.ap.pop_rx()
     }

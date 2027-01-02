@@ -180,6 +180,7 @@ struct MmioBusRouter<'a> {
     peripherals: &'a mut [PeripheralSlot],
     fallback_ranges: &'a [Range<u64>],
     fallback_bank: &'a mut FallbackMmioBank,
+    pending_drq: &'a mut Vec<PeriphId>,
 }
 
 impl MmioBusRouter<'_> {
@@ -220,7 +221,8 @@ impl MmioBusAccess for MmioBusRouter<'_> {
                     PeriphId(idx),
                     stop_requested,
                     None,
-                );
+                )
+                .with_pending_drq(&mut *self.pending_drq);
                 periph.read(offset, width, &mut ctx)
             };
             self.peripherals[idx].periph = Some(periph);
@@ -259,7 +261,8 @@ impl MmioBusAccess for MmioBusRouter<'_> {
                     PeriphId(idx),
                     stop_requested,
                     None,
-                );
+                )
+                .with_pending_drq(&mut *self.pending_drq);
                 periph.write(offset, width, value & width.mask(), &mut ctx);
             }
             self.peripherals[idx].periph = Some(periph);
@@ -296,7 +299,8 @@ impl MmioBusAccess for MmioBusRouter<'_> {
                     PeriphId(idx),
                     stop_requested,
                     None,
-                );
+                )
+                .with_pending_drq(&mut *self.pending_drq);
                 periph.dma_req_state(offset, is_write, &mut ctx)
             };
             self.peripherals[idx].periph = Some(periph);
@@ -609,6 +613,7 @@ impl AddressSpace {
                 return Err(format!("re-entrant MMIO read at 0x{addr:08x}"));
             };
             let offset = resolved - base;
+            let mut nested_drq = Vec::new();
             let val = {
                 let mut local_dma = RamRomDmaView {
                     segments: &mut self.segments,
@@ -622,6 +627,7 @@ impl AddressSpace {
                     peripherals: &mut self.peripherals,
                     fallback_ranges: &self.fallback_ranges,
                     fallback_bank: &mut self.fallback_bank,
+                    pending_drq: &mut nested_drq,
                 };
                 let mut ctx = SimContext::new(
                     env.now_ps,
@@ -638,6 +644,7 @@ impl AddressSpace {
                 periph.read(offset, width, &mut ctx)
             };
             self.peripherals[idx].periph = Some(periph);
+            self.pending_drq.extend(nested_drq);
             self.drain_dma_notifications(env);
             let masked = val & width.mask();
             if let Some(trace) = &mut self.mmio_trace {
@@ -702,6 +709,7 @@ impl AddressSpace {
                 return Err(format!("re-entrant MMIO write at 0x{addr:08x}"));
             };
             let offset = resolved - base;
+            let mut nested_drq = Vec::new();
             {
                 let mut local_dma = RamRomDmaView {
                     segments: &mut self.segments,
@@ -715,6 +723,7 @@ impl AddressSpace {
                     peripherals: &mut self.peripherals,
                     fallback_ranges: &self.fallback_ranges,
                     fallback_bank: &mut self.fallback_bank,
+                    pending_drq: &mut nested_drq,
                 };
                 let mut ctx = SimContext::new(
                     env.now_ps,
@@ -731,6 +740,7 @@ impl AddressSpace {
                 periph.write(offset, width, value & width.mask(), &mut ctx);
             }
             self.peripherals[idx].periph = Some(periph);
+            self.pending_drq.extend(nested_drq);
             self.drain_dma_notifications(env);
             if let Some(trace) = &mut self.mmio_trace {
                 trace.record_write(resolved, value & width.mask());
@@ -758,6 +768,7 @@ impl AddressSpace {
         else {
             return;
         };
+        let mut nested_drq = Vec::new();
         {
             let mut local_dma = RamRomDmaView {
                 segments: &mut self.segments,
@@ -771,6 +782,7 @@ impl AddressSpace {
                 peripherals: &mut self.peripherals,
                 fallback_ranges: &self.fallback_ranges,
                 fallback_bank: &mut self.fallback_bank,
+                pending_drq: &mut nested_drq,
             };
             let mut ctx = SimContext::new(
                 env.now_ps,
@@ -789,6 +801,7 @@ impl AddressSpace {
         if let Some(slot) = self.peripherals.get_mut(target.0) {
             slot.periph = Some(periph);
         }
+        self.pending_drq.extend(nested_drq);
         self.drain_dma_notifications(env);
     }
 
@@ -850,6 +863,7 @@ impl AddressSpace {
                 else {
                     continue;
                 };
+                let mut nested_drq = Vec::new();
                 {
                     let mut local_dma = RamRomDmaView {
                         segments: &mut self.segments,
@@ -863,6 +877,7 @@ impl AddressSpace {
                         peripherals: &mut self.peripherals,
                         fallback_ranges: &self.fallback_ranges,
                         fallback_bank: &mut self.fallback_bank,
+                        pending_drq: &mut nested_drq,
                     };
                     let mut ctx = SimContext::new(
                         env.now_ps,
@@ -881,6 +896,7 @@ impl AddressSpace {
                 if let Some(slot) = self.peripherals.get_mut(dma_id.0) {
                     slot.periph = Some(dma);
                 }
+                self.pending_drq.extend(nested_drq);
             }
         }
         self.pending_drq.clear();

@@ -354,6 +354,10 @@ impl Nrf24State {
     }
 
     fn on_tick(&mut self, now_ps: SimTimePs) {
+        if !self.is_powered_up() || self.is_prx() {
+            self.pending_esb = None;
+            return;
+        }
         let Some(pending) = self.pending_esb.clone() else {
             return;
         };
@@ -766,6 +770,15 @@ impl Nrf24l01 {
                 s.on_tick(now_ps);
             }
         });
+        let next_tick_state = state.clone();
+        medium.set_endpoint_next_tick(endpoint_id, move || {
+            next_tick_state
+                .try_lock()
+                .ok()?
+                .pending_esb
+                .as_ref()
+                .map(|p| p.deadline_ps)
+        });
         if let Ok(mut s) = state.lock() {
             s.endpoint_id = endpoint_id;
         }
@@ -833,6 +846,10 @@ impl SpiSlave for Nrf24l01 {
             // CSN is active-low.
             self.chip_select(!high);
         }
+    }
+
+    fn uses_manual_cs(&self) -> bool {
+        self.config.csn_pin.is_some()
     }
 }
 

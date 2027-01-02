@@ -153,10 +153,12 @@ pub struct RfMediumStats {
 
 type RfRxCallback = Box<dyn FnMut(&RfPacket) + Send>;
 type RfTickCallback = Box<dyn FnMut(SimTimePs) + Send>;
+type RfNextTickCallback = Box<dyn Fn() -> Option<SimTimePs> + Send + Sync>;
 
 struct RfEndpoint {
     on_rx: Option<RfRxCallback>,
     on_tick: Option<RfTickCallback>,
+    next_tick: Option<RfNextTickCallback>,
     position: RfPosition,
 }
 
@@ -291,6 +293,7 @@ impl RfMedium {
             s.endpoints.push(RfEndpoint {
                 on_rx: Some(Box::new(on_rx)),
                 on_tick: None,
+                next_tick: None,
                 position: RfPosition::default(),
             });
             id
@@ -309,6 +312,19 @@ impl RfMedium {
             && let Some(ep) = s.endpoints.get_mut(endpoint_id)
         {
             ep.on_tick = Some(Box::new(on_tick));
+        }
+    }
+
+    /// Attaches an optional deadline query callback for an endpoint's internal timer so
+    /// [`LinkMedium::next_delivery_ps`] wakes global `WFI` fast-forward on time.
+    pub fn set_endpoint_next_tick<F>(&self, endpoint_id: usize, next_tick: F)
+    where
+        F: Fn() -> Option<SimTimePs> + Send + Sync + 'static,
+    {
+        if let Ok(mut s) = self.state.lock()
+            && let Some(ep) = s.endpoints.get_mut(endpoint_id)
+        {
+            ep.next_tick = Some(Box::new(next_tick));
         }
     }
 
@@ -457,8 +473,9 @@ impl RfMedium {
                 }
 
                 let mut delivered_any = false;
+                let mut delivered_rssi: Option<i8> = None;
                 let mut out_of_range_any = false;
-                let mut last_rssi = entry.packet.rssi_dbm;
+                let mut oor_rssi = entry.packet.rssi_dbm;
 
                 for idx in 0..endpoint_count {
                     if idx == entry.packet.sender_id {
@@ -473,7 +490,7 @@ impl RfMedium {
                             && rssi < floor
                         {
                             out_of_range_any = true;
-                            last_rssi = rssi;
+                            oor_rssi = rssi;
                             continue;
                         }
                         let cb = s.endpoints.get_mut(idx).and_then(|ep| ep.on_rx.take());
@@ -482,7 +499,7 @@ impl RfMedium {
                     if let Some(mut func) = cb {
                         let mut delivered_pkt = entry.packet.clone();
                         delivered_pkt.rssi_dbm = rssi;
-                        last_rssi = rssi;
+                        delivered_rssi = Some(rssi);
                         func(&delivered_pkt);
                         delivered_any = true;
                         if let Ok(mut s) = self.state.lock()
@@ -496,15 +513,22 @@ impl RfMedium {
                 if let Ok(mut s) = self.state.lock() {
                     if delivered_any {
                         s.stats.packets_delivered = s.stats.packets_delivered.saturating_add(1);
-                        s.record_capture(&entry.packet, last_rssi, RfCaptureOutcome::Delivered);
+                        s.record_capture(
+                            &entry.packet,
+                            delivered_rssi.unwrap_or(entry.packet.rssi_dbm),
+                            RfCaptureOutcome::Delivered,
+                        );
                     } else if out_of_range_any {
                         s.stats.packets_out_of_range =
                             s.stats.packets_out_of_range.saturating_add(1);
                         s.record_capture(
                             &entry.packet,
-                            last_rssi,
+                            oor_rssi,
                             RfCaptureOutcome::DroppedOutOfRange,
                         );
+                    } else {
+                        let rssi = s.config.default_rssi_dbm;
+                        s.record_capture(&entry.packet, rssi, RfCaptureOutcome::DroppedOutOfRange);
                     }
                 }
             }
@@ -529,12 +553,16 @@ impl LinkMedium for RfMedium {
     }
 
     fn next_delivery_ps(&self) -> Option<SimTimePs> {
-        self.state
-            .lock()
-            .ok()?
-            .in_flight
-            .front()
-            .map(|e| e.deliver_at)
+        let s = self.state.lock().ok()?;
+        let mut earliest = s.in_flight.front().map(|e| e.deliver_at);
+        for ep in &s.endpoints {
+            if let Some(f) = &ep.next_tick
+                && let Some(t) = f()
+            {
+                earliest = Some(earliest.map_or(t, |cur| cur.min(t)));
+            }
+        }
+        earliest
     }
 
     fn reset(&mut self) {

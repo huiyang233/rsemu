@@ -63,6 +63,9 @@ struct Sx1280State {
     tx_payload_len: u8,
     last_rx_len: u8,
     last_rx_start: u8,
+    last_rssi_dbm: i8,
+    rx_continuous: bool,
+    tx_done_at_ps: Option<u64>,
     irq_mask: u16,
     dio1_mask: u16,
     irq_status: u16,
@@ -87,6 +90,9 @@ impl Sx1280State {
             tx_payload_len: 8,
             last_rx_len: 0,
             last_rx_start: 0,
+            last_rssi_dbm: -45,
+            rx_continuous: false,
+            tx_done_at_ps: None,
             irq_mask: 0xFFFF,
             dio1_mask: 0x0003,
             irq_status: 0,
@@ -183,8 +189,19 @@ impl Sx1280State {
             is_ack: false,
         };
         self.medium.transmit(pkt);
-        self.mode = ChipMode::Standby;
-        self.set_irq(IRQ_TX_DONE);
+        self.tx_done_at_ps = Some(self.medium.now_ps().saturating_add(airtime_ps));
+    }
+
+    fn on_tick(&mut self, now_ps: u64) {
+        if let Some(deadline) = self.tx_done_at_ps
+            && now_ps >= deadline
+        {
+            self.tx_done_at_ps = None;
+            if self.mode == ChipMode::Tx {
+                self.mode = ChipMode::Standby;
+            }
+            self.set_irq(IRQ_TX_DONE);
+        }
     }
 
     fn on_rf_receive(&mut self, pkt: &RfPacket) {
@@ -204,7 +221,10 @@ impl Sx1280State {
         }
         self.last_rx_start = self.rx_base_addr;
         self.last_rx_len = len as u8;
-        self.mode = ChipMode::Standby;
+        self.last_rssi_dbm = pkt.rssi_dbm;
+        if !self.rx_continuous {
+            self.mode = ChipMode::Standby;
+        }
         self.set_irq(IRQ_RX_DONE);
     }
 
@@ -231,7 +251,7 @@ impl Sx1280State {
             },
             OP_GET_PACKET_STATUS => match idx {
                 1 => self.status_byte(),
-                2 => 90, // -45 dBm * -2
+                2 => (-(self.last_rssi_dbm as i16) * 2).clamp(0, 255) as u8,
                 3 => 48, // +12 dB SNR * 4
                 _ => 0,
             },
@@ -262,8 +282,15 @@ impl Sx1280State {
             return;
         };
         match op {
-            OP_SET_STANDBY => self.mode = ChipMode::Standby,
-            OP_SET_RX => self.mode = ChipMode::Rx,
+            OP_SET_STANDBY => {
+                self.mode = ChipMode::Standby;
+                self.rx_continuous = false;
+                self.tx_done_at_ps = None;
+            }
+            OP_SET_RX => {
+                self.mode = ChipMode::Rx;
+                self.rx_continuous = cmd.len() >= 4 && cmd[2] == 0xFF && cmd[3] == 0xFF;
+            }
             OP_SET_TX => {
                 self.mode = ChipMode::Tx;
                 self.transmit_now();
@@ -278,9 +305,9 @@ impl Sx1280State {
             }
             OP_SET_MODULATION_PARAMS => {}
             OP_SET_PACKET_PARAMS => {
-                // LoRa: [preamble, header_type, payload_len, crc, iq] -> cmd[3]
-                // FLRC: [agcp, sync_len, match_sync, header_type, payload_len, crc, bt] -> cmd[5]
-                if self.packet_type == 3 && cmd.len() >= 6 {
+                // LoRa: [op, preamble, header_type, payload_len, crc, iq] -> cmd[3]
+                // GFSK/FLRC (SX1280 §11.8.3): [op, agcp, sync_len, match_sync, header_type, payload_len, ...] -> cmd[5]
+                if (self.packet_type == 0 || self.packet_type == 3) && cmd.len() >= 6 {
                     self.tx_payload_len = cmd[5];
                 } else if cmd.len() >= 4 {
                     self.tx_payload_len = cmd[3];
@@ -369,6 +396,16 @@ impl Sx1280 {
                 s.on_rf_receive(pkt);
             }
         });
+        let tick_state = state.clone();
+        medium.set_endpoint_tick(endpoint_id, move |now_ps| {
+            if let Ok(mut s) = tick_state.lock() {
+                s.on_tick(now_ps);
+            }
+        });
+        let next_tick_state = state.clone();
+        medium.set_endpoint_next_tick(endpoint_id, move || {
+            next_tick_state.try_lock().ok()?.tx_done_at_ps
+        });
         if let Ok(mut s) = state.lock() {
             s.endpoint_id = endpoint_id;
         }
@@ -423,6 +460,10 @@ impl SpiSlave for Sx1280 {
         {
             self.chip_select(!high);
         }
+    }
+
+    fn uses_manual_cs(&self) -> bool {
+        self.config.csn_pin.is_some()
     }
 }
 

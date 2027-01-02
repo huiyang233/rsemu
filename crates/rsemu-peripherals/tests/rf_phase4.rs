@@ -60,9 +60,18 @@ fn sx1262_lora_tx_rx_over_shared_rf_medium_with_dio1() {
     spi_xfer(&mut rx, &[0x82, 0x00, 0x00, 0x00]); // SetRx
     spi_xfer(&mut tx, &[0x83, 0x00, 0x00, 0x00]); // SetTx
 
-    assert_ne!(tx.handle().irq_status() & 0x0001, 0, "TxDone set");
+    assert_eq!(
+        tx.handle().irq_status() & 0x0001,
+        0,
+        "TxDone waits for airtime"
+    );
     let deliver_at = medium.next_delivery_ps().expect("in-flight LoRa packet");
     medium.sync_time(deliver_at);
+    assert_ne!(
+        tx.handle().irq_status() & 0x0001,
+        0,
+        "TxDone set after airtime"
+    );
 
     // Peer received packet -> DIO1 HIGH, RxDone set, GetRxBufferStatus = (10, 0x80).
     assert_ne!(rx.handle().irq_status() & 0x0002, 0, "RxDone set");

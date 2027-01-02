@@ -32,6 +32,13 @@ pub trait SpiSlave: Send {
     /// Optional: GPIO pin change on this device (e.g., DC/RS pin).
     /// Default does nothing. Devices that listen to GPIO pins override this.
     fn gpio_pin_changed(&mut self, _port: char, _pin: u8, _high: bool) {}
+
+    /// Returns `true` when this slave tracks chip-select externally via a dedicated
+    /// GPIO `CSN` listener, telling SPI controllers not to auto-deassert CS between
+    /// back-to-back host transactions.
+    fn uses_manual_cs(&self) -> bool {
+        false
+    }
 }
 
 /// I2C slave device — reflects START / address / read-write / STOP timing.
