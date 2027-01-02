@@ -303,7 +303,13 @@ impl XtensaState {
             SR_VECBASE => self.vecbase,
             SR_EXCCAUSE => self.exccause,
             SR_CCOUNT => self.ccount,
-            SR_PRID => self.core_id,
+            SR_PRID => {
+                if self.core_id == 0 {
+                    0x0000_CDCD
+                } else {
+                    0x0000_ABCD
+                }
+            }
             SR_EXCVADDR => self.excvaddr,
             SR_CCOMPARE0..=SR_CCOMPARE2 => self.ccompare[(sr - SR_CCOMPARE0) as usize],
             SR_MISC0..=SR_MISC3 => self.misc[(sr - SR_MISC0) as usize],

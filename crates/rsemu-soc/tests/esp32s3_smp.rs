@@ -466,13 +466,14 @@ fn esp32s3_smp_spinlock_counter_stress() {
     let bnez_loop_pc = entry + code.len() as u32;
     code.extend_from_slice(&xt_bnez(4, loop_pc as i32 - bnez_loop_pc as i32));
 
-    // Record per-core PRID and done flag.
-    code.extend_from_slice(&xt_bnez_n(3, 11)); // skip s32i(3) + s32i(3) + waiti(3) = 9 -> +2=11
-    code.extend_from_slice(&xt_s32i(3, 2, 2)); // prid0 = 0
+    // Record per-core PRID (0xCDCD on Core 0, 0xABCD on Core 1; bit 13 selects core) and done flag.
+    code.extend_from_slice(&[0x30, 0x9D, 0x04]); // extui a9, a3, 13, 1 (verified via xtensa-esp32s3-elf-as)
+    code.extend_from_slice(&xt_bnez_n(9, 11)); // skip s32i(3) + s32i(3) + waiti(3) = 9 -> +2=11
+    code.extend_from_slice(&xt_s32i(3, 2, 2)); // prid0 = 0xCDCD
     code.extend_from_slice(&xt_s32i(6, 2, 4)); // done0 = 1
     code.extend_from_slice(&xt_waiti(0));
     // is_core1:
-    code.extend_from_slice(&xt_s32i(3, 2, 3)); // prid1 = 1
+    code.extend_from_slice(&xt_s32i(3, 2, 3)); // prid1 = 0xABCD
     code.extend_from_slice(&xt_s32i(6, 2, 5)); // done1 = 1
     code.extend_from_slice(&xt_waiti(0));
 
@@ -495,8 +496,16 @@ fn esp32s3_smp_spinlock_counter_stress() {
 
     assert_eq!(read_u32(&machine, done0_addr), 1, "core 0 did not finish");
     assert_eq!(read_u32(&machine, done1_addr), 1, "core 1 did not finish");
-    assert_eq!(read_u32(&machine, prid0_addr), 0, "core 0 PRID mismatch");
-    assert_eq!(read_u32(&machine, prid1_addr), 1, "core 1 PRID mismatch");
+    assert_eq!(
+        read_u32(&machine, prid0_addr),
+        0x0000_CDCD,
+        "core 0 PRID mismatch"
+    );
+    assert_eq!(
+        read_u32(&machine, prid1_addr),
+        0x0000_ABCD,
+        "core 1 PRID mismatch"
+    );
     assert_eq!(
         read_u32(&machine, lock_addr),
         0,

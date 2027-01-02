@@ -33,6 +33,7 @@ pub struct Stm32I2cV2 {
     isr: u32,
     remaining_bytes: u32,
     is_read: bool,
+    txdr_preload: Option<u8>,
     busy_until_ps: SimTimePs,
 }
 
@@ -56,6 +57,7 @@ impl Stm32I2cV2 {
             isr: ISR_TXE,
             remaining_bytes: 0,
             is_read: false,
+            txdr_preload: None,
             busy_until_ps: 0,
         }
     }
@@ -89,7 +91,28 @@ impl Stm32I2cV2 {
                     self.isr |= ISR_TC;
                 }
             } else if nbytes > 0 {
-                self.isr |= ISR_TXIS | ISR_TXE;
+                if let Some(pre) = self.txdr_preload.take() {
+                    if let Some(slave) = self.slave.as_mut() {
+                        slave.write_byte(pre);
+                    }
+                    self.busy_until_ps = ctx.now_ps().saturating_add(self.byte_time_ps(ctx));
+                    self.remaining_bytes -= 1;
+                    if self.remaining_bytes == 0 {
+                        self.isr &= !ISR_TXIS;
+                        if (self.cr2 & CR2_AUTOEND) != 0 {
+                            if let Some(slave) = self.slave.as_mut() {
+                                slave.stop();
+                            }
+                            self.isr |= ISR_STOPF;
+                        } else {
+                            self.isr |= ISR_TC;
+                        }
+                    } else {
+                        self.isr |= ISR_TXIS | ISR_TXE;
+                    }
+                } else {
+                    self.isr |= ISR_TXIS | ISR_TXE;
+                }
             } else {
                 self.isr |= ISR_TC;
             }
@@ -167,6 +190,7 @@ impl MmioPeripheral for Stm32I2cV2 {
                     self.isr |= ISR_STOPF;
                     self.isr &= !(ISR_TXIS | ISR_RXNE | ISR_TC);
                     self.remaining_bytes = 0;
+                    self.txdr_preload = None;
                 }
             }
             0x08 => self.oar1 = merge_write(self.oar1, offset, width, value),
@@ -178,13 +202,17 @@ impl MmioPeripheral for Stm32I2cV2 {
             }
             0x28 => {
                 let byte = (value & 0xFF) as u8;
+                if self.remaining_bytes == 0 {
+                    // HAL_I2C_Master_Transmit preloads the first byte into TXDR before setting CR2.START=1.
+                    self.txdr_preload = Some(byte);
+                    self.isr &= !(ISR_TXIS | ISR_TXE);
+                    return;
+                }
                 if let Some(slave) = self.slave.as_mut() {
                     slave.write_byte(byte);
                 }
                 self.busy_until_ps = ctx.now_ps().saturating_add(self.byte_time_ps(ctx));
-                if self.remaining_bytes > 0 {
-                    self.remaining_bytes -= 1;
-                }
+                self.remaining_bytes -= 1;
                 if self.remaining_bytes == 0 {
                     self.isr &= !ISR_TXIS;
                     if (self.cr2 & CR2_AUTOEND) != 0 {
@@ -211,9 +239,109 @@ impl MmioPeripheral for Stm32I2cV2 {
         self.isr = ISR_TXE;
         self.remaining_bytes = 0;
         self.is_read = false;
+        self.txdr_preload = None;
         self.busy_until_ps = 0;
         if let Some(slave) = self.slave.as_mut() {
             slave.reset();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsemu_core::{ClockTree, EventScheduler, NullInterruptController, PeriphId};
+
+    #[derive(Default)]
+    struct LogSlave {
+        events: Vec<(bool, u8)>,
+        stopped: u32,
+    }
+
+    impl I2cSlave for LogSlave {
+        fn address(&mut self, addr7: u8, read: bool) -> bool {
+            assert!(!read);
+            assert_eq!(addr7, 0x3C);
+            self.events.push((true, addr7));
+            true
+        }
+
+        fn write_byte(&mut self, byte: u8) {
+            self.events.push((false, byte));
+        }
+
+        fn read_byte(&mut self) -> u8 {
+            0xFF
+        }
+
+        fn stop(&mut self) {
+            self.stopped += 1;
+        }
+
+        fn reset(&mut self) {
+            self.events.clear();
+            self.stopped = 0;
+        }
+    }
+
+    #[test]
+    fn i2c_v2_buffers_pre_start_txdr_preload_and_completes_autoend() {
+        use std::sync::{Arc, Mutex};
+        struct SharedSlave(Arc<Mutex<LogSlave>>);
+        impl I2cSlave for SharedSlave {
+            fn address(&mut self, addr7: u8, read: bool) -> bool {
+                self.0.lock().unwrap().address(addr7, read)
+            }
+            fn write_byte(&mut self, byte: u8) {
+                self.0.lock().unwrap().write_byte(byte);
+            }
+            fn read_byte(&mut self) -> u8 {
+                self.0.lock().unwrap().read_byte()
+            }
+            fn stop(&mut self) {
+                self.0.lock().unwrap().stop();
+            }
+            fn reset(&mut self) {
+                self.0.lock().unwrap().reset();
+            }
+        }
+
+        let log = Arc::new(Mutex::new(LogSlave::default()));
+        let mut i2c = Stm32I2cV2::new("I2C1", "pclk1", None, Some(Box::new(SharedSlave(log.clone()))));
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("pclk1", 170_000_000);
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut ctx = SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+
+        let payload = [0x00u8, 0xAE, 0x20, 0x00, 0x8D, 0x14, 0xAF];
+        // Preload first byte into TXDR BEFORE setting CR2.START=1 (matches STM32CubeG4 HAL).
+        i2c.write(0x28, AccessWidth::Byte, u32::from(payload[0]), &mut ctx);
+        assert!(log.lock().unwrap().events.is_empty());
+
+        let cr2 = (0x3Cu32 << 1) | ((payload.len() as u32) << 16) | CR2_AUTOEND | CR2_START;
+        i2c.write(0x04, AccessWidth::Word, cr2, &mut ctx);
+        assert_eq!(log.lock().unwrap().events, vec![(true, 0x3C), (false, 0x00)]);
+        // Advance virtual time past the first byte shift time so TXIS becomes visible.
+        let mut ctx_later = SimContext::new(
+            100_000_000,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        assert_ne!(i2c.read(0x18, AccessWidth::Word, &mut ctx_later) & ISR_TXIS, 0);
+
+        for &b in &payload[1..] {
+            i2c.write(0x28, AccessWidth::Byte, u32::from(b), &mut ctx_later);
+        }
+        assert_ne!(i2c.read(0x18, AccessWidth::Word, &mut ctx_later) & ISR_STOPF, 0);
+        let guard = log.lock().unwrap();
+        assert_eq!(guard.stopped, 1);
+        let sent: Vec<u8> = guard.events.iter().filter(|e| !e.0).map(|e| e.1).collect();
+        assert_eq!(sent, payload);
     }
 }

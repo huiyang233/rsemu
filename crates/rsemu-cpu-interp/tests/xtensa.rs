@@ -928,8 +928,16 @@ fn smp_dual_core_prid_ipi_waiti_and_s32c1i() {
         }
     }
     assert!(finished, "SMP handshake did not complete");
-    assert_eq!(m.core_read_reg(0, 2).unwrap(), 0, "Core 0 PRID must be 0");
-    assert_eq!(m.core_read_reg(1, 2).unwrap(), 1, "Core 1 PRID must be 1");
+    assert_eq!(
+        m.core_read_reg(0, 2).unwrap(),
+        0x0000_CDCD,
+        "Core 0 PRID must be 0xCDCD (bit 13 = 0)"
+    );
+    assert_eq!(
+        m.core_read_reg(1, 2).unwrap(),
+        0x0000_ABCD,
+        "Core 1 PRID must be 0xABCD (bit 13 = 1)"
+    );
     assert_eq!(
         m.core_read_reg(1, 11).unwrap(),
         11,
