@@ -115,16 +115,16 @@
 
 | 开源固件 | 目标芯片 / 拼板外设 | 测试场景（单机 / 多芯片联动） | 状态 |
 | --- | --- | --- | :---: |
-| **MicroPython** (`#7`) | `stm32f407vg` (STM32F4DISC) / `stm32f405rg` (PYBV11) | 单机官方固件 `v1.30.0` 启动至 UART REPL（受 `#59`、`#61` 阻塞） | `[ ]` |
-| **MicroPython** (`#7`) | `esp32c3` (ESP32_GENERIC_C3) | 单机官方固件 `v1.30.0` 启动至 UART0 REPL（受 `#68` 阻塞） | `[ ]` |
-| **MicroPython** (`#7`) | `stm32f407vg` ↔ `esp32c3` | 异构双机经 `UartCrossLink` REPL 互发数据联动（受 `#59`、`#61`、`#68` 阻塞） | `[ ]` |
-| **Betaflight** (`#1`) | `stm32f405rg` / `stm32f411ce` + UART | 单机官方固件 `4.5.0` 启动至 UART CLI / MSP（受 `#58`、`#60`、`#62`、`#63` 阻塞） | `[ ]` |
-| **Betaflight + ELRS RX** (`#1`+`#2`) | `stm32f405rg` ↔ `esp32c3` | 经 `UartCrossLink` 走 **CRSF** 协议联动解析遥控通道（受上述单机缺陷阻塞） | `[ ]` |
-| **ExpressLRS (ELRS)** (`#2`) | `esp32s3` + `sx1280` (TX) ⇄ `esp32c3` + `sx1280` (RX) | 双机 `4.1.0` 经 `RfMedium` 对频、跳频收发与 CRSF 输出（受 `#68`、`#69` 阻塞；另注 `#55`/`#56`） | `[ ]` |
-| **EdgeTX** (`#3`) | `stm32f407vg` (RadioMaster Boxer / TX12 MKII / Pocket) | 单机 `v2.12.6` 启动、外设初始化与 CRSF 输出（受 `#60`、`#61`、`#64`、`#65`、`#66`、`#67` 阻塞；临时 bypass 后已跑通 RTOS + 2.67 MB SPI3 LCD 刷新） | `[ ]` |
-| **FPV 全链路闭环** (`#3`+`#2`+`#1`) | `stm32f407vg` → `esp32s3+sx1280` ⇄ `esp32c3+sx1280` → `stm32f405rg` | `EdgeTX → ELRS TX → ELRS RX → Betaflight` 四芯片全链路联动（受上述各节点缺陷阻塞） | `[ ]` |
-| **Meshtastic** (`#5`) | `esp32s3` + `sx1262` + `ssd1306` (Heltec V3 / T3-S3) | 单机 `v2.8.4` 启动与 OLED 初始化（受 `#68`、`#70`、`#71`、`#72` 阻塞；另注 `#55` 重复 stub；临时 bypass 后已跑通双核 SMP FreeRTOS） | `[ ]` |
-| **Meshtastic Mesh** (`#5`) | `esp32s3+sx1262` ⇄ `esp32s3+sx1262` | 双机 915 MHz LoRa 经 `RfMedium` Mesh 文本消息收发（受上述缺陷阻塞） | `[ ]` |
+| **MicroPython** (`#7`) | `stm32f407vg` (STM32F4DISC) / `stm32f405rg` (PYBV11) | 单机官方固件 `v1.30.0` 已过 `#59`/`#61` 进入 SysTick/WFI 空闲，缺默认 USB CDC REPL（`#76`） | `[ ]` |
+| **MicroPython** (`#7`) | `esp32c3` (ESP32_GENERIC_C3) | 单机官方固件 `v1.30.0` 已过 `#68`（79.93M insns），缺 `APB_SARADC`（`#75`） | `[ ]` |
+| **MicroPython** (`#7`) | `stm32f407vg` ↔ `esp32c3` | 异构双机经 `UartCrossLink` REPL 互发数据联动（受 `#75`、`#76` 阻塞） | `[ ]` |
+| **Betaflight** (`#1`) | `stm32f405rg` / `stm32f411ce` + UART | 单机 `4.5.0` 已过 `#58`/`#60`/`#62`/`#63`；F405 缺 System Memory UID/FlashSize（`#73`），F411 触发 `SCB->AIRCR` 复位（`#74`） | `[ ]` |
+| **Betaflight + ELRS RX** (`#1`+`#2`) | `stm32f405rg` ↔ `esp32c3` | 经 `UartCrossLink` 走 **CRSF** 协议联动解析遥控通道（受 `#73`、`#74`、`#77` 阻塞） | `[ ]` |
+| **ExpressLRS (ELRS)** (`#2`) | `esp32s3` + `sx1280` (TX) ⇄ `esp32c3` + `sx1280` (RX) | 双机 `4.1.0` 已过 `#68`/`#69`，缺 Stage-2 ROM stubs C3 `0x40000380` / S3 `0x4000126c`（`#77`） | `[ ]` |
+| **EdgeTX** (`#3`) | `stm32f407vg` (RadioMaster Boxer / TX12 MKII / Pocket) | 单机 `v2.12.6` 官方固件完整启动并输出 **4.17 MB SPI3 LCD 数据**（`448M insns`, `--run-ms 4000`） | `[x]` |
+| **FPV 全链路闭环** (`#3`+`#2`+`#1`) | `stm32f407vg` → `esp32s3+sx1280` ⇄ `esp32c3+sx1280` → `stm32f405rg` | `EdgeTX → ELRS TX → ELRS RX → Betaflight` 四芯片全链路联动（EdgeTX 已通，受 `#73`、`#74`、`#77` 阻塞） | `[ ]` |
+| **Meshtastic** (`#5`) | `esp32s3` + `sx1262` + `ssd1306` (Heltec V3 / T3-S3) | 单机 `v2.8.4` 已过 `#68`/`#70`/`#71`/`#72`（打印 SHA256 + 越过分区表，25.3M insns），缺 `utoa` `0x400014b8`（`#77`） | `[ ]` |
+| **Meshtastic Mesh** (`#5`) | `esp32s3+sx1262` ⇄ `esp32s3+sx1262` | 双机 915 MHz LoRa 经 `RfMedium` Mesh 文本消息收发（受 `#77` 阻塞） | `[ ]` |
 
 ### 5.2 扩展梯队（后续排期）
 

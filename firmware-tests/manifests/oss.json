@@ -33,7 +33,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "#59,#61"
+      "issue": "#76"
     },
     {
       "id": "oss/micropython-pybv11",
@@ -64,7 +64,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "#59,#61"
+      "issue": "#76"
     },
     {
       "id": "oss/micropython-esp32c3",
@@ -95,7 +95,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "#68"
+      "issue": "#75"
     },
     {
       "id": "oss/betaflight-stm32f405",
@@ -128,7 +128,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "#58,#60,#62,#63"
+      "issue": "#73"
     },
     {
       "id": "oss/betaflight-stm32f411",
@@ -161,7 +161,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "#58,#60,#62,#63"
+      "issue": "#74"
     },
     {
       "id": "oss/betaflight-crazybeef4sx1280",
@@ -194,7 +194,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "#58,#60,#62,#63"
+      "issue": "#74"
     },
     {
       "id": "oss/expresslrs-esp32c3-rx",
@@ -223,7 +223,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "#68"
+      "issue": "#77"
     },
     {
       "id": "oss/expresslrs-esp32s3-tx",
@@ -252,7 +252,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "#68,#69"
+      "issue": "#77"
     },
     {
       "id": "oss/edgetx-boxer",
@@ -272,7 +272,7 @@
         "--spi-loopback",
         "SPI3",
         "--run-ms",
-        "500"
+        "4000"
       ],
       "expect": {
         "uart": "",
@@ -283,8 +283,8 @@
         "st7789": false,
         "min_spi_tx_len": 1024
       },
-      "status": "blocked",
-      "issue": "#60,#61,#64,#65,#66,#67"
+      "status": "active",
+      "issue": null
     },
     {
       "id": "oss/meshtastic-heltec-v3",
@@ -315,7 +315,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "#68,#70,#71,#72"
+      "issue": "#77"
     }
   ]
 }
