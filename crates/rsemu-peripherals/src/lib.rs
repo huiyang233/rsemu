@@ -26,12 +26,13 @@ pub use i2c::{I2cBusMux, I2cEeprom, Tmp102};
 pub use input::{Button, Potentiometer, PotentiometerHandle};
 pub use led::{Led, LedHandle};
 pub use links::{
-    GpioWire, GpioWireHandle, GpioWireStats, UartCrossLink, UartLinkConfig, UartLinkEndpoint,
-    UartLinkStats,
+    CanBusConfig, CanBusEndpoint, CanBusStats, GpioWire, GpioWireHandle, GpioWireStats,
+    UartCrossLink, UartLinkConfig, UartLinkEndpoint, UartLinkStats, VirtualCanBus,
 };
 pub use rf::{
     Nrf24Config, Nrf24Handle, Nrf24l01, RfMedium, RfMediumConfig, RfMediumStats, RfModulation,
-    RfPacket,
+    RfPacket, Sx1262, Sx1262Config, Sx1262Handle, Sx1280, Sx1280Config, Sx1280Handle,
+    TransparentRadio, TransparentRadioConfig,
 };
 pub use shared::SharedDevice;
 pub use spi::{LoopbackSpi, LoopbackSpiHandle, SpiBusMux, SpiFlash};
