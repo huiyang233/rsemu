@@ -8,12 +8,18 @@ use crate::fast_mem::{FastMem, FastStore};
 
 use super::Riscv32Profile;
 use super::decode::{OpKind, RvOp, fetch_and_decode};
+use super::fpu;
 
 pub(crate) const MSTATUS_MIE: u32 = 1 << 3;
 pub(crate) const MSTATUS_MPIE: u32 = 1 << 7;
 pub(crate) const MSTATUS_MPP_MASK: u32 = 0b11 << 11;
 pub(crate) const MSTATUS_MPP_MACHINE: u32 = 0b11 << 11;
+pub(crate) const MSTATUS_FS_MASK: u32 = 0b11 << 13;
+pub(crate) const MSTATUS_FS_DIRTY: u32 = 0b11 << 13;
+pub(crate) const MSTATUS_SD: u32 = 1 << 31;
 const MSTATUS_WRITABLE: u32 = MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP_MASK;
+const MISA_A: u32 = 1 << 0;
+const MISA_F: u32 = 1 << 5;
 
 const CACHE_SIZE: usize = 4096;
 const CACHE_MASK: usize = CACHE_SIZE - 1;
@@ -33,6 +39,8 @@ struct BlockSlot {
 pub(crate) struct CsrState {
     pub mstatus: u32,
     pub misa: u32,
+    pub fcsr: u32,
+    pub has_f: bool,
     pub mie: u32,
     pub mtvec: u32,
     pub mscratch: u32,
@@ -56,6 +64,8 @@ impl CsrState {
         Self {
             mstatus: MSTATUS_MPP_MACHINE,
             misa: misa_for(profile),
+            fcsr: 0,
+            has_f: profile.has_f(),
             mie: 0,
             mtvec: 0,
             mscratch: 0,
@@ -79,10 +89,29 @@ impl CsrState {
         *self = Self::new(profile);
     }
 
+    #[inline(always)]
+    pub(crate) fn fp_enabled(&self) -> bool {
+        (self.mstatus & MSTATUS_FS_MASK) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_fp_dirty(&mut self) {
+        self.mstatus = (self.mstatus & !MSTATUS_FS_MASK) | MSTATUS_FS_DIRTY;
+    }
+
     #[inline]
     pub(crate) fn read(&self, addr: u32, live_retired: u64) -> u32 {
         match addr {
-            0x300 => self.mstatus,
+            0x001 if self.has_f => self.fcsr & 0x1F,
+            0x002 if self.has_f => (self.fcsr >> 5) & 0x7,
+            0x003 if self.has_f => self.fcsr & 0xFF,
+            0x300 => {
+                if self.has_f && (self.mstatus & MSTATUS_FS_MASK) == MSTATUS_FS_DIRTY {
+                    self.mstatus | MSTATUS_SD
+                } else {
+                    self.mstatus & !MSTATUS_SD
+                }
+            }
             0x301 => self.misa,
             0x304 => self.mie,
             0x305 => self.mtvec,
@@ -118,7 +147,26 @@ impl CsrState {
     #[inline]
     pub(crate) fn write(&mut self, addr: u32, val: u32, live_retired: u64) {
         match addr {
-            0x300 => self.mstatus = (val & MSTATUS_WRITABLE) | MSTATUS_MPP_MACHINE,
+            0x001 if self.has_f => {
+                self.fcsr = (self.fcsr & !0x1F) | (val & 0x1F);
+                self.mark_fp_dirty();
+            }
+            0x002 if self.has_f => {
+                self.fcsr = (self.fcsr & !0xE0) | ((val & 0x7) << 5);
+                self.mark_fp_dirty();
+            }
+            0x003 if self.has_f => {
+                self.fcsr = val & 0xFF;
+                self.mark_fp_dirty();
+            }
+            0x300 => {
+                let writable = if self.has_f {
+                    MSTATUS_WRITABLE | MSTATUS_FS_MASK
+                } else {
+                    MSTATUS_WRITABLE
+                };
+                self.mstatus = (val & writable) | MSTATUS_MPP_MACHINE;
+            }
             0x301 | 0xF11..=0xF15 => {} // read-only
             0x304 => self.mie = val,
             0x305 => self.mtvec = val & !0x2,
@@ -169,7 +217,8 @@ const fn misa_for(profile: Riscv32Profile) -> u32 {
     let base = (1u32 << 30) | (1 << 8) | (1 << 12) | (1 << 2); // RV32IMC
     match profile {
         Riscv32Profile::Rv32Imc => base,
-        Riscv32Profile::Rv32Imac => base | 1,
+        Riscv32Profile::Rv32Imac => base | MISA_A,
+        Riscv32Profile::Rv32Imafc => base | MISA_A | MISA_F,
     }
 }
 
@@ -185,6 +234,7 @@ const fn is_aux_csr(addr: u32) -> bool {
 pub(crate) struct ExecEngine {
     pub profile: Riscv32Profile,
     pub regs: [u32; 32],
+    pub fregs: [u32; 32],
     pub pc: u32,
     pub csrs: CsrState,
     pub mem: FastMem,
@@ -205,6 +255,7 @@ impl ExecEngine {
         Self {
             profile,
             regs: [0; 32],
+            fregs: [0; 32],
             pc: 0,
             csrs: CsrState::new(profile),
             mem,
@@ -221,6 +272,7 @@ impl ExecEngine {
 
     pub(crate) fn reset(&mut self, entry_addr: u32) {
         self.regs = [0; 32];
+        self.fregs = [0; 32];
         self.pc = entry_addr;
         self.csrs.reset(self.profile);
         self.active_irqs.clear();
@@ -433,6 +485,112 @@ impl ExecEngine {
             FastStore::HitCode => Ok(true),
             FastStore::Slow => self.store_word_slow(addr, width, val, ctx, live, stop, budget),
         }
+    }
+
+    #[inline]
+    fn exec_fp_op(&mut self, op: RvOp, regs: &mut [u32; 32]) -> bool {
+        let rd = op.rd as usize;
+        let rs1 = op.rs1 as usize;
+        let rs2 = op.rs2 as usize;
+        let mut flags = 0u32;
+
+        match op.op {
+            OpKind::FmaddS | OpKind::FmsubS | OpKind::FnmsubS | OpKind::FnmaddS => {
+                let Some(rm) = fpu::resolve_rm((op.imm & 0x7) as u32, self.csrs.fcsr) else {
+                    return true;
+                };
+                let rs3 = ((op.imm >> 3) & 0x1F) as usize;
+                let (a, b, c) = (self.fregs[rs1], self.fregs[rs2], self.fregs[rs3]);
+                let res = match op.op {
+                    OpKind::FmaddS => fpu::f32_fma(a, b, c, rm, &mut flags),
+                    OpKind::FmsubS => fpu::f32_fma(a, b, c ^ 0x8000_0000, rm, &mut flags),
+                    OpKind::FnmsubS => fpu::f32_fma(a ^ 0x8000_0000, b, c, rm, &mut flags),
+                    _ => fpu::f32_fma(a ^ 0x8000_0000, b, c ^ 0x8000_0000, rm, &mut flags),
+                };
+                self.fregs[rd] = res;
+                self.csrs.mark_fp_dirty();
+            }
+            OpKind::FaddS | OpKind::FsubS | OpKind::FmulS | OpKind::FdivS | OpKind::FsqrtS => {
+                let Some(rm) = fpu::resolve_rm((op.imm & 0x7) as u32, self.csrs.fcsr) else {
+                    return true;
+                };
+                let (a, b) = (self.fregs[rs1], self.fregs[rs2]);
+                let res = match op.op {
+                    OpKind::FaddS => fpu::f32_add(a, b, rm, &mut flags),
+                    OpKind::FsubS => fpu::f32_sub(a, b, rm, &mut flags),
+                    OpKind::FmulS => fpu::f32_mul(a, b, rm, &mut flags),
+                    OpKind::FdivS => fpu::f32_div(a, b, rm, &mut flags),
+                    _ => fpu::f32_sqrt(a, rm, &mut flags),
+                };
+                self.fregs[rd] = res;
+                self.csrs.mark_fp_dirty();
+            }
+            OpKind::FsgnjS => {
+                self.fregs[rd] = (self.fregs[rs1] & 0x7FFF_FFFF) | (self.fregs[rs2] & 0x8000_0000);
+                self.csrs.mark_fp_dirty();
+            }
+            OpKind::FsgnjnS => {
+                self.fregs[rd] = (self.fregs[rs1] & 0x7FFF_FFFF)
+                    | ((self.fregs[rs2] ^ 0x8000_0000) & 0x8000_0000);
+                self.csrs.mark_fp_dirty();
+            }
+            OpKind::FsgnjxS => {
+                self.fregs[rd] = self.fregs[rs1] ^ (self.fregs[rs2] & 0x8000_0000);
+                self.csrs.mark_fp_dirty();
+            }
+            OpKind::FminS => {
+                self.fregs[rd] =
+                    fpu::f32_minmax(self.fregs[rs1], self.fregs[rs2], false, &mut flags);
+                self.csrs.mark_fp_dirty();
+            }
+            OpKind::FmaxS => {
+                self.fregs[rd] =
+                    fpu::f32_minmax(self.fregs[rs1], self.fregs[rs2], true, &mut flags);
+                self.csrs.mark_fp_dirty();
+            }
+            OpKind::FcvtWS => {
+                let Some(rm) = fpu::resolve_rm((op.imm & 0x7) as u32, self.csrs.fcsr) else {
+                    return true;
+                };
+                regs[rd] = fpu::f32_to_i32(self.fregs[rs1], rm, &mut flags);
+            }
+            OpKind::FcvtWuS => {
+                let Some(rm) = fpu::resolve_rm((op.imm & 0x7) as u32, self.csrs.fcsr) else {
+                    return true;
+                };
+                regs[rd] = fpu::f32_to_u32(self.fregs[rs1], rm, &mut flags);
+            }
+            OpKind::FcvtSW => {
+                let Some(rm) = fpu::resolve_rm((op.imm & 0x7) as u32, self.csrs.fcsr) else {
+                    return true;
+                };
+                self.fregs[rd] = fpu::i32_to_f32(regs[rs1], rm, &mut flags);
+                self.csrs.mark_fp_dirty();
+            }
+            OpKind::FcvtSWu => {
+                let Some(rm) = fpu::resolve_rm((op.imm & 0x7) as u32, self.csrs.fcsr) else {
+                    return true;
+                };
+                self.fregs[rd] = fpu::u32_to_f32(regs[rs1], rm, &mut flags);
+                self.csrs.mark_fp_dirty();
+            }
+            OpKind::FmvXW => regs[rd] = self.fregs[rs1],
+            OpKind::FmvWX => {
+                self.fregs[rd] = regs[rs1];
+                self.csrs.mark_fp_dirty();
+            }
+            OpKind::FeqS => regs[rd] = fpu::f32_eq(self.fregs[rs1], self.fregs[rs2], &mut flags),
+            OpKind::FltS => regs[rd] = fpu::f32_lt(self.fregs[rs1], self.fregs[rs2], &mut flags),
+            OpKind::FleS => regs[rd] = fpu::f32_le(self.fregs[rs1], self.fregs[rs2], &mut flags),
+            OpKind::FclassS => regs[rd] = fpu::f32_classify(self.fregs[rs1]),
+            _ => {}
+        }
+
+        if flags != 0 {
+            self.csrs.fcsr |= flags & 0x1F;
+            self.csrs.mark_fp_dirty();
+        }
+        false
     }
 
     pub(crate) fn run_budget(
@@ -894,6 +1052,144 @@ impl ExecEngine {
                         }
                         continue;
                     }
+                    OpKind::Flw => {
+                        if !self.csrs.fp_enabled() {
+                            executed += 1;
+                            if self.raise_sync_trap(2, insn_pc, 0) {
+                                pc = self.pc;
+                                break;
+                            }
+                            pc = insn_pc;
+                            break_reason = Some(StopReason::Fault(format!(
+                                "RISCV32 FP instruction with mstatus.FS=Off at pc=0x{insn_pc:08x}"
+                            )));
+                            break;
+                        }
+                        let addr = r1.wrapping_add_signed(op.imm);
+                        let raw = match self.mem.fast_load_u32(addr) {
+                            Some(v) => v,
+                            None => match self.load_word_slow(
+                                addr,
+                                AccessWidth::Word,
+                                ctx,
+                                executed,
+                                &mut stop_requested,
+                                &mut budget,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    break_reason = Some(StopReason::Fault(e));
+                                    break;
+                                }
+                            },
+                        };
+                        self.fregs[rd] = raw;
+                        self.csrs.mark_fp_dirty();
+                        pc = next_pc;
+                        executed += 1;
+                        if stop_requested {
+                            break_reason = Some(StopReason::MmioStop);
+                            break;
+                        }
+                        continue;
+                    }
+                    OpKind::Fsw => {
+                        if !self.csrs.fp_enabled() {
+                            executed += 1;
+                            if self.raise_sync_trap(2, insn_pc, 0) {
+                                pc = self.pc;
+                                break;
+                            }
+                            pc = insn_pc;
+                            break_reason = Some(StopReason::Fault(format!(
+                                "RISCV32 FP instruction with mstatus.FS=Off at pc=0x{insn_pc:08x}"
+                            )));
+                            break;
+                        }
+                        let addr = r1.wrapping_add_signed(op.imm);
+                        let val = self.fregs[op.rs2 as usize];
+                        self.clear_reservation_if_hit(addr);
+                        let code_hit = match self.mem.fast_store_u32(addr, val) {
+                            FastStore::Hit => false,
+                            FastStore::HitCode => true,
+                            FastStore::Slow => match self.store_word_slow(
+                                addr,
+                                AccessWidth::Word,
+                                val,
+                                ctx,
+                                executed,
+                                &mut stop_requested,
+                                &mut budget,
+                            ) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    break_reason = Some(StopReason::Fault(e));
+                                    break;
+                                }
+                            },
+                        };
+                        pc = next_pc;
+                        executed += 1;
+                        if stop_requested {
+                            break_reason = Some(StopReason::MmioStop);
+                            break;
+                        }
+                        if code_hit {
+                            break;
+                        }
+                        continue;
+                    }
+                    OpKind::FmaddS
+                    | OpKind::FmsubS
+                    | OpKind::FnmsubS
+                    | OpKind::FnmaddS
+                    | OpKind::FaddS
+                    | OpKind::FsubS
+                    | OpKind::FmulS
+                    | OpKind::FdivS
+                    | OpKind::FsqrtS
+                    | OpKind::FsgnjS
+                    | OpKind::FsgnjnS
+                    | OpKind::FsgnjxS
+                    | OpKind::FminS
+                    | OpKind::FmaxS
+                    | OpKind::FcvtWS
+                    | OpKind::FcvtWuS
+                    | OpKind::FcvtSW
+                    | OpKind::FcvtSWu
+                    | OpKind::FmvXW
+                    | OpKind::FmvWX
+                    | OpKind::FeqS
+                    | OpKind::FltS
+                    | OpKind::FleS
+                    | OpKind::FclassS => {
+                        if !self.csrs.fp_enabled() {
+                            executed += 1;
+                            if self.raise_sync_trap(2, insn_pc, 0) {
+                                pc = self.pc;
+                                break;
+                            }
+                            pc = insn_pc;
+                            break_reason = Some(StopReason::Fault(format!(
+                                "RISCV32 FP instruction with mstatus.FS=Off at pc=0x{insn_pc:08x}"
+                            )));
+                            break;
+                        }
+                        let trap = self.exec_fp_op(op, &mut regs);
+                        if trap {
+                            executed += 1;
+                            if self.raise_sync_trap(2, insn_pc, 0) {
+                                pc = self.pc;
+                                break;
+                            }
+                            pc = insn_pc;
+                            break_reason = Some(StopReason::Fault(format!(
+                                "RISCV32 illegal FP rounding mode at pc=0x{insn_pc:08x}"
+                            )));
+                            break;
+                        }
+                        pc = next_pc;
+                    }
                     OpKind::Csrrw
                     | OpKind::Csrrs
                     | OpKind::Csrrc
@@ -901,6 +1197,21 @@ impl ExecEngine {
                     | OpKind::Csrrsi
                     | OpKind::Csrrci => {
                         let csr = op.imm as u32;
+                        if self.csrs.has_f
+                            && matches!(csr, 0x001..=0x003)
+                            && !self.csrs.fp_enabled()
+                        {
+                            executed += 1;
+                            if self.raise_sync_trap(2, insn_pc, 0) {
+                                pc = self.pc;
+                                break;
+                            }
+                            pc = insn_pc;
+                            break_reason = Some(StopReason::Fault(format!(
+                                "RISCV32 FP CSR access with mstatus.FS=Off at pc=0x{insn_pc:08x}"
+                            )));
+                            break;
+                        }
                         let live = base_retired.wrapping_add(executed);
                         let old = self.csrs.read(csr, live);
                         let is_imm =

@@ -1,7 +1,8 @@
-//! Pure-Rust RISC-V RV32 (`RV32IMC` / `RV32IMAC`) interpreter backend.
+//! Pure-Rust RISC-V RV32 (`RV32IMC` / `RV32IMAC` / `RV32IMAFC`) interpreter backend.
 
 mod decode;
 mod exec;
+mod fpu;
 
 use rsemu_core::{AddressSpace, CpuBackend, RunContext, StepOutcome};
 
@@ -12,6 +13,7 @@ use self::exec::{ExecEngine, MSTATUS_MIE};
 pub enum Riscv32Profile {
     Rv32Imc,
     Rv32Imac,
+    Rv32Imafc,
 }
 
 impl Riscv32Profile {
@@ -20,7 +22,18 @@ impl Riscv32Profile {
         match self {
             Self::Rv32Imc => "RV32IMC",
             Self::Rv32Imac => "RV32IMAC",
+            Self::Rv32Imafc => "RV32IMAFC",
         }
+    }
+
+    /// Returns `true` if the `A` (atomic) extension is enabled.
+    pub(crate) const fn has_a(self) -> bool {
+        matches!(self, Self::Rv32Imac | Self::Rv32Imafc)
+    }
+
+    /// Returns `true` if the `F` (single-precision floating-point) extension is enabled.
+    pub(crate) const fn has_f(self) -> bool {
+        matches!(self, Self::Rv32Imafc)
     }
 }
 

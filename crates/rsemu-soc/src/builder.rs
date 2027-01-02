@@ -174,11 +174,7 @@ impl SocBuilder {
                     0x100,
                     Box::new(ScbMmio::new(state.clone())),
                 );
-                space.register_peripheral(
-                    0xE000_EF30,
-                    0x20,
-                    Box::new(FpuMmio::new(state.clone())),
-                );
+                space.register_peripheral(0xE000_EF30, 0x20, Box::new(FpuMmio::new(state.clone())));
                 Box::new(ArmNvicController::new(state))
             }
             IntcConfig::Esp32c3IntMatrix => {
@@ -465,6 +461,7 @@ impl SocBuilder {
                 let profile = match config.cpu_profile.as_str() {
                     "rv32imc" => InterpRiscv32Profile::Rv32Imc,
                     "rv32imac" => InterpRiscv32Profile::Rv32Imac,
+                    "rv32imafc" => InterpRiscv32Profile::Rv32Imafc,
                     other => return Err(format!("unknown RISC-V cpu_profile '{other}'")),
                 };
                 Box::new(InterpRiscv32::new(profile)?)
@@ -498,14 +495,18 @@ impl SocBuilder {
                 Box::new(UnicornArmM::new(profile)?)
             }
             #[cfg(feature = "unicorn")]
-            (CpuEngine::Unicorn, SocArchConfig::Riscv32) => {
-                let profile = match config.cpu_profile.as_str() {
-                    "rv32imc" => Riscv32Profile::Rv32Imc,
-                    "rv32imac" => Riscv32Profile::Rv32Imac,
-                    other => return Err(format!("unknown RISC-V cpu_profile '{other}'")),
-                };
-                Box::new(UnicornRiscv32::new(profile)?)
-            }
+            (CpuEngine::Unicorn, SocArchConfig::Riscv32) => match config.cpu_profile.as_str() {
+                "rv32imc" => Box::new(UnicornRiscv32::new(Riscv32Profile::Rv32Imc)?),
+                "rv32imac" => Box::new(UnicornRiscv32::new(Riscv32Profile::Rv32Imac)?),
+                "rv32imafc" => {
+                    tracing::info!(
+                        soc = %config.id,
+                        "Unicorn backend is deprecated and lacks RV32F support; using pure-Rust InterpRiscv32 (RV32IMAFC)"
+                    );
+                    Box::new(InterpRiscv32::new(InterpRiscv32Profile::Rv32Imafc)?)
+                }
+                other => return Err(format!("unknown RISC-V cpu_profile '{other}'")),
+            },
         };
 
         let mut machine = SimMachine::new(

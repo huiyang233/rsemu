@@ -1,4 +1,4 @@
-//! Compact RV32IMAC + RV32C instruction decoder for the pure-Rust interpreter.
+//! Compact RV32IMAFC + RV32C instruction decoder for the pure-Rust interpreter.
 
 use super::Riscv32Profile;
 use crate::fast_mem::FastMem;
@@ -72,6 +72,33 @@ pub(crate) enum OpKind {
     AmoMaxW,
     AmoMinuW,
     AmoMaxuW,
+    // RV32F (for R4 ops `imm = (rs3 << 3) | rm`; for other FP ops `imm = rm` or byte offset)
+    Flw,
+    Fsw,
+    FmaddS,
+    FmsubS,
+    FnmsubS,
+    FnmaddS,
+    FaddS,
+    FsubS,
+    FmulS,
+    FdivS,
+    FsqrtS,
+    FsgnjS,
+    FsgnjnS,
+    FsgnjxS,
+    FminS,
+    FmaxS,
+    FcvtWS,
+    FcvtWuS,
+    FcvtSW,
+    FcvtSWu,
+    FmvXW,
+    FmvWX,
+    FeqS,
+    FltS,
+    FleS,
+    FclassS,
     // Zicsr (`imm` holds 12-bit CSR address; `rs1` holds source reg or 5-bit `uimm`)
     Csrrw,
     Csrrs,
@@ -150,7 +177,7 @@ impl RvOp {
 pub(crate) fn fetch_and_decode(mem: &FastMem, pc: u32, profile: Riscv32Profile) -> Option<RvOp> {
     let hw = mem.fetch_u16(pc)?;
     if (hw & 0x3) != 0x3 {
-        Some(decode_compressed(hw))
+        Some(decode_compressed(hw, profile))
     } else {
         let word = if let Some(w) = mem.fast_load_u32(pc) {
             w
@@ -196,8 +223,8 @@ const fn cb_imm(h: u16) -> i32 {
     ((raw as i32) << 23) >> 23
 }
 
-/// Decodes a 16-bit RV32C compressed instruction.
-pub(crate) fn decode_compressed(h: u16) -> RvOp {
+/// Decodes a 16-bit RV32C / RV32FC compressed instruction.
+pub(crate) fn decode_compressed(h: u16, profile: Riscv32Profile) -> RvOp {
     let funct3 = (h >> 13) & 0x7;
     match h & 0x3 {
         // Quadrant 0
@@ -227,12 +254,38 @@ pub(crate) fn decode_compressed(h: u16) -> RvOp {
                     2,
                 )
             }
+            // C.FLW: flw rd', offset(rs1') (RV32FC)
+            3 if profile.has_f() => {
+                let uimm =
+                    (((h >> 10) & 0x7) << 3) | (((h >> 6) & 0x1) << 2) | (((h >> 5) & 0x1) << 6);
+                RvOp::new(
+                    OpKind::Flw,
+                    creg(h >> 2),
+                    creg(h >> 7),
+                    0,
+                    i32::from(uimm),
+                    2,
+                )
+            }
             // C.SW: sw rs2', offset(rs1')
             6 => {
                 let uimm =
                     (((h >> 10) & 0x7) << 3) | (((h >> 6) & 0x1) << 2) | (((h >> 5) & 0x1) << 6);
                 RvOp::new(
                     OpKind::Sw,
+                    0,
+                    creg(h >> 7),
+                    creg(h >> 2),
+                    i32::from(uimm),
+                    2,
+                )
+            }
+            // C.FSW: fsw rs2', offset(rs1') (RV32FC)
+            7 if profile.has_f() => {
+                let uimm =
+                    (((h >> 10) & 0x7) << 3) | (((h >> 6) & 0x1) << 2) | (((h >> 5) & 0x1) << 6);
+                RvOp::new(
+                    OpKind::Fsw,
                     0,
                     creg(h >> 7),
                     creg(h >> 2),
@@ -363,6 +416,13 @@ pub(crate) fn decode_compressed(h: u16) -> RvOp {
                     RvOp::new(OpKind::Lw, rd, 2, 0, i32::from(uimm), 2)
                 }
             }
+            // C.FLWSP: flw rd, offset(x2) (RV32FC; rd == 0 / f0 is valid)
+            3 if profile.has_f() => {
+                let rd = ((h >> 7) & 0x1F) as u8;
+                let uimm =
+                    (((h >> 12) & 0x1) << 5) | (((h >> 4) & 0x7) << 2) | (((h >> 2) & 0x3) << 6);
+                RvOp::new(OpKind::Flw, rd, 2, 0, i32::from(uimm), 2)
+            }
             // C.JR / C.MV / C.EBREAK / C.JALR / C.ADD
             4 => {
                 let b12 = (h & (1 << 12)) != 0;
@@ -404,6 +464,12 @@ pub(crate) fn decode_compressed(h: u16) -> RvOp {
                 let rs2 = ((h >> 2) & 0x1F) as u8;
                 let uimm = (((h >> 9) & 0xF) << 2) | (((h >> 7) & 0x3) << 6);
                 RvOp::new(OpKind::Sw, 0, 2, rs2, i32::from(uimm), 2)
+            }
+            // C.FSWSP: fsw rs2, offset(x2) (RV32FC)
+            7 if profile.has_f() => {
+                let rs2 = ((h >> 2) & 0x1F) as u8;
+                let uimm = (((h >> 9) & 0xF) << 2) | (((h >> 7) & 0x3) << 6);
+                RvOp::new(OpKind::Fsw, 0, 2, rs2, i32::from(uimm), 2)
             }
             _ => RvOp::illegal(u32::from(h), 2),
         },
@@ -528,7 +594,7 @@ pub(crate) fn decode_32(w: u32, profile: Riscv32Profile) -> RvOp {
             RvOp::new(op, rd, rs1, rs2, 0, 4)
         }
         // AMO (RV32A)
-        0x2F if funct3 == 0x2 && profile == Riscv32Profile::Rv32Imac => {
+        0x2F if funct3 == 0x2 && profile.has_a() => {
             let op = match (w >> 27) & 0x1F {
                 0x02 => OpKind::LrW,
                 0x03 => OpKind::ScW,
@@ -544,6 +610,66 @@ pub(crate) fn decode_32(w: u32, profile: Riscv32Profile) -> RvOp {
                 _ => return RvOp::illegal(w, 4),
             };
             RvOp::new(op, rd, rs1, rs2, 0, 4)
+        }
+        // LOAD-FP (FLW)
+        0x07 if funct3 == 0x2 && profile.has_f() => RvOp::new(OpKind::Flw, rd, rs1, 0, imm_i, 4),
+        // STORE-FP (FSW)
+        0x27 if funct3 == 0x2 && profile.has_f() => RvOp::new(OpKind::Fsw, 0, rs1, rs2, imm_s, 4),
+        // R4-type RV32F fused multiply-add (fmt == 00 for single-precision)
+        0x43 | 0x47 | 0x4B | 0x4F if (funct7 & 0x3) == 0 && profile.has_f() => {
+            let rs3 = (w >> 27) & 0x1F;
+            let op = match opcode {
+                0x43 => OpKind::FmaddS,
+                0x47 => OpKind::FmsubS,
+                0x4B => OpKind::FnmsubS,
+                _ => OpKind::FnmaddS,
+            };
+            RvOp::new(op, rd, rs1, rs2, ((rs3 << 3) | funct3) as i32, 4)
+        }
+        // OP-FP (RV32F, fmt == 00 for single-precision)
+        0x53 if (funct7 & 0x3) == 0 && profile.has_f() => {
+            let op = match funct7 {
+                0x00 => OpKind::FaddS,
+                0x04 => OpKind::FsubS,
+                0x08 => OpKind::FmulS,
+                0x0C => OpKind::FdivS,
+                0x2C if rs2 == 0 => OpKind::FsqrtS,
+                0x10 => match funct3 {
+                    0 => OpKind::FsgnjS,
+                    1 => OpKind::FsgnjnS,
+                    2 => OpKind::FsgnjxS,
+                    _ => return RvOp::illegal(w, 4),
+                },
+                0x14 => match funct3 {
+                    0 => OpKind::FminS,
+                    1 => OpKind::FmaxS,
+                    _ => return RvOp::illegal(w, 4),
+                },
+                0x50 => match funct3 {
+                    0 => OpKind::FleS,
+                    1 => OpKind::FltS,
+                    2 => OpKind::FeqS,
+                    _ => return RvOp::illegal(w, 4),
+                },
+                0x60 => match rs2 {
+                    0 => OpKind::FcvtWS,
+                    1 => OpKind::FcvtWuS,
+                    _ => return RvOp::illegal(w, 4),
+                },
+                0x68 => match rs2 {
+                    0 => OpKind::FcvtSW,
+                    1 => OpKind::FcvtSWu,
+                    _ => return RvOp::illegal(w, 4),
+                },
+                0x70 if rs2 == 0 => match funct3 {
+                    0 => OpKind::FmvXW,
+                    1 => OpKind::FclassS,
+                    _ => return RvOp::illegal(w, 4),
+                },
+                0x78 if rs2 == 0 && funct3 == 0 => OpKind::FmvWX,
+                _ => return RvOp::illegal(w, 4),
+            };
+            RvOp::new(op, rd, rs1, rs2, funct3 as i32, 4)
         }
         // MISC-MEM (FENCE / FENCE.I)
         0x0F => match funct3 {

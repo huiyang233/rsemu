@@ -2,7 +2,7 @@
   "id": "esp32p4",
   "name": "ESP32-P4",
   "arch": "riscv32",
-  "cpu_profile": "rv32imac",
+  "cpu_profile": "rv32imafc",
   "intc": "esp32_clic",
   "entry_addr": "0x4FF00000",
   "cpu_clock_domain": "cpu",
