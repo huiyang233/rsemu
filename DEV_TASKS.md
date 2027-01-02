@@ -68,6 +68,9 @@
 - `[x]` `SocBuilder`（解析 SoC JSON + SVD 动态装配单机 `SimMachine`）
 - `[x]` `TopologyBuilder`（直接引用未修改的 `configs/boards/*.json`，支持 `uart`、`gpio`、`rf`、`wifi_lan`、`wifi_air`）
 - `[x]` `fw_runner --topology <file.json>` 多板卡 CLI 运行与结构化统计/断言输出
+- `[ ]` **概念解耦：SoC → Board（纯硬件，不绑固件）→ Project（单节点/多节点统一，绑定固件与连线，支持节点 `power_on_delay_ms` 与独立复位）**
+- `[ ]` **Agent 友好 CLI 模式**（纯 JSON 结构化输出、非交互式条件断点/运行至串口或符号命中、SVD 寄存器位域结构化导出、GPIO/UART/RF 注入与状态快照，方便 AI Agent 自动化调试固件）
+- `[ ]` **IDE 调试集成（VS Code / CLion）**：多节点独立 GDB 端口（`:3333` / `:3334`...）、`--gdb-wait` / `--wait-all-gdb` 同步起跑、支持 GDB `load` 热烧录与 All-Stop/单节点暂停切换
 - `[ ]` `TopologyBuilder` 接入 `LinkConfig::Can`（待片上 CAN IP 建模完成后打通）
 
 ---
