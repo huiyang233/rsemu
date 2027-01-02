@@ -178,6 +178,9 @@ impl Sx1280State {
             tx_power_dbm: 12,
             sent_at_ps: self.medium.now_ps(),
             airtime_ps,
+            rssi_dbm: 0,
+            ack_requested: false,
+            is_ack: false,
         };
         self.medium.transmit(pkt);
         self.mode = ChipMode::Standby;

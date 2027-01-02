@@ -1,21 +1,25 @@
-//! Nordic nRF24L01+ 2.4 GHz GFSK SPI transceiver peripheral.
+//! Nordic nRF24L01+ 2.4 GHz GFSK SPI transceiver peripheral with Enhanced ShockBurst (ESB).
 //!
 //! Reference: *nRF24L01+ Single Chip 2.4GHz Transceiver Product Specification v1.0*.
 //!
 //! Connects to any MCU via [`SpiSlave`] + [`GpioListener`] (`CE` pin, optional `CSN` pin)
 //! and transmits/receives over a shared [`RfMedium`].
 //!
-//! Implemented registers:
-//! - `0x00 CONFIG`, `0x01 EN_AA`, `0x02 EN_RXADDR`, `0x03 SETUP_AW`, `0x04 SETUP_RETR`
-//! - `0x05 RF_CH`, `0x06 RF_SETUP`, `0x07 STATUS` (W1C RX_DR/TX_DS/MAX_RT, RO RX_P_NO/TX_FULL)
-//! - `0x08 OBSERVE_TX`, `0x09 RPD`
+//! Implemented registers & features:
+//! - `0x00 CONFIG`, `0x01 EN_AA` (Auto-ACK per pipe), `0x02 EN_RXADDR`, `0x03 SETUP_AW`
+//! - `0x04 SETUP_RETR` (ARD retransmit delay + ARC max retries)
+//! - `0x05 RF_CH` (writing resets `OBSERVE_TX.PLOS_CNT`), `0x06 RF_SETUP`
+//! - `0x07 STATUS` (W1C `RX_DR`/`TX_DS`/`MAX_RT`, RO `RX_P_NO`/`TX_FULL`)
+//! - `0x08 OBSERVE_TX` (`PLOS_CNT` bits 7:4, `ARC_CNT` bits 3:0), `0x09 RPD` (`rssi >= -64 dBm`)
 //! - `0x0A..=0x0F RX_ADDR_P0..P5`, `0x10 TX_ADDR`, `0x11..=0x16 RX_PW_P0..P5`
 //! - `0x17 FIFO_STATUS`, `0x1C DYNPD`, `0x1D FEATURE`
+//! - Enhanced ShockBurst: hardware Auto-ACK frames (`W_ACK_PAYLOAD` `0xA8..=0xAD` supported),
+//!   `ARD`/`ARC` automatic retransmission, `MAX_RT` assertion and `OBSERVE_TX` counters.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use rsemu_core::{GpioListener, SpiSlave, us_to_ps};
+use rsemu_core::{GpioListener, SimTimePs, SpiSlave, us_to_ps};
 
 use crate::PinMapping;
 use crate::rf::medium::{RfMedium, RfModulation, RfPacket};
@@ -44,6 +48,8 @@ const REG_FEATURE: u8 = 0x1D;
 const CMD_R_RX_PL_WID: u8 = 0x60;
 const CMD_R_RX_PAYLOAD: u8 = 0x61;
 const CMD_W_TX_PAYLOAD: u8 = 0xA0;
+const CMD_W_ACK_PAYLOAD_BASE: u8 = 0xA8;
+const CMD_W_ACK_PAYLOAD_END: u8 = 0xAD;
 const CMD_W_TX_PAYLOAD_NOACK: u8 = 0xB0;
 const CMD_FLUSH_TX: u8 = 0xE1;
 const CMD_FLUSH_RX: u8 = 0xE2;
@@ -74,9 +80,25 @@ enum SpiCmdState {
     ReadReg { reg: u8, byte_idx: usize },
     WriteReg { reg: u8, byte_idx: usize },
     ReadRxPayload { byte_idx: usize },
-    WriteTxPayload,
+    WriteTxPayload { no_ack: bool },
+    WriteAckPayload { pipe: u8 },
     ReadRxPlWid,
     Ignore,
+}
+
+#[derive(Debug, Clone)]
+struct TxFifoEntry {
+    payload: Vec<u8>,
+    no_ack: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingEsbTx {
+    freq_hz: u64,
+    sync_word: Vec<u8>,
+    payload: Vec<u8>,
+    retries_done: u8,
+    deadline_ps: SimTimePs,
 }
 
 struct Nrf24State {
@@ -89,7 +111,8 @@ struct Nrf24State {
     rf_ch: u8,
     rf_setup: u8,
     status_flags: u8, // Bits 6:4 (RX_DR, TX_DS, MAX_RT)
-    observe_tx: u8,
+    plos_cnt: u8,     // OBSERVE_TX[7:4], saturates at 15, cleared on RF_CH write
+    arc_cnt: u8,      // OBSERVE_TX[3:0], reset on each new packet
     rpd: u8,
     rx_addr_p0: [u8; 5],
     rx_addr_p1: [u8; 5],
@@ -99,9 +122,11 @@ struct Nrf24State {
     dynpd: u8,
     feature: u8,
 
-    // FIFOs
-    tx_fifo: VecDeque<Vec<u8>>,
+    // FIFOs & Enhanced ShockBurst state
+    tx_fifo: VecDeque<TxFifoEntry>,
     rx_fifo: VecDeque<(u8, Vec<u8>)>,
+    ack_payloads: [VecDeque<Vec<u8>>; 6],
+    pending_esb: Option<PendingEsbTx>,
     active_tx_buf: Vec<u8>,
     active_rx_buf: Vec<u8>,
 
@@ -124,11 +149,12 @@ impl Nrf24State {
             en_aa: 0x3F,      // All pipes auto-ack enabled
             en_rxaddr: 0x03,  // Pipes 0 and 1 enabled
             setup_aw: 0x03,   // 5-byte addresses
-            setup_retr: 0x03, // 250us, 3 retries
+            setup_retr: 0x03, // 250us ARD, 3 retries ARC
             rf_ch: 0x02,      // 2402 MHz
             rf_setup: 0x0E,   // 2 Mbps, 0 dBm
             status_flags: 0,
-            observe_tx: 0,
+            plos_cnt: 0,
+            arc_cnt: 0,
             rpd: 0,
             rx_addr_p0: [0xE7; 5],
             rx_addr_p1: [0xC2; 5],
@@ -139,6 +165,8 @@ impl Nrf24State {
             feature: 0,
             tx_fifo: VecDeque::new(),
             rx_fifo: VecDeque::new(),
+            ack_payloads: Default::default(),
+            pending_esb: None,
             active_tx_buf: Vec::new(),
             active_rx_buf: Vec::new(),
             ce_high: false,
@@ -170,6 +198,28 @@ impl Nrf24State {
 
     fn freq_hz(&self) -> u64 {
         (2400u64 + u64::from(self.rf_ch & 0x7F)) * 1_000_000
+    }
+
+    fn tx_power_dbm(&self) -> i8 {
+        match (self.rf_setup >> 1) & 0x03 {
+            0 => -18,
+            1 => -12,
+            2 => -6,
+            _ => 0,
+        }
+    }
+
+    fn ard_ps(&self) -> SimTimePs {
+        let ard = u64::from((self.setup_retr >> 4) & 0x0F);
+        us_to_ps((ard + 1) * 250)
+    }
+
+    fn arc_max(&self) -> u8 {
+        self.setup_retr & 0x0F
+    }
+
+    fn observe_tx_byte(&self) -> u8 {
+        ((self.plos_cnt & 0x0F) << 4) | (self.arc_cnt & 0x0F)
     }
 
     fn is_powered_up(&self) -> bool {
@@ -254,31 +304,130 @@ impl Nrf24State {
         if !self.is_powered_up() || self.is_prx() || !self.ce_high {
             return;
         }
-        while let Some(payload) = self.tx_fifo.pop_front() {
+        // Per datasheet §7.5: PTX cannot transmit while MAX_RT is asserted or waiting for ACK.
+        if (self.status_flags & STATUS_MAX_RT) != 0 || self.pending_esb.is_some() {
+            return;
+        }
+        while let Some(front) = self.tx_fifo.front().cloned() {
             let w = self.addr_width();
             let sync_word = self.tx_addr[..w].to_vec();
-            let airtime_ps = self.estimate_airtime_ps(payload.len());
+            let freq_hz = self.freq_hz();
+            let airtime_ps = self.estimate_airtime_ps(front.payload.len());
+            let now_ps = self.medium.now_ps();
+            let expect_ack = !front.no_ack && (self.en_aa & 0x01) != 0;
+
+            self.arc_cnt = 0;
             let pkt = RfPacket {
                 sender_id: self.endpoint_id,
-                freq_hz: self.freq_hz(),
+                freq_hz,
                 modulation: RfModulation::Gfsk,
-                sync_word,
-                payload,
-                tx_power_dbm: 0,
-                sent_at_ps: self.medium.now_ps(),
+                sync_word: sync_word.clone(),
+                payload: front.payload.clone(),
+                tx_power_dbm: self.tx_power_dbm(),
+                sent_at_ps: now_ps,
                 airtime_ps,
+                rssi_dbm: 0,
+                ack_requested: expect_ack,
+                is_ack: false,
             };
             self.medium.transmit(pkt);
-            self.status_flags |= STATUS_TX_DS;
+
+            if expect_ack {
+                let deadline_ps = now_ps
+                    .saturating_add(airtime_ps)
+                    .saturating_add(self.ard_ps());
+                self.pending_esb = Some(PendingEsbTx {
+                    freq_hz,
+                    sync_word,
+                    payload: front.payload,
+                    retries_done: 0,
+                    deadline_ps,
+                });
+                // Wait for ACK or retransmit timeout before sending next FIFO entry.
+                break;
+            } else {
+                let _ = self.tx_fifo.pop_front();
+                self.status_flags |= STATUS_TX_DS;
+                self.update_irq();
+            }
+        }
+    }
+
+    fn on_tick(&mut self, now_ps: SimTimePs) {
+        let Some(pending) = self.pending_esb.clone() else {
+            return;
+        };
+        if now_ps < pending.deadline_ps {
+            return;
+        }
+        let arc_max = self.arc_max();
+        if pending.retries_done < arc_max {
+            let next_retry = pending.retries_done + 1;
+            self.arc_cnt = next_retry & 0x0F;
+            let airtime_ps = self.estimate_airtime_ps(pending.payload.len());
+            let pkt = RfPacket {
+                sender_id: self.endpoint_id,
+                freq_hz: pending.freq_hz,
+                modulation: RfModulation::Gfsk,
+                sync_word: pending.sync_word.clone(),
+                payload: pending.payload.clone(),
+                tx_power_dbm: self.tx_power_dbm(),
+                sent_at_ps: now_ps,
+                airtime_ps,
+                rssi_dbm: 0,
+                ack_requested: true,
+                is_ack: false,
+            };
+            self.medium.transmit(pkt);
+            self.pending_esb = Some(PendingEsbTx {
+                retries_done: next_retry,
+                deadline_ps: now_ps
+                    .saturating_add(airtime_ps)
+                    .saturating_add(self.ard_ps()),
+                ..pending
+            });
+        } else {
+            // Maximum retries exceeded -> assert MAX_RT, increment PLOS_CNT (saturate at 15),
+            // and keep the unacknowledged payload in TX FIFO per datasheet §7.5.2.
+            self.plos_cnt = self.plos_cnt.saturating_add(1).min(15);
+            self.pending_esb = None;
+            self.status_flags |= STATUS_MAX_RT;
             self.update_irq();
         }
     }
 
     fn on_rf_receive(&mut self, pkt: &RfPacket) {
-        if !self.is_powered_up() || !self.is_prx() || !self.ce_high {
+        if !self.is_powered_up() || pkt.modulation != RfModulation::Gfsk {
             return;
         }
-        if pkt.modulation != RfModulation::Gfsk || pkt.freq_hz != self.freq_hz() {
+        if pkt.freq_hz != self.freq_hz() {
+            return;
+        }
+
+        // PTX handling an incoming Enhanced ShockBurst ACK frame.
+        if pkt.is_ack {
+            if !self.is_prx()
+                && let Some(pending) = &self.pending_esb
+                && pending.freq_hz == pkt.freq_hz
+                && pending.sync_word == pkt.sync_word
+            {
+                self.pending_esb = None;
+                let _ = self.tx_fifo.pop_front();
+                self.status_flags |= STATUS_TX_DS;
+                if !pkt.payload.is_empty() && self.rx_fifo.len() < MAX_FIFO_DEPTH {
+                    let mut ack_data = pkt.payload.clone();
+                    ack_data.truncate(MAX_PAYLOAD_LEN);
+                    self.rx_fifo.push_back((0, ack_data));
+                    self.status_flags |= STATUS_RX_DR;
+                }
+                self.update_irq();
+                self.flush_tx_over_air();
+            }
+            return;
+        }
+
+        // PRX handling an incoming data packet.
+        if !self.is_prx() || !self.ce_high {
             return;
         }
         if self.rx_fifo.len() >= MAX_FIFO_DEPTH {
@@ -294,8 +443,6 @@ impl Nrf24State {
                 if data.len() > MAX_PAYLOAD_LEN {
                     data.truncate(MAX_PAYLOAD_LEN);
                 }
-                // If static payload width is configured and dynamic payload is disabled on this pipe,
-                // pad/truncate to RX_PW_Px as hardware does.
                 let dyn_enabled = (self.feature & 0x04) != 0 && (self.dynpd & (1 << pipe)) != 0;
                 if !dyn_enabled {
                     let pw = (self.rx_pw[pipe] & 0x3F) as usize;
@@ -304,9 +451,34 @@ impl Nrf24State {
                     }
                 }
                 self.rx_fifo.push_back((pipe as u8, data));
-                self.rpd = 1;
+                // Datasheet §6.4: RPD triggers when received power >= -64 dBm.
+                self.rpd = u8::from(pkt.rssi_dbm >= -64);
                 self.status_flags |= STATUS_RX_DR;
                 self.update_irq();
+
+                // Enhanced ShockBurst Auto-ACK: send hardware ACK back to PTX if EN_AA[pipe] = 1.
+                if pkt.ack_requested && (self.en_aa & (1 << pipe)) != 0 {
+                    let ack_payload = if (self.feature & 0x02) != 0 {
+                        self.ack_payloads[pipe].pop_front().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let ack_airtime = us_to_ps(130 + (ack_payload.len() as u64) * 4);
+                    let ack_pkt = RfPacket {
+                        sender_id: self.endpoint_id,
+                        freq_hz: self.freq_hz(),
+                        modulation: RfModulation::Gfsk,
+                        sync_word: pkt.sync_word.clone(),
+                        payload: ack_payload,
+                        tx_power_dbm: self.tx_power_dbm(),
+                        sent_at_ps: self.medium.now_ps(),
+                        airtime_ps: ack_airtime,
+                        rssi_dbm: 0,
+                        ack_requested: false,
+                        is_ack: true,
+                    };
+                    self.medium.transmit(ack_pkt);
+                }
                 break;
             }
         }
@@ -322,7 +494,7 @@ impl Nrf24State {
             REG_RF_CH => self.rf_ch,
             REG_RF_SETUP => self.rf_setup,
             REG_STATUS => self.status_byte(),
-            REG_OBSERVE_TX => self.observe_tx,
+            REG_OBSERVE_TX => self.observe_tx_byte(),
             REG_RPD => self.rpd,
             REG_RX_ADDR_P0 => self.rx_addr_p0.get(byte_idx).copied().unwrap_or(0),
             REG_RX_ADDR_P1 => self.rx_addr_p1.get(byte_idx).copied().unwrap_or(0),
@@ -349,12 +521,17 @@ impl Nrf24State {
             REG_EN_RXADDR => self.en_rxaddr = val & 0x3F,
             REG_SETUP_AW => self.setup_aw = val & 0x03,
             REG_SETUP_RETR => self.setup_retr = val,
-            REG_RF_CH => self.rf_ch = val & 0x7F,
+            REG_RF_CH => {
+                self.rf_ch = val & 0x7F;
+                // Datasheet §9.1: writing RF_CH resets PLOS_CNT.
+                self.plos_cnt = 0;
+            }
             REG_RF_SETUP => self.rf_setup = val,
             REG_STATUS => {
                 // W1C for bits 6:4 (RX_DR, TX_DS, MAX_RT).
                 self.status_flags &= !(val & 0x70);
                 self.update_irq();
+                self.flush_tx_over_air();
             }
             REG_RX_ADDR_P0 => {
                 if let Some(slot) = self.rx_addr_p0.get_mut(byte_idx) {
@@ -384,12 +561,22 @@ impl Nrf24State {
     }
 
     fn finish_spi_transaction(&mut self) {
-        if self.cmd_state == SpiCmdState::WriteTxPayload && !self.active_tx_buf.is_empty() {
-            let payload = std::mem::take(&mut self.active_tx_buf);
-            if self.tx_fifo.len() < MAX_FIFO_DEPTH {
-                self.tx_fifo.push_back(payload);
+        match self.cmd_state {
+            SpiCmdState::WriteTxPayload { no_ack } if !self.active_tx_buf.is_empty() => {
+                let payload = std::mem::take(&mut self.active_tx_buf);
+                if self.tx_fifo.len() < MAX_FIFO_DEPTH {
+                    self.tx_fifo.push_back(TxFifoEntry { payload, no_ack });
+                }
+                self.flush_tx_over_air();
             }
-            self.flush_tx_over_air();
+            SpiCmdState::WriteAckPayload { pipe } if !self.active_tx_buf.is_empty() => {
+                let payload = std::mem::take(&mut self.active_tx_buf);
+                let p = usize::from(pipe);
+                if p < 6 && self.ack_payloads[p].len() < MAX_FIFO_DEPTH {
+                    self.ack_payloads[p].push_back(payload);
+                }
+            }
+            _ => {}
         }
         self.active_tx_buf.clear();
         self.active_rx_buf.clear();
@@ -424,12 +611,23 @@ impl Nrf24State {
                             .unwrap_or_default();
                         self.cmd_state = SpiCmdState::ReadRxPayload { byte_idx: 0 };
                     }
-                    CMD_W_TX_PAYLOAD | CMD_W_TX_PAYLOAD_NOACK => {
+                    CMD_W_TX_PAYLOAD => {
                         self.active_tx_buf.clear();
-                        self.cmd_state = SpiCmdState::WriteTxPayload;
+                        self.cmd_state = SpiCmdState::WriteTxPayload { no_ack: false };
+                    }
+                    CMD_W_TX_PAYLOAD_NOACK => {
+                        self.active_tx_buf.clear();
+                        self.cmd_state = SpiCmdState::WriteTxPayload { no_ack: true };
+                    }
+                    CMD_W_ACK_PAYLOAD_BASE..=CMD_W_ACK_PAYLOAD_END => {
+                        self.active_tx_buf.clear();
+                        self.cmd_state = SpiCmdState::WriteAckPayload {
+                            pipe: mosi - CMD_W_ACK_PAYLOAD_BASE,
+                        };
                     }
                     CMD_FLUSH_TX => {
                         self.tx_fifo.clear();
+                        self.pending_esb = None;
                         self.cmd_state = SpiCmdState::Ignore;
                     }
                     CMD_FLUSH_RX => {
@@ -475,7 +673,7 @@ impl Nrf24State {
                 };
                 out
             }
-            SpiCmdState::WriteTxPayload => {
+            SpiCmdState::WriteTxPayload { .. } | SpiCmdState::WriteAckPayload { .. } => {
                 if self.active_tx_buf.len() < MAX_PAYLOAD_LEN {
                     self.active_tx_buf.push(mosi);
                 }
@@ -514,9 +712,24 @@ impl Nrf24Handle {
         }
     }
 
+    /// Returns the registered `RfMedium` endpoint id (for setting 3D position on `RfMedium`).
+    pub fn endpoint_id(&self) -> usize {
+        self.state.lock().map(|s| s.endpoint_id).unwrap_or(0)
+    }
+
     /// Returns the current `STATUS` register value.
     pub fn status(&self) -> u8 {
         self.state.lock().map(|s| s.status_byte()).unwrap_or(0)
+    }
+
+    /// Returns the current `OBSERVE_TX` register value (`PLOS_CNT[7:4] | ARC_CNT[3:0]`).
+    pub fn observe_tx(&self) -> u8 {
+        self.state.lock().map(|s| s.observe_tx_byte()).unwrap_or(0)
+    }
+
+    /// Returns the current `RPD` (Received Power Detector) register value (`0` or `1`).
+    pub fn rpd(&self) -> u8 {
+        self.state.lock().map(|s| s.rpd).unwrap_or(0)
     }
 
     /// Returns the current number of queued RX packets.
@@ -545,6 +758,12 @@ impl Nrf24l01 {
         let endpoint_id = medium.register_endpoint(move |pkt| {
             if let Ok(mut s) = rx_state.lock() {
                 s.on_rf_receive(pkt);
+            }
+        });
+        let tick_state = state.clone();
+        medium.set_endpoint_tick(endpoint_id, move |now_ps| {
+            if let Ok(mut s) = tick_state.lock() {
+                s.on_tick(now_ps);
             }
         });
         if let Ok(mut s) = state.lock() {

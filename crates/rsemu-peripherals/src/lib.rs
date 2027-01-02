@@ -30,9 +30,9 @@ pub use links::{
     UartCrossLink, UartLinkConfig, UartLinkEndpoint, UartLinkStats, VirtualCanBus,
 };
 pub use rf::{
-    Nrf24Config, Nrf24Handle, Nrf24l01, RfMedium, RfMediumConfig, RfMediumStats, RfModulation,
-    RfPacket, Sx1262, Sx1262Config, Sx1262Handle, Sx1280, Sx1280Config, Sx1280Handle,
-    TransparentRadio, TransparentRadioConfig,
+    Nrf24Config, Nrf24Handle, Nrf24l01, RfCaptureOutcome, RfCaptureRecord, RfMedium,
+    RfMediumConfig, RfMediumStats, RfModulation, RfPacket, RfPosition, Sx1262, Sx1262Config,
+    Sx1262Handle, Sx1280, Sx1280Config, Sx1280Handle, TransparentRadio, TransparentRadioConfig,
 };
 pub use shared::SharedDevice;
 pub use spi::{LoopbackSpi, LoopbackSpiHandle, SpiBusMux, SpiFlash};

@@ -100,6 +100,9 @@ impl UartDevice for TransparentRadio {
                 tx_power_dbm: 20,
                 sent_at_ps: s.medium.now_ps(),
                 airtime_ps: s.byte_airtime_ps(),
+                rssi_dbm: 0,
+                ack_requested: false,
+                is_ack: false,
             }
         };
         if let Ok(s) = self.state.lock() {

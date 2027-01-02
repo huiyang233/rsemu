@@ -10,7 +10,10 @@ pub mod sx126x;
 pub mod sx1280;
 pub mod transparent;
 
-pub use medium::{RfMedium, RfMediumConfig, RfMediumStats, RfModulation, RfPacket};
+pub use medium::{
+    RfCaptureOutcome, RfCaptureRecord, RfMedium, RfMediumConfig, RfMediumStats, RfModulation,
+    RfPacket, RfPosition,
+};
 pub use nrf24l01::{Nrf24Config, Nrf24Handle, Nrf24l01};
 pub use sx126x::{Sx1262, Sx1262Config, Sx1262Handle};
 pub use sx1280::{Sx1280, Sx1280Config, Sx1280Handle};
