@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![feature(asm_experimental_arch)]
 
 use core::fmt::Write;
 use core::ptr::addr_of_mut;

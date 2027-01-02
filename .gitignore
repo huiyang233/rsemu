@@ -28,7 +28,6 @@ target/
 docs/
 
 # Claude Code
-CLAUDE.md
 .claude/
 
 # Node.js
@@ -42,6 +41,9 @@ yarn-error.log*
 firmware-tests/*/build/
 !firmware-tests/esp32s3/build/
 !firmware-tests/esp32s3/build/esp32s3_demo.bin
+# Prebuilt stripped firmware binaries for zero-toolchain verification
+!firmware-tests/prebuilt/
+!firmware-tests/prebuilt/**
 
 # Optional on-demand SVD downloads (use tools/fetch_svds.py).
 # Only the 5 representative core SVDs are tracked in Git.

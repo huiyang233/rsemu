@@ -48,8 +48,8 @@ Layer 2: 中断与时钟子系统 (rsemu-core 内定义 Trait，各架构/厂商
          ClockTree (动态 PLL / 分频 / 多时钟域换算)
 
 Layer 1: 可插拔 CPU 执行后端
-         ├── rsemu-cpu-interp:  纯 Rust、零 unsafe、原生支持 WASM 的 ARM Cortex-M 与 RV32IMAC 解释器
-         └── rsemu-cpu-unicorn: 可选的 Unicorn/QEMU TCG 后端（仅原生平台启用）
+         ├── rsemu-cpu-interp:  [唯一优先主后端] 纯 Rust、零 unsafe、原生支持 WASM 的 ARM Cortex-M / RV32IMAC / Xtensa 解释器
+         └── rsemu-cpu-unicorn: [已弃用/计划移除，不再维护] 历史遗留 Unicorn/QEMU TCG 后端
          ▲ 全部实现统一的 `CpuBackend` trait
 ```
 
@@ -57,8 +57,8 @@ Layer 1: 可插拔 CPU 执行后端
 | Crate | 职责 | 严禁出现的内容 |
 | --- | --- | --- |
 | `rsemu-core` | 零 C 依赖、原生 WASM 的微内核：时间引擎、事件调度、`AddressSpace`、核心 Trait（`CpuBackend`、`MmioPeripheral`、`InterruptController`、`ClockTree`、`SpiSlave` 等） | **任何厂商名、芯片型号、固定 MMIO 物理地址（如 `0x40023800`）、硬编码地址分段（如 `< 0x4000_0000`）、C/Unicorn 依赖** |
-| `rsemu-cpu-interp` | 纯 Rust、零 `unsafe`、WASM 兼容的 ARM Cortex-M 与 RV32IMAC 解释器 | 任何片上外设寄存器逻辑、厂商特定时钟/复位 hack |
-| `rsemu-cpu-unicorn` | 可选的 Unicorn ARM Cortex-M / RISC-V 后端（仅原生平台） | 任何片上外设寄存器逻辑、厂商特定时钟/复位 hack |
+| `rsemu-cpu-interp` | **[唯一优先主后端]** 纯 Rust、零 `unsafe`、WASM 兼容的 ARM Cortex-M / RV32IMAC / Xtensa 解释器 | 任何片上外设寄存器逻辑、厂商特定时钟/复位 hack |
+| `rsemu-cpu-unicorn` | **[已弃用/计划移除，不再维护]** 历史遗留 Unicorn ARM Cortex-M / RISC-V 后端 | 不再新增功能或做一致性对拍 |
 | `rsemu-ip-stm32` | STM32 通用 IP 模块（按 IP 版本命名，不按单颗芯片复制粘贴） | 板级外设渲染逻辑、GUI/CLI 依赖、硬编码单一芯片实例地址 |
 | `rsemu-ip-esp32` | ESP32 RISC-V 通用 IP 模块 | 同上 |
 | `rsemu-svd` | CMSIS SVD 解析器（含寄存器、字段、中断号） | 外设行为模拟、特定芯片补丁逻辑 |
@@ -83,7 +83,8 @@ Layer 1: 可插拔 CPU 执行后端
 4. **DMA 批量传输与 `WFI` 休眠快进**：
    - DMA 传输应一次批量搬运数据，仅在半传输（HT）和传输完成（TC）时刻调度事件。
    - CPU 执行 `WFI` 进入休眠时，直接将虚拟时间快进到下一挂起事件点，禁止空转指令。
-5. **Unicorn 计周期策略**：
+5. **Unicorn 计周期策略（已弃用，历史记录）**：
+   - `rsemu-cpu-unicorn` 已标记弃用并计划移除，不再维护，默认统一以 `rsemu-cpu-interp` 为优先主后端。以下约束仅作存量代码参考：
    - 默认路径使用基本块级计数（`HOOK_BLOCK`）统计执行指令数。
    - **严禁**在默认运行路径挂载每指令 `HOOK_CODE`（仅允许在显式开启的诊断/单步追踪模式下使用）。
    - 固件写入影响中断、时钟或关键定时器的 MMIO 寄存器时，应及时中止当前批次并刷新调度预算。
@@ -142,14 +143,33 @@ Layer 1: 可插拔 CPU 执行后端
 
 ## 5. 固件验证与子代理分工规范
 
-### 5.1 固件资产管理
-- 所有用于验证的固件源码、链接脚本（`linker.ld`）、构建脚本/Makefile 和 README 必须入库（统一存放于 `firmware-tests/` 下按芯片与功能组织），确保可复现编译。
-- 本机已安装工具链：
-  - ARM C/ASM：`arm-none-eabi-gcc`
-  - Rust 裸机目标：`thumbv7em-none-eabihf`、`riscv32imac-unknown-none-elf`
-  - （如需其他目标或工具链，先记录在 README 中。）
+### 5.1 固件资产管理（源码 + 预编译成品 + 统一清单）
+- `firmware-tests/` 采用**源码、预编译成品、清单与文档一体化**布局，确保未安装交叉编译链的机器也能直接验证模拟器：
+  - `firmware-tests/manifest.json`：机器可读总清单，登记全部用例的 `id`、`soc`、`prebuilt`、`source_dir`、`build_output`、`sha256`、`args`、`expect` 与 `status`/`issue`。
+  - `firmware-tests/prebuilt/<soc>/*.elf`：经 `--strip-debug` 精简后的最终可运行 ELF（仅保留程序段与符号表，**严禁**使用 `--strip-all` 以免破坏加载器依赖的节头）。
+  - `firmware-tests/run_tests.py`：唯一跨平台统一测试入口脚本（纯 Python 3 标准库，支持 Windows / macOS / Linux；支持 `--suite`、`--filter`、`--backend`、`--verify-hash`、`--include-blocked`、`--build-runner`、`--rebuild`、`--sync-prebuilt`）。
+  - `firmware-tests/doc/`：`TEST_TASKS.md` 仅维护 **SoC 级别的功能/外设覆盖清单**（`[x]`/`[ ]`）；缺陷与失败现场统一在 GitHub Issues 跟踪，不再保留静态测试报告 Markdown。
+- **零环境验证命令（Windows / macOS / Linux）**：
+  ```bash
+  # Windows 若无 python3 可用 python
+  python3 firmware-tests/run_tests.py --suite all --verify-hash
+  ```
+- **修改测试固件后的强制同步**：任何对 `firmware-tests/` 下测试源码的改动，必须同步执行 `python3 firmware-tests/run_tests.py --rebuild`（或 `--sync-prebuilt`）刷新 `prebuilt/` 与 `manifest.json` 中的 `sha256`，并同步更新 `firmware-tests/doc/TEST_TASKS.md`。
+- 参考工具链（各平台按 `PATH` 自动发现，Windows/macOS/Linux 亦支持常见默认目录）：
+  - ARM C/ASM：`arm-none-eabi-gcc` / `arm-none-eabi-strip`、`cmake` + `ninja` + STM32Cube 源码包
+  - Rust 裸机目标：`thumbv7m-none-eabi`、`thumbv7em-none-eabihf`、`riscv32imc-unknown-none-elf`、`riscv32imac-unknown-none-elf`、`cargo +esp`（`xtensa-esp32s3-none-elf`）
+  - ESP-IDF：`v5.4.5`（通过 `IDF_PATH` / `IDF_TOOLS_PATH` 指定；Windows 调 `export.bat`，macOS/Linux 调 `export.sh`）
 
-### 5.2 单芯片功能点验收矩阵
+### 5.2 测试固件编写规范（官方 API 优先，裸寄存器须溯源）
+1. **官方 SDK / 成熟 HAL 优先**：编写新测试固件时，优先采用官方 SDK 或成熟生态 HAL（STM32Cube HAL + FreeRTOS、ESP-IDF、`esp-hal`、`stm32*xx-hal`、`embassy-*`），**严禁**为了迁就模拟器而手搓魔改或专供仿真器的寄存器序列。
+2. **最小化手写 `asm!` 与裸寄存器操作**：除非官方 API 无法覆盖目标底层原语（例如验证特定硬件 FPU 指令、自定义 `SVC`/`PendSV` 异常帧或双核核间启动流程），否则禁止手写汇编或直接读写绝对地址。确需使用 `core::arch::asm!` / 内联汇编时，必须完整声明所有被修改寄存器的 clobber / `out(...)` 约束。
+3. **裸寄存器强制手册溯源**：凡是直接操作寄存器地址或汇编指令之处，必须在紧邻注释中写明**官方文档名称、章节号与寄存器名/偏移**，例如：
+   - `// RM0090 §30.6.4 USART_CR1 (0x0C)`
+   - `// ARMv7-M ARM §B3.2.20 CPACR (0xE000_ED88)`
+   - `// ESP32-S3 TRM §19.5`
+   以便后续排查时能迅速判定问题是测试固件错误还是模拟器建模偏差。
+
+### 5.3 单芯片功能点验收矩阵
 每款被声明支持的芯片，必须由真实编译出的固件逐项验证：
 1. **启动与内存**：向量表/复位入口、Flash/SRAM/CCM/IRAM/DRAM 读写与别名映射。
 2. **时钟与虚拟时间精度**：RCC/PLL/分频配置、虚拟毫秒与定时器周期误差校验。
@@ -162,7 +182,7 @@ Layer 1: 可插拔 CPU 执行后端
 9. **ADC**：单次/连续采样与外部模拟量注入。
 10. **ESP32 专项**：RISC-V 中断矩阵（Interrupt Matrix）、`SYSTIMER` / `TIMG`、看门狗（WDT）处理、Flash 映射基础行为。
 
-### 5.3 职责隔离铁律
+### 5.4 职责隔离铁律
 - **开发 Agent**：负责架构实现、IP 建模、单元测试与代码提交。
 - **验证子代理**：独立编写测试固件、执行验证脚本、核对硬件行为与预期。
 - **严禁验证子代理为了“让测试通过”而私自修改模拟器核心代码、篡改断言或放宽硬件语义校验。** 发现不符必须记录证据并按第 6 节在 GitHub 提 Issue。
@@ -180,7 +200,7 @@ Layer 1: 可插拔 CPU 执行后端
   - `docs: ...`
 - 提交要求：
   - 粒度原子化，一次提交只做一件事。
-  - **严禁**提交 `.DS_Store`、临时 dump 文件或未说明的二进制垃圾。
+  - **严禁**提交 `.DS_Store`、临时 dump 文件或未说明的二进制垃圾。在 `firmware-tests/manifest.json` 登记的 `firmware-tests/prebuilt/` 精简成品 ELF 为受控追踪资产，允许入库；`target/`、`firmware-tests/*/build/` 与未登记二进制仍严禁提交。
   - **严禁**覆盖或混入工作区中与当前任务无关的他人改动。
   - **严禁** `git push --force` 或重写共享分支历史。
 
