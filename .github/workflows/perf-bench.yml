@@ -1,0 +1,204 @@
+name: Performance Benchmarks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/rsemu-core/**"
+      - "crates/rsemu-cpu-interp/**"
+      - "crates/rsemu-ip-*/**"
+      - "crates/rsemu-net/**"
+      - "crates/rsemu-soc/**"
+      - "crates/rsemu-peripherals/**"
+      - "configs/**"
+      - "firmware-tests/prebuilt/**"
+      - "benchmarks/**"
+      - "tools/bench_report.py"
+      - ".github/workflows/perf-bench.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/rsemu-core/**"
+      - "crates/rsemu-cpu-interp/**"
+      - "crates/rsemu-ip-*/**"
+      - "crates/rsemu-net/**"
+      - "crates/rsemu-soc/**"
+      - "crates/rsemu-peripherals/**"
+      - "configs/**"
+      - "firmware-tests/prebuilt/**"
+      - "benchmarks/**"
+      - "tools/bench_report.py"
+      - ".github/workflows/perf-bench.yml"
+  workflow_dispatch:
+    inputs:
+      verify_repeatability:
+        description: "Run Gungraun 3 consecutive times to verify < 0.5% Ir variance"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: perf-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf-bench:
+    name: Deterministic + Valgrind Callgrind Benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify wasm32-unknown-unknown build (rsemu-soc)
+        run: cargo check --target wasm32-unknown-unknown -p rsemu-soc --no-default-features
+
+      - name: Setup Valgrind & gungraun-runner
+        uses: gungraun/setup-gungraun@v1
+
+      - name: Step A — Layer 2/3 deterministic benchmark gate
+        run: |
+          cargo run --release -p rsemu-soc --example perf_bench -- \
+            --runs 1 \
+            --json perf_head.json \
+            --compare benchmarks/baseline_deterministic.json \
+            --check-gate benchmarks/baseline_deterministic.json
+
+      - name: Restore Gungraun baseline cache from main
+        id: gungraun-cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: target/gungraun
+          key: gungraun-baseline-main-${{ github.event.pull_request.base.sha }}
+          restore-keys: |
+            gungraun-baseline-main-
+
+      - name: Step B — Run Gungraun on main (save baseline)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (inputs.verify_repeatability != true)
+        run: |
+          cargo bench -p rsemu-soc --bench ci_instr_bench -- \
+            --save-baseline=main \
+            --save-summary=json
+
+      - name: Save Gungraun baseline cache for main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (inputs.verify_repeatability != true)
+        uses: actions/cache/save@v4
+        with:
+          path: target/gungraun
+          key: gungraun-baseline-main-${{ github.sha }}
+
+      - name: Step B — Run Gungraun on PR (baseline compare or 3x repeatability)
+        id: pr-bench
+        if: github.event_name == 'pull_request' || inputs.verify_repeatability == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_HAS_BENCH=false
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if git cat-file -e "origin/${{ github.base_ref }}:crates/rsemu-soc/benches/ci_instr_bench.rs" 2>/dev/null; then
+              BASE_HAS_BENCH=true
+            fi
+          fi
+
+          if [ "${{ inputs.verify_repeatability }}" = "true" ] || [ "$BASE_HAS_BENCH" = "false" ]; then
+            echo "mode=repeatability" >> "$GITHUB_OUTPUT"
+            rm -rf target/gungraun .perf-reps
+            mkdir -p .perf-reps
+            for i in 1 2 3; do
+              echo "=== Gungraun Repeatability Run ${i}/3 ==="
+              rm -rf target/gungraun
+              cargo bench -p rsemu-soc --bench ci_instr_bench -- --save-summary=json
+              mkdir -p ".perf-reps/rep${i}"
+              cp -r target/gungraun/. ".perf-reps/rep${i}/"
+            done
+          else
+            echo "mode=compare" >> "$GITHUB_OUTPUT"
+            BASELINE_NAME="main"
+            if [ "${{ steps.gungraun-cache.outputs.cache-hit }}" != "true" ] && [ ! -d "target/gungraun" ]; then
+              echo "No cached main baseline found; generating 'base' baseline in temporary worktree..."
+              BASELINE_NAME="base"
+              git worktree add --detach .perf-base "origin/${{ github.base_ref }}"
+              (
+                cd .perf-base
+                cargo bench -p rsemu-soc --bench ci_instr_bench -- --save-baseline=base --save-summary=json
+              )
+              mkdir -p target/gungraun
+              cp -r .perf-base/target/gungraun/. target/gungraun/
+              git worktree remove --force .perf-base
+            fi
+            cargo bench -p rsemu-soc --bench ci_instr_bench -- \
+              --load-baseline="${BASELINE_NAME}" \
+              --save-summary=json
+          fi
+
+      - name: Step C — Generate Markdown report and step summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ -d ".perf-reps/rep1" ] && [ -d ".perf-reps/rep2" ] && [ -d ".perf-reps/rep3" ]; then
+            EXTRA_ARGS+=(--repeatability-dirs .perf-reps/rep1 .perf-reps/rep2 .perf-reps/rep3)
+          fi
+          python3 tools/bench_report.py \
+            --perf-current perf_head.json \
+            --perf-baseline benchmarks/baseline_deterministic.json \
+            --gungraun-dir target/gungraun \
+            --markdown-out perf_report.md \
+            "${EXTRA_ARGS[@]}"
+          cat perf_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-bench-results
+          path: |
+            perf_head.json
+            perf_report.md
+            target/gungraun/**/summary.json
+            .perf-reps/**/summary.json
+
+      - name: Post or update sticky PR comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('perf_report.md')) return;
+            const body = fs.readFileSync('perf_report.md', 'utf8');
+            const marker = '<!-- rsemu-perf-bench -->';
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
