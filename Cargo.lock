@@ -409,6 +409,7 @@ version = "0.1.0"
 dependencies = [
  "rsemu-core",
  "serde",
+ "serde_json",
  "tracing",
 ]
 
