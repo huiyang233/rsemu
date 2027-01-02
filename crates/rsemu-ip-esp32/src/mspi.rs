@@ -20,6 +20,7 @@ use crate::{extract_read, merge_write};
 
 const REG_CMD: u64 = 0x000;
 const REG_ADDR: u64 = 0x004;
+const REG_MOSI_DLEN: u64 = 0x018;
 const REG_MISO_DLEN: u64 = 0x01C;
 const REG_USER2: u64 = 0x020;
 const REG_RD_STATUS: u64 = 0x02C;
@@ -40,7 +41,7 @@ const DEFAULT_PART_TABLE_OFFSET: usize = 0x8000;
 
 /// Builds a default 64 KB flash image containing a valid ESP-IDF partition table
 /// (`nvs`, `phy_init`, `factory`) plus its RFC 1321 MD5 record at `0x8000`.
-fn default_flash_image() -> Vec<u8> {
+pub fn default_flash_image() -> Vec<u8> {
     let mut flash = vec![0xFFu8; 0x9000];
     let write_entry =
         |buf: &mut [u8], idx: usize, ty: u8, sub: u8, off: u32, sz: u32, lbl: &[u8]| {
@@ -77,6 +78,9 @@ pub struct Esp32Mspi {
     name: String,
     jedec_id: u32,
     flash: Vec<u8>,
+    sr1: u8,
+    sr2: u8,
+    sr3: u8,
     regs: HashMap<u64, u32>,
 }
 
@@ -88,6 +92,9 @@ impl Esp32Mspi {
             name: name.into(),
             jedec_id: DEFAULT_JEDEC_ID,
             flash: default_flash_image(),
+            sr1: 0,
+            sr2: 0,
+            sr3: 0,
             regs: HashMap::new(),
         }
     }
@@ -131,10 +138,48 @@ impl Esp32Mspi {
             0x9F => {
                 self.regs.insert(REG_W0, self.jedec_id);
             }
-            // RDSR / RDSR2 / RDSR3: ready (WIP=0).
-            0x05 | 0x35 | 0x15 => {
-                self.regs.insert(REG_W0, 0);
-                self.regs.insert(REG_RD_STATUS, 0);
+            // WREN / WRDI: set or clear Write Enable Latch (SR1 bit 1).
+            0x06 => {
+                self.sr1 |= 0x02;
+            }
+            0x04 => {
+                self.sr1 &= !0x02;
+            }
+            // RDSR1 / RDSR2 / RDSR3: return modeled status registers (WIP=0).
+            0x05 => {
+                let v = u32::from(self.sr1 & !0x01);
+                self.regs.insert(REG_W0, v);
+                self.regs.insert(REG_RD_STATUS, v);
+            }
+            0x35 => {
+                let v = u32::from(self.sr2);
+                self.regs.insert(REG_W0, v);
+                self.regs.insert(REG_RD_STATUS, v);
+            }
+            0x15 => {
+                let v = u32::from(self.sr3);
+                self.regs.insert(REG_W0, v);
+                self.regs.insert(REG_RD_STATUS, v);
+            }
+            // WRSR (1-byte SR1 or 2-byte SR1+SR2 for GigaDevice/Winbond QE enable).
+            0x01 => {
+                let w0 = self.regs.get(&REG_W0).copied().unwrap_or(0);
+                let mosi_bits = self.regs.get(&REG_MOSI_DLEN).copied().unwrap_or(0) & 0x1FF;
+                self.sr1 = (w0 as u8) & !0x03; // WIP=0, WEL cleared after write
+                if mosi_bits >= 8 {
+                    self.sr2 = (w0 >> 8) as u8;
+                }
+            }
+            // WRSR2 / WRSR3: single-byte write to SR2 (QE bit) or SR3.
+            0x31 => {
+                let w0 = self.regs.get(&REG_W0).copied().unwrap_or(0);
+                self.sr2 = w0 as u8;
+                self.sr1 &= !0x02;
+            }
+            0x11 => {
+                let w0 = self.regs.get(&REG_W0).copied().unwrap_or(0);
+                self.sr3 = w0 as u8;
+                self.sr1 &= !0x02;
             }
             // REMS / RES: manufacturer + device ID.
             0x90 | 0xAB => {
@@ -178,8 +223,9 @@ impl MmioPeripheral for Esp32Mspi {
                 self.regs.insert(REG_W0, self.jedec_id);
             }
             if (next & CMD_FLASH_RDSR) != 0 {
-                self.regs.insert(REG_W0, 0);
-                self.regs.insert(REG_RD_STATUS, 0);
+                let v = u32::from(self.sr1 & !0x01);
+                self.regs.insert(REG_W0, v);
+                self.regs.insert(REG_RD_STATUS, v);
             }
             // All command triggers complete immediately; FSM remains idle (bits 7:0 = 0).
             next &= !(CMD_TRIGGER_MASK | 0xFF);
@@ -189,6 +235,9 @@ impl MmioPeripheral for Esp32Mspi {
     }
 
     fn reset(&mut self) {
+        self.sr1 = 0;
+        self.sr2 = 0;
+        self.sr3 = 0;
         self.regs.clear();
     }
 }
@@ -227,6 +276,17 @@ mod tests {
         mspi.write(REG_CMD, AccessWidth::Word, CMD_USR, &mut ctx);
         assert_eq!(mspi.read(REG_CMD, AccessWidth::Word, &mut ctx), 0);
         assert_eq!(mspi.read(REG_W0, AccessWidth::Word, &mut ctx), 0);
+
+        // WREN (0x06) + 16-bit WRSR (0x01) setting SR2.QE=1 (0x0200), then RDSR2 (0x35) readback.
+        mspi.write(REG_USER2, AccessWidth::Word, 0x06, &mut ctx);
+        mspi.write(REG_CMD, AccessWidth::Word, CMD_USR, &mut ctx);
+        mspi.write(REG_MOSI_DLEN, AccessWidth::Word, 15, &mut ctx);
+        mspi.write(REG_W0, AccessWidth::Word, 0x0200, &mut ctx);
+        mspi.write(REG_USER2, AccessWidth::Word, 0x01, &mut ctx);
+        mspi.write(REG_CMD, AccessWidth::Word, CMD_USR, &mut ctx);
+        mspi.write(REG_USER2, AccessWidth::Word, 0x35, &mut ctx);
+        mspi.write(REG_CMD, AccessWidth::Word, CMD_USR, &mut ctx);
+        assert_eq!(mspi.read(REG_W0, AccessWidth::Word, &mut ctx), 0x02);
     }
 
     #[test]

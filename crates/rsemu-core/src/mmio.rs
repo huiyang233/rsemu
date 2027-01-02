@@ -330,6 +330,16 @@ impl<'a> SimContext<'a> {
         mem.write_bytes(addr, data)
     }
 
+    /// Writes `data` directly into a backing Flash/ROM segment (e.g. IAP or Flash MMU mapping),
+    /// bypassing normal CPU read-only protection.
+    pub fn dma_write_flash(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        let mem = self
+            .dma_mem
+            .as_deref_mut()
+            .ok_or_else(|| "DMA memory interface unavailable".to_string())?;
+        mem.write_flash_bytes(addr, data)
+    }
+
     /// Reads a single element of `width` from either an MMIO peripheral or RAM/ROM.
     ///
     /// Checks MMIO mappings first so peripheral data registers (e.g. `ADC.DR`, `SPI.DR`,

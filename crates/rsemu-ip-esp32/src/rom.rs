@@ -12,6 +12,8 @@
 /// occupy 4-byte-spaced ROM vector table entries without overlapping neighbors.
 pub fn encode_rom_stub(kind: &str) -> Result<Vec<u8>, String> {
     match kind {
+        // c.jr ra (0x8082); c.nop (0x0001) — returns first arg a0 unchanged (4 bytes)
+        "ret_arg0" => Ok(vec![0x82, 0x80, 0x01, 0x00]),
         // c.li a0, 0 (0x4501); c.jr ra (0x8082)
         "ret_zero" | "nop" => Ok(vec![0x01, 0x45, 0x82, 0x80]),
         // c.li a0, 1 (0x4505); c.jr ra (0x8082)
@@ -1380,6 +1382,63 @@ pub fn encode_rom_stub(kind: &str) -> Result<Vec<u8>, String> {
             0x40C5_D533u32,
             0x41F5_D593u32,
             0x0000_8067u32,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()),
+        // size_t strlcpy(char *dst=a0, const char *src=a1, size_t size=a2)
+        "strlcpy" => Ok([
+            0x0005_8293u32,
+            0x0206_0663u32,
+            0xFFF6_0313u32,
+            0x0203_0063u32,
+            0x0002_C383u32,
+            0x0003_8C63u32,
+            0x0075_0023u32,
+            0x0015_0513u32,
+            0x0012_8293u32,
+            0xFFF3_0313u32,
+            0xFE03_14E3u32,
+            0x0005_0023u32,
+            0x0002_C383u32,
+            0x0003_8663u32,
+            0x0012_8293u32,
+            0xFF5F_F06Fu32,
+            0x40B2_8533u32,
+            0x0000_8067u32,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()),
+        // uint32_t __fixunsdfsi(double x=a0:a1) -> IEEE 754 f64 to u32 truncation.
+        "fixunsdfsi" => Ok([
+            0x0405_CE63u32, // blt  a1, zero, ret_zero
+            0x0145_D293u32, // srli t0, a1, 20
+            0x7FF2_F293u32, // andi t0, t0, 0x7ff
+            0xC012_8293u32, // addi t0, t0, -1023
+            0x0402_C663u32, // blt  t0, zero, ret_zero
+            0x01F0_0313u32, // addi t1, zero, 31
+            0x0453_4663u32, // blt  t1, t0, ret_max
+            0x00C5_9393u32, // slli t2, a1, 12
+            0x00C3_D393u32, // srli t2, t2, 12
+            0x0010_0E37u32, // lui  t3, 0x100
+            0x01C3_E3B3u32, // or   t2, t2, t3
+            0x0140_0313u32, // addi t1, zero, 20
+            0x0053_4863u32, // blt  t1, t0, shift_left
+            0x4053_0E33u32, // sub  t3, t1, t0
+            0x01C3_D533u32, // srl  a0, t2, t3
+            0x0000_8067u32, // ret
+            0x4062_8E33u32, // sub  t3, t0, t1
+            0x01C3_93B3u32, // sll  t2, t2, t3
+            0x0200_0E93u32, // addi t4, zero, 32
+            0x41CE_8EB3u32, // sub  t4, t4, t3
+            0x01D5_5533u32, // srl  a0, a0, t4
+            0x00A3_E533u32, // or   a0, t2, a0
+            0x0000_8067u32, // ret
+            0x0000_0513u32, // addi a0, zero, 0
+            0x0000_8067u32, // ret
+            0xFFF0_0513u32, // addi a0, zero, -1
+            0x0000_8067u32, // ret
         ]
         .into_iter()
         .flat_map(u32::to_le_bytes)

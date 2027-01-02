@@ -935,8 +935,8 @@ fn smp_dual_core_prid_ipi_waiti_and_s32c1i() {
     );
     assert_eq!(
         m.core_read_reg(1, 2).unwrap(),
-        0x0000_ABCD,
-        "Core 1 PRID must be 0xABCD (bit 13 = 1)"
+        0x0000_ABAB,
+        "Core 1 PRID must be 0xABAB (bit 13 = 1)"
     );
     assert_eq!(
         m.core_read_reg(1, 11).unwrap(),

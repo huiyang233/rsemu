@@ -420,3 +420,154 @@ fn stm32f4_system_mem_uid_and_cal_mapped() {
         .unwrap();
     assert_ne!(u16::from_le_bytes(vrefint_cal), 0);
 }
+
+#[test]
+fn esp32c3_rom_rv32_md5_and_strlcpy() {
+    let cfg = load_esp_cfg("esp32/esp32c3.json");
+    let (mut machine, _handles) =
+        SocBuilder::build_with_engine(&cfg, None, BoardDevices::default(), CpuEngine::Interp)
+            .unwrap();
+    let entry: u64 = 0x4038_0000;
+    let ctx_addr: u32 = 0x3FC8_2000;
+    let msg_addr: u32 = 0x3FC8_2100;
+    let digest_addr: u32 = 0x3FC8_2200;
+    let dst_addr: u32 = 0x3FC8_2300;
+    machine
+        .address_space_mut()
+        .load_bytes(msg_addr as u64, b"abc\0")
+        .unwrap();
+
+    // Small RV32I harness: jalr ra, t0, 0; wfi (0x1050_0073)
+    let tramp: [u32; 2] = [0x0002_80E7, 0x1050_0073];
+    let mut code = Vec::new();
+    for w in tramp {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+    machine
+        .address_space_mut()
+        .load_bytes(entry, &code)
+        .unwrap();
+    machine.set_entry_addr(entry);
+
+    let call_rv32 =
+        |m: &mut rsemu_core::SimMachine, fn_addr: u64, a0: u64, a1: u64, a2: u64| -> u64 {
+            m.reset().unwrap();
+            m.write_reg(2, 0x3FCA_0000).unwrap(); // sp
+            m.write_reg(5, fn_addr).unwrap(); // t0
+            m.write_reg(10, a0).unwrap(); // a0
+            m.write_reg(11, a1).unwrap(); // a1
+            m.write_reg(12, a2).unwrap(); // a2
+            let r = m.step_quantum(4096).unwrap();
+            assert_eq!(r.stop_reason, StopReason::Wfi);
+            m.read_reg(10).unwrap()
+        };
+
+    // 1. RFC 1321 MD5("abc") == 900150983cd24fb0d6963f7d28e17f72
+    call_rv32(&mut machine, 0x4000_0614, ctx_addr.into(), 0, 0);
+    let mut ctx_buf = [0u8; 88];
+    machine.read_mem(ctx_addr as u64, &mut ctx_buf).unwrap();
+    machine
+        .address_space_mut()
+        .load_bytes(ctx_addr as u64, &ctx_buf)
+        .unwrap();
+    call_rv32(
+        &mut machine,
+        0x4000_0618,
+        ctx_addr.into(),
+        msg_addr.into(),
+        3,
+    );
+    machine.read_mem(ctx_addr as u64, &mut ctx_buf).unwrap();
+    machine
+        .address_space_mut()
+        .load_bytes(ctx_addr as u64, &ctx_buf)
+        .unwrap();
+    call_rv32(
+        &mut machine,
+        0x4000_061C,
+        digest_addr.into(),
+        ctx_addr.into(),
+        0,
+    );
+    let mut digest = [0u8; 16];
+    machine.read_mem(digest_addr as u64, &mut digest).unwrap();
+    assert_eq!(
+        digest,
+        [
+            0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1,
+            0x7f, 0x72,
+        ]
+    );
+
+    // 2. strlcpy(dst, "abc", 3) -> returns 3, writes "ab\0"
+    let ret = call_rv32(
+        &mut machine,
+        0x4000_03F0,
+        dst_addr.into(),
+        msg_addr.into(),
+        3,
+    );
+    assert_eq!(ret, 3);
+    let mut out = [0u8; 3];
+    machine.read_mem(dst_addr as u64, &mut out).unwrap();
+    assert_eq!(&out, b"ab\0");
+}
+
+#[test]
+fn esp32s3_rom_isprint_and_strlcpy() {
+    let cfg = load_esp_cfg("esp32/esp32s3.json");
+    let (mut machine, _handles) =
+        SocBuilder::build_with_engine(&cfg, None, BoardDevices::default(), CpuEngine::Interp)
+            .unwrap();
+    let entry: u64 = 0x4037_8000;
+    let lit_addr: u64 = 0x4037_7FFC;
+    let src_addr: u64 = 0x3FC9_2000;
+    let dst_addr: u64 = 0x3FC9_2100;
+    machine
+        .address_space_mut()
+        .load_bytes(src_addr, b"hello\0")
+        .unwrap();
+    let tramp: [u8; 9] = [
+        0x81, 0xFF, 0xFF, // l32r a8, 0x4037_7FFC
+        0xE0, 0x08, 0x00, // callx8 a8
+        0x00, 0x70, 0x00, // waiti 0
+    ];
+    machine
+        .address_space_mut()
+        .load_bytes(entry, &tramp)
+        .unwrap();
+    machine.set_entry_addr(entry);
+
+    // 1. isprint('A') == 1, isprint('\n') == 0
+    machine
+        .address_space_mut()
+        .load_bytes(lit_addr, &0x4000_12E4u32.to_le_bytes())
+        .unwrap();
+    machine.reset().unwrap();
+    machine.write_reg(10, u64::from(b'A')).unwrap();
+    let r = machine.step_quantum(64).unwrap();
+    assert_eq!(r.stop_reason, StopReason::Wfi);
+    assert_eq!(machine.read_reg(10).unwrap(), 1);
+
+    machine.reset().unwrap();
+    machine.write_reg(10, u64::from(b'\n')).unwrap();
+    let r = machine.step_quantum(64).unwrap();
+    assert_eq!(r.stop_reason, StopReason::Wfi);
+    assert_eq!(machine.read_reg(10).unwrap(), 0);
+
+    // 2. strlcpy(dst, "hello", 4) -> returns 5, writes "hel\0"
+    machine
+        .address_space_mut()
+        .load_bytes(lit_addr, &0x4000_13BCu32.to_le_bytes())
+        .unwrap();
+    machine.reset().unwrap();
+    machine.write_reg(10, dst_addr).unwrap();
+    machine.write_reg(11, src_addr).unwrap();
+    machine.write_reg(12, 4).unwrap();
+    let r = machine.step_quantum(256).unwrap();
+    assert_eq!(r.stop_reason, StopReason::Wfi);
+    assert_eq!(machine.read_reg(10).unwrap(), 5);
+    let mut out = [0u8; 4];
+    machine.read_mem(dst_addr, &mut out).unwrap();
+    assert_eq!(&out, b"hel\0");
+}

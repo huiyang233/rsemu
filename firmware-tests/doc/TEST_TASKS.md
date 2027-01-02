@@ -115,15 +115,15 @@
 
 | 开源固件 | 目标芯片 / 拼板外设 | 测试场景（单机 / 多芯片联动） | 状态 |
 | --- | --- | --- | :---: |
-| **MicroPython** (`#7`) | `stm32f407vg` (STM32F4DISC) / `stm32f405rg` (PYBV11) | 单机官方固件 `v1.30.0` 已过 `#59`/`#61` 进入 SysTick/WFI 空闲，缺默认 USB CDC REPL（`#76`） | `[ ]` |
-| **MicroPython** (`#7`) | `esp32c3` (ESP32_GENERIC_C3) | 单机官方固件 `v1.30.0` 已过 `#68`（79.93M insns），缺 `APB_SARADC`（`#75`） | `[ ]` |
-| **MicroPython** (`#7`) | `stm32f407vg` ↔ `esp32c3` | 异构双机经 `UartCrossLink` REPL 互发数据联动（受 `#75`、`#76` 阻塞） | `[ ]` |
-| **Betaflight** (`#1`) | `stm32f405rg` / `stm32f411ce` + UART | 单机 `4.5.0` 已过 `#58`/`#60`/`#62`/`#63`；F405 缺 System Memory UID/FlashSize（`#73`），F411 触发 `SCB->AIRCR` 复位（`#74`） | `[ ]` |
+| **MicroPython** (`#7`) | `stm32f407vg` (STM32F4DISC) / `stm32f405rg` (PYBV11) | 单机官方固件 `v1.30.0` 经 `USB_OTG_FS` CDC REPL 启动并响应 `print(1+2)`（`active` 通过） | `[x]` |
+| **MicroPython** (`#7`) | `esp32c3` (ESP32_GENERIC_C3) | 单机官方固件 `v1.30.0` 已过 `APB_SARADC`，当前触发未映射写 `0x3fc7ffa4`（`#75`） | `[ ]` |
+| **MicroPython** (`#7`) | `stm32f407vg` ↔ `esp32c3` | 异构双机经 `UartCrossLink` REPL 互发数据联动（受 `#75` 阻塞） | `[ ]` |
+| **Betaflight** (`#1`) | `stm32f405rg` / `stm32f411ce` + UART | 单机 `4.5.0` 已无 Fault 平稳运行（F405 `82.5M insns` / F411 `46.5M insns`），尚未输出 CLI 横幅（`#73`/`#74`） | `[ ]` |
 | **Betaflight + ELRS RX** (`#1`+`#2`) | `stm32f405rg` ↔ `esp32c3` | 经 `UartCrossLink` 走 **CRSF** 协议联动解析遥控通道（受 `#73`、`#74`、`#77` 阻塞） | `[ ]` |
-| **ExpressLRS (ELRS)** (`#2`) | `esp32s3` + `sx1280` (TX) ⇄ `esp32c3` + `sx1280` (RX) | 双机 `4.1.0` 已过 `#68`/`#69`，缺 Stage-2 ROM stubs C3 `0x40000380` / S3 `0x4000126c`（`#77`） | `[ ]` |
+| **ExpressLRS (ELRS)** (`#2`) | `esp32s3` + `sx1280` (TX) ⇄ `esp32c3` + `sx1280` (RX) | 已修通 MSPI QE 状态寄存器、EXTMEM Flash MMU 动态页映射、RV32 真实 MD5、ESP32-S3 双核 `SR_PRID=0xABAB` 与 `strlcpy`：S3 TX 零异常跑满 `80.7M insns` 进入 `setup()`，C3 RX 越过分区表 MD5 校验跑至 `3.62M insns`；待补默认 `spiffs`/硬件配置分区（`#77`） | `[ ]` |
 | **EdgeTX** (`#3`) | `stm32f407vg` (RadioMaster Boxer / TX12 MKII / Pocket) | 单机 `v2.12.6` 官方固件完整启动并输出 **4.17 MB SPI3 LCD 数据**（`448M insns`, `--run-ms 4000`） | `[x]` |
-| **FPV 全链路闭环** (`#3`+`#2`+`#1`) | `stm32f407vg` → `esp32s3+sx1280` ⇄ `esp32c3+sx1280` → `stm32f405rg` | `EdgeTX → ELRS TX → ELRS RX → Betaflight` 四芯片全链路联动（EdgeTX 已通，受 `#73`、`#74`、`#77` 阻塞） | `[ ]` |
-| **Meshtastic** (`#5`) | `esp32s3` + `sx1262` + `ssd1306` (Heltec V3 / T3-S3) | 单机 `v2.8.4` 已过 `#68`/`#70`/`#71`/`#72`（打印 SHA256 + 越过分区表，25.3M insns），缺 `utoa` `0x400014b8`（`#77`） | `[ ]` |
+| **FPV 全链路闭环** (`#3`+`#2`+`#1`) | `stm32f407vg` → `esp32s3+sx1280` ⇄ `esp32c3+sx1280` → `stm32f405rg` | `EdgeTX → ELRS TX → ELRS RX → Betaflight` 四芯片全链路拓扑已配置（`configs/topologies/drone-edgetx-elrs-betaflight.json`），待 Flash MMU 分区表与 CLI 打通 | `[ ]` |
+| **Meshtastic** (`#5`) | `esp32s3` + `sx1262` + `ssd1306` (Heltec V3 / T3-S3) | 单机 `v2.8.4` 零异常启动并打印官方绿色横幅 `//\ E S H T /\ S T / C` + `Booted, wake cause 0` + I2C 总线扫描日志（`13.57M insns`, `Wfi` 空闲）；待补 `spiffs` 分区与 I2C0/SSD1306 显示输出（`#77`） | `[ ]` |
 | **Meshtastic Mesh** (`#5`) | `esp32s3+sx1262` ⇄ `esp32s3+sx1262` | 双机 915 MHz LoRa 经 `RfMedium` Mesh 文本消息收发（受 `#77` 阻塞） | `[ ]` |
 
 ### 5.2 扩展梯队（后续排期）

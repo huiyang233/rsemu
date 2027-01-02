@@ -14,6 +14,7 @@ pub mod phy_stub;
 pub mod plic;
 pub mod rng;
 pub mod rom;
+pub mod rom_rv32_md5;
 pub mod rom_xtensa;
 pub mod rom_xtensa_md5;
 pub mod saradc;

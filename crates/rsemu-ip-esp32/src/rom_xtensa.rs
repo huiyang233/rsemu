@@ -43,6 +43,19 @@ pub fn encode_xtensa_rom_stub(kind: &str) -> Result<Vec<u8>, String> {
             0x2D, 0x03, //       mov.n a2, a3
             0x1D, 0xF0, //       retw.n
         ]),
+        // int isprint(int c=a2) -> returns 1 if 0x20 <= c <= 0x7E else 0 (20 bytes)
+        "isprint" => Ok(vec![
+            0x36, 0x41, 0x00, // 0:  entry a1, 32
+            0x22, 0xC2, 0xE0, // 3:  addi a2, a2, -32
+            0x32, 0xA0, 0x5F, // 6:  movi a3, 95
+            0x37, 0x32, 0x03, // 9:  bltu a2, a3, 16 (r=0x3 is BLTU, r=0xB is BGEU)
+            0x0C, 0x02, //       12: movi.n a2, 0
+            0x1D, 0xF0, //       14: retw.n
+            0x0C, 0x12, //       16: movi.n a2, 1
+            0x1D, 0xF0, //       18: retw.n
+        ]),
+        // entry a1, 32; retw.n (5 bytes; returns first arg a2 unchanged)
+        "ret_arg0" => Ok(vec![0x36, 0x41, 0x00, 0x1D, 0xF0]),
         // entry a1, 32; movi.n a2, 0; retw.n (7 bytes)
         "ret_zero" | "nop" => Ok(vec![0x36, 0x41, 0x00, 0x0C, 0x02, 0x1D, 0xF0]),
         // entry a1, 32; movi.n a2, 1; retw.n (7 bytes)
@@ -232,6 +245,29 @@ pub fn encode_xtensa_rom_stub(kind: &str) -> Result<Vec<u8>, String> {
             0x36, 0x41, 0x00, 0x4D, 0x02, 0x52, 0x03, 0x00, 0x52, 0x44, 0x00, 0x16, 0x65, 0x00,
             0x1B, 0x33, 0x1B, 0x44, 0xC6, 0xFB, 0xFF, 0x1D, 0xF0,
         ]),
+        // size_t strlcpy(char *dst, const char *src, size_t size) (52 bytes)
+        "strlcpy" => Ok(vec![
+            0x36, 0x41, 0x00, //  0: entry a1, 32
+            0x5D, 0x03, //        3: mov.n a5, a3
+            0x16, 0xB4, 0x01, //  5: beqz a4, 36 (len_loop)
+            0x0B, 0x44, //        8: addi.n a4, a4, -1
+            0x16, 0x14, 0x01, // 10: beqz a4, 31 (term)
+            0x62, 0x05, 0x00, // 13: l8ui a6, a5, 0
+            0x62, 0x42, 0x00, // 16: s8i a6, a2, 0
+            0x16, 0x86, 0x01, // 19: beqz a6, 47 (done)
+            0x1B, 0x55, //       22: addi.n a5, a5, 1
+            0x1B, 0x22, //       24: addi.n a2, a2, 1
+            0x0B, 0x44, //       26: addi.n a4, a4, -1
+            0x86, 0xFA, 0xFF, // 28: j 10 (copy_loop)
+            0x0C, 0x06, //       31: movi.n a6, 0
+            0x62, 0x42, 0x00, // 33: s8i a6, a2, 0
+            0x62, 0x05, 0x00, // 36: l8ui a6, a5, 0
+            0x16, 0x46, 0x00, // 39: beqz a6, 47 (done)
+            0x1B, 0x55, //       42: addi.n a5, a5, 1
+            0x06, 0xFD, 0xFF, // 44: j 36 (len_loop)
+            0x30, 0x25, 0xC0, // 47: sub a2, a5, a3
+            0x1D, 0xF0, //       50: retw.n
+        ]),
         "bzero" => Ok(vec![
             0x36, 0x41, 0x00, 0x0C, 0x04, 0x16, 0x93, 0x00, 0x42, 0x42, 0x00, 0x1B, 0x22, 0x0B,
             0x33, 0x86, 0xFC, 0xFF, 0x1D, 0xF0,
@@ -389,6 +425,9 @@ mod tests {
             ("ashrdi3", 48),
             ("bswapdi2", 69),
             ("strcat", 32),
+            ("strlcpy", 52),
+            ("ret_arg0", 5),
+            ("isprint", 20),
             ("memchr", 28),
             ("strchr", 24),
             ("itoa", 104),

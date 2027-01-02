@@ -22,7 +22,14 @@ use std::collections::HashMap;
 
 use rsemu_core::{AccessWidth, MmioPeripheral, SimContext};
 
+use crate::mspi::default_flash_image;
 use crate::{extract_read, merge_write};
+
+const MMU_TABLE_OFFSET: u64 = 0x1000;
+const MMU_TABLE_SIZE: u64 = 0x0800;
+const DROM_BASE: u64 = 0x3C00_0000;
+const MMU_PAGE_SIZE: usize = 0x1_0000; // 64 KB
+const MAX_DROM_PAGES: usize = 64; // 4 MB DROM window (0x3C00_0000..0x3C40_0000)
 
 /// Hardware register layout variant for ESP32 `EXTMEM` / Cache controllers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +54,12 @@ impl ExtmemVariant {
     }
 }
 
-/// ESP32 `EXTMEM` / Cache controller MMIO peripheral.
+/// ESP32 `EXTMEM` / Cache controller MMIO peripheral (including Flash MMU table at `+0x1000`).
 pub struct Esp32Extmem {
     name: String,
     variant: ExtmemVariant,
     regs: HashMap<u64, u32>,
+    flash: Vec<u8>,
     unknown_reads: u32,
 }
 
@@ -62,10 +70,49 @@ impl Esp32Extmem {
             name: name.into(),
             variant,
             regs: HashMap::new(),
+            flash: default_flash_image(),
             unknown_reads: 0,
         };
+        match variant {
+            ExtmemVariant::C3 => {
+                for i in 0..128u64 {
+                    dev.regs.insert(MMU_TABLE_OFFSET + i * 4, 0x0100);
+                }
+            }
+            ExtmemVariant::S3 => {
+                for i in 0..512u64 {
+                    dev.regs.insert(MMU_TABLE_OFFSET + i * 4, 0x4000);
+                }
+            }
+            ExtmemVariant::L1Cache => {}
+        }
         dev.reset();
         dev
+    }
+
+    /// Maps a 64 KB Flash page into DROM when firmware writes a valid entry to `DR_REG_MMU_TABLE`
+    /// (`0x600C_5000 + idx * 4`, offset `0x1000..0x1800` from `EXTMEM` base `0x600C_4000`).
+    fn handle_mmu_table_write(&self, reg: u64, val: u32, ctx: &mut SimContext<'_>) {
+        let (invalid_bit, page_mask) = match self.variant {
+            ExtmemVariant::C3 => (0x0100u32, 0x00FFu32),
+            ExtmemVariant::S3 => (0x4000u32, 0x3FFFu32),
+            ExtmemVariant::L1Cache => return,
+        };
+        if (val & invalid_bit) != 0 {
+            return;
+        }
+        let vpage = ((reg - MMU_TABLE_OFFSET) / 4) as usize;
+        if vpage >= MAX_DROM_PAGES {
+            return;
+        }
+        let ppage = (val & page_mask) as usize;
+        let flash_off = ppage.saturating_mul(MMU_PAGE_SIZE);
+        if flash_off >= self.flash.len() {
+            return;
+        }
+        let end = (flash_off + MMU_PAGE_SIZE).min(self.flash.len());
+        let vaddr = DROM_BASE + (vpage as u64) * (MMU_PAGE_SIZE as u64);
+        let _ = ctx.dma_write_flash(vaddr, &self.flash[flash_off..end]);
     }
 
     /// Returns the configured [`ExtmemVariant`].
@@ -164,19 +211,25 @@ impl MmioPeripheral for Esp32Extmem {
         extract_read(word, offset, width)
     }
 
-    fn write(&mut self, offset: u64, width: AccessWidth, value: u32, _ctx: &mut SimContext<'_>) {
+    fn write(&mut self, offset: u64, width: AccessWidth, value: u32, ctx: &mut SimContext<'_>) {
         let reg = offset & !3;
         if self.read_only_value(reg).is_some() {
             return;
         }
         let cur = self.regs.get(&reg).copied().unwrap_or(0);
         let merged = merge_write(cur, offset, width, value);
+        if (MMU_TABLE_OFFSET..MMU_TABLE_OFFSET + MMU_TABLE_SIZE).contains(&reg) {
+            self.regs.insert(reg, merged);
+            self.handle_mmu_table_write(reg, merged, ctx);
+            return;
+        }
         let next = self.apply_control_semantics(reg, merged);
         self.regs.insert(reg, next);
     }
 
     fn reset(&mut self) {
-        self.regs.clear();
+        // Preserve Flash MMU table entries (`>= MMU_TABLE_OFFSET`) seeded by the bootloader/loader.
+        self.regs.retain(|&k, _| k >= MMU_TABLE_OFFSET);
         self.unknown_reads = 0;
         match self.variant {
             ExtmemVariant::C3 => {
@@ -249,5 +302,72 @@ impl MmioPeripheral for Esp32Extmem {
                 self.regs.insert(0x394, 0x0000_000F); // L2_CACHE_ACCESS_ATTR_CTRL
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsemu_core::{ClockTree, DmaMemory, EventScheduler, NullInterruptController, PeriphId};
+
+    struct MockDrom {
+        base: u64,
+        buf: Vec<u8>,
+    }
+
+    impl DmaMemory for MockDrom {
+        fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
+            let off = addr.checked_sub(self.base).ok_or("oob")? as usize;
+            out.copy_from_slice(&self.buf[off..off + out.len()]);
+            Ok(())
+        }
+
+        fn write_bytes(&mut self, _addr: u64, _data: &[u8]) -> Result<(), String> {
+            Err("read-only".into())
+        }
+
+        fn write_flash_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+            let off = addr.checked_sub(self.base).ok_or("oob")? as usize;
+            self.buf[off..off + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn extmem_mmu_table_write_maps_partition_table_page_into_drom() {
+        let mut extmem = Esp32Extmem::new("EXTMEM", ExtmemVariant::S3);
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut drom = MockDrom {
+            base: DROM_BASE,
+            buf: vec![0u8; MMU_PAGE_SIZE * 2],
+        };
+        {
+            let mut ctx = SimContext::new(
+                0,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                Some(&mut drom),
+            );
+            // Reset default for S3 MMU slot 1 is INVALID (0x4000).
+            assert_eq!(
+                extmem.read(MMU_TABLE_OFFSET + 4, AccessWidth::Word, &mut ctx),
+                0x4000
+            );
+            // Map flash page 0 (containing partition table at +0x8000) to virtual DROM page 1.
+            extmem.write(MMU_TABLE_OFFSET + 4, AccessWidth::Word, 0, &mut ctx);
+            assert_eq!(
+                extmem.read(MMU_TABLE_OFFSET + 4, AccessWidth::Word, &mut ctx),
+                0
+            );
+        }
+        // Partition table magic 0xAA 0x50 should now be present at DROM page 1 + 0x8000.
+        let part_off = MMU_PAGE_SIZE + 0x8000;
+        assert_eq!(&drom.buf[part_off..part_off + 2], &[0xAA, 0x50]);
     }
 }

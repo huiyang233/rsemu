@@ -307,7 +307,7 @@ impl XtensaState {
                 if self.core_id == 0 {
                     0x0000_CDCD
                 } else {
-                    0x0000_ABCD
+                    0x0000_ABAB
                 }
             }
             SR_EXCVADDR => self.excvaddr,

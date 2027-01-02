@@ -223,10 +223,19 @@ impl ExecEngine {
                 budget: &mut budget,
             };
 
-            let early = if (insn.op0 & 0x8) != 0 {
-                self.exec_narrow(insn, pc, next_pc, &mut acc)?
+            let early = match if (insn.op0 & 0x8) != 0 {
+                self.exec_narrow(insn, pc, next_pc, &mut acc)
             } else {
-                self.exec_wide(insn, pc, next_pc, &mut acc)?
+                self.exec_wide(insn, pc, next_pc, &mut acc)
+            } {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.state.pc = pc;
+                    return Ok(StepOutcome {
+                        insns_executed: executed,
+                        stop_reason: StopReason::Fault(msg),
+                    });
+                }
             };
 
             // Zero-overhead hardware loop wrap check when advancing sequentially to `LEND`.

@@ -26,7 +26,8 @@ use rsemu_ip_esp32::{
     Esp32P4HpSysClkrst, Esp32Pcr, Esp32PcrLayout, Esp32PhyStub, Esp32PlicController,
     Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, Esp32Rng, Esp32SarAdc, Esp32Sens, Esp32SmpBootState,
     Esp32WifiMac, Esp32XtensaIntController, Esp32XtensaIntMatrixMmio, Esp32XtensaIntMatrixState,
-    ExtmemVariant, encode_rom_stub, encode_xtensa_j, encode_xtensa_rom_stub, rom_xtensa_md5,
+    ExtmemVariant, encode_rom_stub, encode_xtensa_j, encode_xtensa_rom_stub, rom_rv32_md5,
+    rom_xtensa_md5,
 };
 use rsemu_ip_stm32::{
     AdcInputHandle, AdcVariant, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle, FpuMmio,
@@ -166,6 +167,46 @@ impl SocBuilder {
             hdr[24..28].copy_from_slice(&(data_addr as u32).to_le_bytes());
             hdr[28..32].copy_from_slice(&(data_len as u32).to_le_bytes());
             space.load_bytes(hdr_addr, &hdr)?;
+        }
+        // Seed Flash MMU entries (0x600C_5000) for ELF-loaded DROM/IROM 64 KB pages on C3/S3
+        // so `esp_mmu_vaddr_to_paddr` sees them as mapped while unused pages remain INVALID.
+        if matches!(config.id.as_str(), "esp32c3" | "esp32s3") {
+            let mut clocks = rsemu_core::ClockTree::new();
+            let mut sched = rsemu_core::EventScheduler::new();
+            let mut intc = rsemu_core::NullInterruptController;
+            let mut stop = false;
+            let mut env = rsemu_core::DispatchEnv {
+                now_ps: 0,
+                clocks: &mut clocks,
+                scheduler: &mut sched,
+                intc: &mut intc,
+                stop_requested: &mut stop,
+                dma_override: None,
+            };
+            for seg in image.segments() {
+                if seg.bytes.is_empty() {
+                    continue;
+                }
+                let base = if (0x3C00_0000..0x3C40_0000).contains(&seg.load_address) {
+                    0x3C00_0000u64
+                } else if (0x4200_0000..0x4240_0000).contains(&seg.load_address) {
+                    0x4200_0000u64
+                } else {
+                    continue;
+                };
+                let first_page = (seg.load_address - base) / 0x1_0000;
+                let last_page = (seg.load_address + seg.bytes.len() as u64 - 1 - base) / 0x1_0000;
+                for vpage in first_page..=last_page {
+                    let mmu_addr = 0x600C_5000 + vpage * 4;
+                    // Physical page index >= 1 so it never collides with flash page 0 (partition table).
+                    let _ = space.write(
+                        mmu_addr,
+                        rsemu_core::AccessWidth::Word,
+                        (vpage as u32) + 1,
+                        &mut env,
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -521,6 +562,24 @@ impl SocBuilder {
                     } else {
                         space.load_bytes(addr, &code)?;
                     }
+                    continue;
+                }
+                if let Some(target) = match stub.kind.as_str() {
+                    "md5_init" => Some(rom_rv32_md5::RV32_MD5_INIT_ADDR),
+                    "md5_update" => Some(rom_rv32_md5::RV32_MD5_UPDATE_ADDR),
+                    "md5_final" => Some(rom_rv32_md5::RV32_MD5_FINAL_ADDR),
+                    _ => None,
+                } {
+                    if !md5_blob_loaded {
+                        space.load_bytes(
+                            rom_rv32_md5::RV32_MD5_BASE,
+                            &rom_rv32_md5::RV32_MD5_BLOB,
+                        )?;
+                        md5_blob_loaded = true;
+                    }
+                    let off = (target as i64) - (addr as i64);
+                    let jal = encode_rv32_jal_x0(off)?;
+                    space.load_bytes(addr, &jal.to_le_bytes())?;
                     continue;
                 }
                 let code = encode_rom_stub(&stub.kind)?;

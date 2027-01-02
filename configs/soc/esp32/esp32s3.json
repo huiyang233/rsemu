@@ -89,6 +89,10 @@
       "kind": "ret_zero"
     },
     {
+      "addr": "0x400012e4",
+      "kind": "isprint"
+    },
+    {
       "addr": "0x400005e8",
       "kind": "ret_zero"
     },
@@ -597,6 +601,14 @@
       "kind": "strcat"
     },
     {
+      "addr": "0x40001380",
+      "kind": "ret_arg0"
+    },
+    {
+      "addr": "0x400013bc",
+      "kind": "strlcpy"
+    },
+    {
       "addr": "0x400014c4",
       "kind": "itoa"
     },
@@ -756,7 +768,7 @@
       "name": "EXTMEM",
       "ip": "esp32.extmem",
       "base": "0x600C4000",
-      "size": "0x400",
+      "size": "0x2000",
       "params": {
         "variant": "s3"
       }

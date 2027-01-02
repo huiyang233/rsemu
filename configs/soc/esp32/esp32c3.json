@@ -299,6 +299,30 @@
       "kind": "ffssi2"
     },
     {
+      "addr": "0x400007e8",
+      "kind": "fixunsdfsi"
+    },
+    {
+      "addr": "0x40000614",
+      "kind": "md5_init"
+    },
+    {
+      "addr": "0x40000618",
+      "kind": "md5_update"
+    },
+    {
+      "addr": "0x4000061c",
+      "kind": "md5_final"
+    },
+    {
+      "addr": "0x400003dc",
+      "kind": "ret_arg0"
+    },
+    {
+      "addr": "0x400003f0",
+      "kind": "strlcpy"
+    },
+    {
       "addr": "0x40000888",
       "kind": "popcountsi2"
     },
@@ -551,7 +575,7 @@
       "name": "EXTMEM",
       "ip": "esp32.extmem",
       "base": "0x600C4000",
-      "size": "0x400",
+      "size": "0x2000",
       "params": {
         "variant": "c3"
       }
