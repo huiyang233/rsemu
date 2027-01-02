@@ -20,10 +20,10 @@ const SR_INTENABLE: u8 = 228;
 const SR_VECBASE: u8 = 231;
 const SR_PRID: u8 = 235;
 
-// ESP32-S3 peripheral addresses.
+// ESP32-S3 peripheral addresses (TRM: SYSTEM_CPU_INTR_FROM_CPU_0..3 at 0x30..0x3C).
 const UART0_BASE: u32 = 0x6000_0000;
-const SYSTEM_FROM_CPU_0: u32 = 0x600C_0028;
-const SYSTEM_FROM_CPU_1: u32 = 0x600C_002C;
+const SYSTEM_FROM_CPU_0: u32 = 0x600C_0030;
+const SYSTEM_FROM_CPU_1: u32 = 0x600C_0034;
 const INTC_CORE0_BASE: u32 = 0x600C_2000;
 const INTC_CORE1_BASE: u32 = 0x600C_2800;
 const IRQ_FROM_CPU_0: u32 = 79;

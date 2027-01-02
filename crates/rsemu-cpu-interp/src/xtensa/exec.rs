@@ -18,7 +18,7 @@ pub(crate) struct ActiveIrq {
 }
 
 /// Per-instruction memory/runtime access bundle locked once per `run_budget`.
-struct MemAccess<'a, 'b> {
+pub(super) struct MemAccess<'a, 'b> {
     mem: &'a mut FastMem,
     ctx: &'a mut RunContext<'b>,
     live_insns: u64,
@@ -105,7 +105,7 @@ impl MemAccess<'_, '_> {
     }
 
     #[inline(always)]
-    fn store_u32(&mut self, addr: u32, val: u32) -> Result<(), String> {
+    pub(super) fn store_u32(&mut self, addr: u32, val: u32) -> Result<(), String> {
         match self.mem.fast_store_u32(addr, val) {
             FastStore::Hit | FastStore::HitCode => Ok(()),
             FastStore::Slow => self.mem.store_slow(
@@ -356,7 +356,7 @@ impl ExecEngine {
             2 => self.exec_lsai(insn, acc)?,
             3 => self.exec_lsci(insn, acc)?,
             5 => self.exec_calln(insn, pc, next_pc),
-            6 => self.exec_si(insn, pc, next_pc),
+            6 => self.exec_si(insn, pc, next_pc, acc),
             7 => self.exec_branch(insn, pc),
             op => tracing::debug!(op, "unmodeled Xtensa op0"),
         }
@@ -372,7 +372,7 @@ impl ExecEngine {
     ) -> Result<Option<StopReason>, String> {
         let (op1, op2, r, s, t) = (insn.op1, insn.op2, insn.r, insn.s, insn.t);
         match op1 {
-            0 => return self.exec_rst0(op2, r, s, t, pc, next_pc, acc.ctx),
+            0 => return self.exec_rst0(op2, r, s, t, pc, next_pc, acc.ctx, acc.stop),
             1 => self.exec_rst1(op2, r, s, t, insn.sr(), acc.stop),
             2 => self.exec_rst2(op2, r, s, t, pc),
             3 => self.exec_rst3(op2, r, s, t, insn, acc.stop),

@@ -147,6 +147,8 @@ impl MmioPeripheral for Esp32C3Uart {
             }
             0x0C => {
                 self.int_ena = merge_write(self.int_ena, offset, width, value);
+                self.pump_rx();
+                self.update_tx_done(ctx);
                 if let Some(src) = self.irq_source {
                     if (self.int_raw & self.int_ena) != 0 {
                         ctx.raise_irq(src);

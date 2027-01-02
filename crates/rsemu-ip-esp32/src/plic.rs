@@ -321,6 +321,58 @@ impl MmioPeripheral for Esp32PlicMxMmio {
     }
 }
 
+/// ESP32-C6 / ESP32-H2 `INTPRI` peripheral (`0x600C_5000`) for `CPU_INTR_FROM_CPU_0..3`
+/// software interrupts (`0x90..=0x9C`) used by FreeRTOS `portYIELD()`.
+pub struct Esp32IntPri {
+    name: String,
+    irqs: [u32; 4],
+    from_cpu: [u32; 4],
+}
+
+impl Esp32IntPri {
+    pub fn new(name: impl Into<String>, irqs: [u32; 4]) -> Self {
+        Self {
+            name: name.into(),
+            irqs,
+            from_cpu: [0; 4],
+        }
+    }
+}
+
+impl MmioPeripheral for Esp32IntPri {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn read(&mut self, offset: u64, width: AccessWidth, _ctx: &mut SimContext<'_>) -> u32 {
+        let reg = offset & !3;
+        let word = match reg {
+            0x90..=0x9C => self.from_cpu[((reg - 0x90) / 4) as usize],
+            _ => 0,
+        };
+        extract_read(word, offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: AccessWidth, value: u32, ctx: &mut SimContext<'_>) {
+        let reg = offset & !3;
+        if (0x90..=0x9C).contains(&reg) {
+            let idx = ((reg - 0x90) / 4) as usize;
+            let next = merge_write(self.from_cpu[idx], offset, width, value) & 1;
+            self.from_cpu[idx] = next;
+            if next != 0 {
+                ctx.raise_irq(self.irqs[idx]);
+                ctx.request_cpu_stop();
+            } else {
+                ctx.lower_irq(self.irqs[idx]);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.from_cpu = [0; 4];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,10 +400,56 @@ mod tests {
         );
 
         intc.raise_irq(51); // C6 TIMG0
-        assert_eq!(mtx_c6.read(0x138, AccessWidth::Word, &mut ctx), 1 << (51 - 32));
+        assert_eq!(
+            mtx_c6.read(0x138, AccessWidth::Word, &mut ctx),
+            1 << (51 - 32)
+        );
         intc.lower_irq(51);
 
         intc.raise_irq(41); // H2 TIMG0
-        assert_eq!(mtx_h2.read(0x108, AccessWidth::Word, &mut ctx), 1 << (41 - 32));
+        assert_eq!(
+            mtx_h2.read(0x108, AccessWidth::Word, &mut ctx),
+            1 << (41 - 32)
+        );
+    }
+
+    #[test]
+    fn intpri_from_cpu_raises_and_clears_irq() {
+        let state = Esp32PlicState::shared();
+        let mut intc = Esp32PlicController::new(state.clone());
+        let mut mtx = Esp32IntMtxMmio::with_num_sources("INT_MATRIX_C6", state, 77);
+        let mut intpri = Esp32IntPri::new("INTPRI", [22, 23, 24, 25]);
+
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut stop = false;
+        {
+            let mut ctx = SimContext::new(
+                0,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            );
+            intpri.write(0x90, AccessWidth::Word, 1, &mut ctx);
+            assert_eq!(intpri.read(0x90, AccessWidth::Word, &mut ctx), 1);
+            assert_eq!(mtx.read(0x134, AccessWidth::Word, &mut ctx), 1 << 22);
+        }
+        assert!(stop);
+
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        intpri.write(0x90, AccessWidth::Word, 0, &mut ctx);
+        assert_eq!(intpri.read(0x90, AccessWidth::Word, &mut ctx), 0);
+        assert_eq!(mtx.read(0x134, AccessWidth::Word, &mut ctx), 0);
     }
 }

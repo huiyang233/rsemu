@@ -298,7 +298,12 @@ impl MmioPeripheral for Esp32C3IntMatrixMmio {
                 r if r <= off.map_end => {
                     let idx = (r / 4) as usize;
                     if let Some(slot) = s.source_map.get_mut(idx) {
-                        *slot = (w & 0x1F) as u8;
+                        let line = (w & 0x1F) as u8;
+                        *slot = line;
+                        if line >= 1 && (s.source_status & (1u64 << idx)) != 0 {
+                            s.cpu_int_pending |= 1u32 << line;
+                            wake = (s.cpu_int_enable & (1u32 << line)) != 0;
+                        }
                     }
                 }
                 r if r == off.enable => {
@@ -312,8 +317,12 @@ impl MmioPeripheral for Esp32C3IntMatrixMmio {
                     if let Some(slot) = s.cpu_int_pri.get_mut(idx) {
                         *slot = (w & 0xF) as u8;
                     }
+                    wake = (s.cpu_int_enable & s.cpu_int_pending) != 0;
                 }
-                r if r == off.thresh => s.cpu_int_thresh = (w & 0xF) as u8,
+                r if r == off.thresh => {
+                    s.cpu_int_thresh = (w & 0xF) as u8;
+                    wake = (s.cpu_int_enable & s.cpu_int_pending) != 0;
+                }
                 _ => {}
             }
         }

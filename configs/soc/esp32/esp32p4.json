@@ -104,6 +104,38 @@
     {
       "addr": "0x4fc00018",
       "kind": "reset_reason"
+    },
+    {
+      "addr": "0x4fc00024",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4fc00078",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4fc003dc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4fc003e0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4fc003e4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4fc003ec",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4fc003f4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4fc003fc",
+      "kind": "ret_zero"
     }
   ],
   "peripherals": [
@@ -112,48 +144,58 @@
       "ip": "esp32c3.timg",
       "base": "0x500C2000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 46
     },
     {
       "name": "TIMG1",
       "ip": "esp32c3.timg",
       "base": "0x500C3000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 49
     },
     {
       "name": "I2C0",
       "ip": "esp32c3.i2c",
       "base": "0x500C4000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 44
     },
     {
       "name": "UART0",
       "ip": "esp32c3.uart",
       "base": "0x500CA000",
       "size": "0x400",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 31
     },
     {
       "name": "UART1",
       "ip": "esp32c3.uart",
       "base": "0x500CB000",
       "size": "0x400",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 32
     },
     {
       "name": "SPI2",
       "ip": "esp32c3.spi",
       "base": "0x500D0000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 25
     },
     {
       "name": "GPIO",
       "ip": "esp32c3.gpio",
       "base": "0x500E0000",
-      "size": "0x800"
+      "size": "0x800",
+      "irq": 74,
+      "params": {
+        "num_pins": "57"
+      }
     },
     {
       "name": "SYSTIMER",
@@ -161,10 +203,16 @@
       "base": "0x500E2000",
       "size": "0x1000",
       "irqs": [
-        null,
-        null,
-        null
+        53,
+        54,
+        55
       ]
+    },
+    {
+      "name": "HP_SYS_CLKRST",
+      "ip": "esp32.hp_sys_clkrst",
+      "base": "0x500E6000",
+      "size": "0x1000"
     },
     {
       "name": "LP_TIMER",
@@ -188,10 +236,19 @@
       "size": "0x400"
     },
     {
+      "name": "LP_I2C_ANA_MST",
+      "ip": "esp32.i2c_ana_mst",
+      "base": "0x50124000",
+      "size": "0x100"
+    },
+    {
       "name": "EFUSE",
       "ip": "esp32c3.efuse",
       "base": "0x5012D000",
-      "size": "0x800"
+      "size": "0x800",
+      "params": {
+        "word_0x04C": "0x00000030"
+      }
     }
   ],
   "intc_base": "0x500D6000",

@@ -164,6 +164,394 @@
     {
       "addr": "0x400006b4",
       "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000174",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000178",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000160",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000017c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000180",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000184",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000164",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000168",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000154",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000110",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000188",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000044",
+      "kind": "ret_160"
+    },
+    {
+      "addr": "0x4000002c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000034",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000080",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400001dc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000058",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000730",
+      "kind": "intr_matrix_set_c6"
+    },
+    {
+      "addr": "0x40000718",
+      "kind": "esprv_int_set_priority_c6"
+    },
+    {
+      "addr": "0x4000071c",
+      "kind": "esprv_int_set_threshold_c6"
+    },
+    {
+      "addr": "0x40000720",
+      "kind": "esprv_int_enable_c6"
+    },
+    {
+      "addr": "0x40000724",
+      "kind": "esprv_int_disable_c6"
+    },
+    {
+      "addr": "0x40000728",
+      "kind": "esprv_int_set_type_c6"
+    },
+    {
+      "addr": "0x40000734",
+      "kind": "ets_intr_lock"
+    },
+    {
+      "addr": "0x40000738",
+      "kind": "ets_intr_unlock"
+    },
+    {
+      "addr": "0x40000588",
+      "kind": "qsort"
+    },
+    {
+      "addr": "0x400004c8",
+      "kind": "strlen"
+    },
+    {
+      "addr": "0x400004c0",
+      "kind": "strcmp"
+    },
+    {
+      "addr": "0x400004b8",
+      "kind": "strcpy"
+    },
+    {
+      "addr": "0x400008bc",
+      "kind": "clzsi2"
+    },
+    {
+      "addr": "0x400008c8",
+      "kind": "ctzsi2"
+    },
+    {
+      "addr": "0x400008f4",
+      "kind": "ffssi2"
+    },
+    {
+      "addr": "0x400009a8",
+      "kind": "popcountsi2"
+    },
+    {
+      "addr": "0x400004bc",
+      "kind": "strncpy"
+    },
+    {
+      "addr": "0x400004c4",
+      "kind": "strncmp"
+    },
+    {
+      "addr": "0x400008a8",
+      "kind": "bswapsi2"
+    },
+    {
+      "addr": "0x4000057c",
+      "kind": "libc_div"
+    },
+    {
+      "addr": "0x40000584",
+      "kind": "libc_div"
+    },
+    {
+      "addr": "0x400004a4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000051c",
+      "kind": "memchr"
+    },
+    {
+      "addr": "0x40000534",
+      "kind": "strchr"
+    },
+    {
+      "addr": "0x40000558",
+      "kind": "strnlen"
+    },
+    {
+      "addr": "0x400004d0",
+      "kind": "bzero"
+    },
+    {
+      "addr": "0x400006d8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006dc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006ec",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006f0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006f4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006f8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006fc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000700",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000704",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000708",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003b8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003b0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003a8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003ac",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003a0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000039c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003b4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003a4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003bc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000458",
+      "kind": "multi_heap_get_allocated_size"
+    },
+    {
+      "addr": "0x4000045c",
+      "kind": "multi_heap_register"
+    },
+    {
+      "addr": "0x40000460",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000464",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000047c",
+      "kind": "multi_heap_malloc"
+    },
+    {
+      "addr": "0x40000480",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000484",
+      "kind": "multi_heap_realloc"
+    },
+    {
+      "addr": "0x40000488",
+      "kind": "multi_heap_aligned_alloc_offs"
+    },
+    {
+      "addr": "0x4000048c",
+      "kind": "multi_heap_aligned_alloc"
+    },
+    {
+      "addr": "0x40000490",
+      "kind": "ret_one"
+    },
+    {
+      "addr": "0x40000494",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000498",
+      "kind": "multi_heap_free_size"
+    },
+    {
+      "addr": "0x4000049c",
+      "kind": "multi_heap_free_size"
+    },
+    {
+      "addr": "0x400004a0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003c8",
+      "kind": "systimer_hal_set_tick_rate_ops"
+    },
+    {
+      "addr": "0x400003cc",
+      "kind": "systimer_hal_get_counter_value"
+    },
+    {
+      "addr": "0x400003d0",
+      "kind": "systimer_hal_get_time"
+    },
+    {
+      "addr": "0x400003d4",
+      "kind": "systimer_hal_set_alarm_target"
+    },
+    {
+      "addr": "0x400003d8",
+      "kind": "systimer_hal_set_alarm_period"
+    },
+    {
+      "addr": "0x400003dc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003e0",
+      "kind": "systimer_hal_enable_alarm_int"
+    },
+    {
+      "addr": "0x400003e4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003e8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003ec",
+      "kind": "systimer_hal_enable_counter"
+    },
+    {
+      "addr": "0x400003f0",
+      "kind": "systimer_hal_select_alarm_mode"
+    },
+    {
+      "addr": "0x400003f4",
+      "kind": "systimer_hal_connect_alarm_counter"
+    },
+    {
+      "addr": "0x400003f8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400001e4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400001e8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005b0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005d0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005f0",
+      "kind": "printf_uart0"
+    },
+    {
+      "addr": "0x40000610",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000618",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000afc",
+      "kind": "ret_zero"
     }
   ],
   "peripherals": [
@@ -240,7 +628,8 @@
       "size": "0x1000",
       "params": {
         "sysclk_offset": "0x110",
-        "xtal_mhz": "40"
+        "xtal_mhz": "40",
+        "word_0x01C": "0x00000500"
       }
     },
     {
@@ -293,9 +682,101 @@
       "params": {
         "variant": "l1cache"
       }
+    },
+    {
+      "name": "SPI1",
+      "ip": "esp32.mspi",
+      "base": "0x60003000",
+      "size": "0x1000"
+    },
+    {
+      "name": "INTPRI",
+      "ip": "esp32.intpri",
+      "base": "0x600C5000",
+      "size": "0x400",
+      "irqs": [
+        22,
+        23,
+        24,
+        25
+      ]
     }
   ],
   "intc_base": "0x60010000",
   "intc_ctrl_base": "0x20001000",
-  "svd_file": "esp32/esp32c6.svd"
+  "svd_file": "esp32/esp32c6.svd",
+  "initial_words": [
+    {
+      "addr": "0x4087ffec",
+      "value": "0x4087ffc0"
+    },
+    {
+      "addr": "0x4087ffc0",
+      "value": "0x001640c8"
+    },
+    {
+      "addr": "0x4087ffc4",
+      "value": "0x00400000"
+    },
+    {
+      "addr": "0x4087ffc8",
+      "value": "0x00010000"
+    },
+    {
+      "addr": "0x4087ffcc",
+      "value": "0x00001000"
+    },
+    {
+      "addr": "0x4087ffd0",
+      "value": "0x00000100"
+    },
+    {
+      "addr": "0x4087ffd4",
+      "value": "0x0000ffff"
+    },
+    {
+      "addr": "0x4087ffd8",
+      "value": "0x4004fe00"
+    },
+    {
+      "addr": "0x42020000",
+      "value": "0x200202e9"
+    },
+    {
+      "addr": "0x42020004",
+      "value": "0x40800000"
+    },
+    {
+      "addr": "0x42020008",
+      "value": "0x000000ee"
+    },
+    {
+      "addr": "0x4202000c",
+      "value": "0x0000000d"
+    },
+    {
+      "addr": "0x42020010",
+      "value": "0x00c70000"
+    },
+    {
+      "addr": "0x4004fffc",
+      "value": "0x4004ff00"
+    },
+    {
+      "addr": "0x4004ff00",
+      "value": "0x4087e000"
+    },
+    {
+      "addr": "0x4004ff04",
+      "value": "0x4087e000"
+    },
+    {
+      "addr": "0x4004ff08",
+      "value": "0x4087e000"
+    },
+    {
+      "addr": "0x4004ff0c",
+      "value": "0x40880000"
+    }
+  ]
 }

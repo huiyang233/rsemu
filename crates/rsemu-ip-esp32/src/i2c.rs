@@ -271,6 +271,13 @@ impl MmioPeripheral for Esp32C3I2c {
             0x28 => {
                 self.int_ena = w;
                 self.update_timing(ctx.now_ps());
+                if self.trans_complete_pending
+                    && (self.int_ena & INT_TRANS_COMPLETE) != 0
+                    && self.trans_event.is_none()
+                {
+                    let delay = self.busy_until_ps.saturating_sub(ctx.now_ps()).max(1);
+                    self.trans_event = Some(ctx.schedule_after(delay, TAG_TRANS_COMPLETE));
+                }
                 if let Some(src) = self.irq_source {
                     if (self.int_raw & self.int_ena) != 0 {
                         ctx.raise_irq(src);

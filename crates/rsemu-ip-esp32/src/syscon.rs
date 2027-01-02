@@ -133,7 +133,14 @@ impl Esp32C3System {
             }
         };
         ctx.set_clock_hz("cpu", cpu_hz);
-        ctx.set_clock_hz("apb", if soc_clk_sel == 1 { self.pll_apb_hz } else { cpu_hz });
+        ctx.set_clock_hz(
+            "apb",
+            if soc_clk_sel == 1 {
+                self.pll_apb_hz
+            } else {
+                cpu_hz
+            },
+        );
     }
 }
 
@@ -169,13 +176,23 @@ impl MmioPeripheral for Esp32C3System {
         } else if reg == 0x0058 || (reg == 0x0008 && self.smp_boot.is_none()) {
             // On ESP32-S3 (smp_boot present), offset 0x0008 is CPU_PERI_CLK_EN_REG, not CPU_PER_CONF.
             self.update_clocks(ctx);
-        } else if (0x0028..=0x0034).contains(&reg) {
-            let idx = ((reg - 0x0028) / 4) as usize;
-            if let Some(irq) = self.sw_irqs[idx] {
-                if (next & 1) != 0 {
-                    ctx.raise_irq(irq);
-                } else {
-                    ctx.lower_irq(irq);
+        } else {
+            // ESP32-C3: CPU_INTR_FROM_CPU_0..3 at 0x0028..=0x0034;
+            // ESP32-S3 (smp_boot present): CPU_INTR_FROM_CPU_0..3 at 0x0030..=0x003C.
+            let sw_base = if self.smp_boot.is_some() {
+                0x0030
+            } else {
+                0x0028
+            };
+            if reg >= sw_base && reg <= sw_base + 12 {
+                let idx = ((reg - sw_base) / 4) as usize;
+                if let Some(irq) = self.sw_irqs[idx] {
+                    if (next & 1) != 0 {
+                        ctx.raise_irq(irq);
+                        ctx.request_cpu_stop();
+                    } else {
+                        ctx.lower_irq(irq);
+                    }
                 }
             }
         }
@@ -283,9 +300,7 @@ impl MmioPeripheral for Esp32C3RtcCntl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsemu_core::{
-        ClockTree, CoreControlOp, EventScheduler, NullInterruptController, PeriphId,
-    };
+    use rsemu_core::{ClockTree, CoreControlOp, EventScheduler, NullInterruptController, PeriphId};
 
     fn with_ctx(
         clocks: &mut ClockTree,
@@ -295,8 +310,8 @@ mod tests {
         ops: &mut Vec<CoreControlOp>,
         f: impl FnOnce(&mut SimContext<'_>),
     ) {
-        let mut ctx = SimContext::new(0, clocks, sched, intc, PeriphId(0), stop, None)
-            .with_core_ops(ops);
+        let mut ctx =
+            SimContext::new(0, clocks, sched, intc, PeriphId(0), stop, None).with_core_ops(ops);
         f(&mut ctx);
     }
 
@@ -314,25 +329,46 @@ mod tests {
         let mut ops = Vec::new();
 
         // S3 reset default: RESETING (bit 2) = 1.
-        with_ctx(&mut clocks, &mut sched, &mut intc, &mut stop, &mut ops, |ctx| {
-            assert_eq!(sys.read(0x0000, AccessWidth::Word, ctx), 1 << 2);
-            // Writing 0x0008 on S3 must NOT call C3's update_clocks.
-            sys.write(0x0008, AccessWidth::Word, 0x1, ctx);
-        });
+        with_ctx(
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            &mut stop,
+            &mut ops,
+            |ctx| {
+                assert_eq!(sys.read(0x0000, AccessWidth::Word, ctx), 1 << 2);
+                // Writing 0x0008 on S3 must NOT call C3's update_clocks.
+                sys.write(0x0008, AccessWidth::Word, 0x1, ctx);
+            },
+        );
         assert_eq!(clocks.hz("cpu"), 40_000_000);
         assert!(ops.is_empty());
 
         // Set boot address, enable clock gate, still in reset -> no start yet.
-        with_ctx(&mut clocks, &mut sched, &mut intc, &mut stop, &mut ops, |ctx| {
-            sys.write(0x0004, AccessWidth::Word, 0x4200_8000, ctx);
-            sys.write(0x0000, AccessWidth::Word, (1 << 2) | (1 << 1), ctx);
-        });
+        with_ctx(
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            &mut stop,
+            &mut ops,
+            |ctx| {
+                sys.write(0x0004, AccessWidth::Word, 0x4200_8000, ctx);
+                sys.write(0x0000, AccessWidth::Word, (1 << 2) | (1 << 1), ctx);
+            },
+        );
         assert!(ops.is_empty());
 
         // Release reset -> emits Start { core: 1, entry_addr: Some(0x4200_8000) }.
-        with_ctx(&mut clocks, &mut sched, &mut intc, &mut stop, &mut ops, |ctx| {
-            sys.write(0x0000, AccessWidth::Word, 1 << 1, ctx);
-        });
+        with_ctx(
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            &mut stop,
+            &mut ops,
+            |ctx| {
+                sys.write(0x0000, AccessWidth::Word, 1 << 1, ctx);
+            },
+        );
         assert_eq!(
             ops,
             vec![CoreControlOp::Start {
@@ -343,17 +379,31 @@ mod tests {
         ops.clear();
 
         // RTC stall magic 0x86 => c1=0x21 (bits 25:20), c0=0x2 (bits 1:0) -> halts core 1.
-        with_ctx(&mut clocks, &mut sched, &mut intc, &mut stop, &mut ops, |ctx| {
-            rtc.write(0x0000, AccessWidth::Word, 0x2, ctx);
-            rtc.write(0x00BC, AccessWidth::Word, 0x21 << 20, ctx);
-        });
+        with_ctx(
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            &mut stop,
+            &mut ops,
+            |ctx| {
+                rtc.write(0x0000, AccessWidth::Word, 0x2, ctx);
+                rtc.write(0x00BC, AccessWidth::Word, 0x21 << 20, ctx);
+            },
+        );
         assert_eq!(ops, vec![CoreControlOp::Halt { core: 1 }]);
         ops.clear();
 
         // Clearing RTC stall restarts core 1.
-        with_ctx(&mut clocks, &mut sched, &mut intc, &mut stop, &mut ops, |ctx| {
-            rtc.write(0x00BC, AccessWidth::Word, 0, ctx);
-        });
+        with_ctx(
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            &mut stop,
+            &mut ops,
+            |ctx| {
+                rtc.write(0x00BC, AccessWidth::Word, 0, ctx);
+            },
+        );
         assert_eq!(
             ops,
             vec![CoreControlOp::Start {
@@ -364,9 +414,16 @@ mod tests {
         ops.clear();
 
         // Setting RUNSTALL (bit 0) halts core 1.
-        with_ctx(&mut clocks, &mut sched, &mut intc, &mut stop, &mut ops, |ctx| {
-            sys.write(0x0000, AccessWidth::Word, (1 << 1) | (1 << 0), ctx);
-        });
+        with_ctx(
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            &mut stop,
+            &mut ops,
+            |ctx| {
+                sys.write(0x0000, AccessWidth::Word, (1 << 1) | (1 << 0), ctx);
+            },
+        );
         assert_eq!(ops, vec![CoreControlOp::Halt { core: 1 }]);
         ops.clear();
 
@@ -385,10 +442,17 @@ mod tests {
         let mut intc = NullInterruptController;
         let mut stop = false;
         let mut ops = Vec::new();
-        with_ctx(&mut clocks, &mut sched, &mut intc, &mut stop, &mut ops, |ctx| {
-            sys.write(0x0008, AccessWidth::Word, 1, ctx); // cpuperiod_sel=1
-            sys.write(0x0058, AccessWidth::Word, 1 << 10, ctx); // soc_clk_sel=PLL
-        });
+        with_ctx(
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            &mut stop,
+            &mut ops,
+            |ctx| {
+                sys.write(0x0008, AccessWidth::Word, 1, ctx); // cpuperiod_sel=1
+                sys.write(0x0058, AccessWidth::Word, 1 << 10, ctx); // soc_clk_sel=PLL
+            },
+        );
         assert_eq!(clocks.hz("cpu"), 120_000_000);
         assert_eq!(clocks.hz("apb"), 40_000_000);
     }

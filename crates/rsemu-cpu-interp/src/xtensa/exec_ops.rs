@@ -6,9 +6,11 @@ use super::decode::{B4CONST, B4CONSTU, RawInsn, clamps_at, sext_from, xtensa_nsa
 use super::exec::ExecEngine;
 use super::fpu::exec_bool_op;
 use super::regs::{
-    EXCCAUSE_DIV_BY_ZERO, EXCCAUSE_ILLEGAL, EXCCAUSE_SYSCALL, SR_INTENABLE, SR_INTERRUPT,
+    EXCCAUSE_DIV_BY_ZERO, EXCCAUSE_ILLEGAL, EXCCAUSE_SYSCALL, SR_INTENABLE, SR_INTERRUPT, SR_PS,
 };
-use super::window::{exec_entry, exec_movsp, exec_retw, exec_rfwo, exec_rfwu, exec_rotw};
+use super::window::{
+    check_window_overflow_reg, exec_entry, exec_movsp, exec_retw, exec_rfwo, exec_rfwu, exec_rotw,
+};
 
 impl ExecEngine {
     #[allow(clippy::too_many_arguments)]
@@ -21,6 +23,7 @@ impl ExecEngine {
         pc: u32,
         next_pc: u32,
         ctx: &mut RunContext<'_>,
+        stop_requested: &mut bool,
     ) -> Result<Option<StopReason>, String> {
         let a_s = self.state.win.read_a(s);
         let a_t = self.state.win.read_a(t);
@@ -75,6 +78,9 @@ impl ExecEngine {
                     let old_ps = self.state.ps;
                     self.state.set_ps_intlevel(s);
                     self.state.win.write_a(t, old_ps);
+                    if s < (old_ps & 0xF) as u8 {
+                        *stop_requested = true;
+                    }
                 }
                 7 => {
                     self.state.set_ps_intlevel(s);
@@ -83,7 +89,17 @@ impl ExecEngine {
                 }
                 _ => tracing::debug!(r, s, t, "unmodeled Xtensa ST0 op"),
             },
-            1 => self.state.win.write_a(r, a_s & a_t),
+            1 => {
+                let max_reg = r.max(s).max(t);
+                if max_reg >= 4
+                    && self.state.ps_woe()
+                    && !self.state.ps_excm()
+                    && check_window_overflow_reg(&mut self.state, pc, max_reg)
+                {
+                    return Ok(None);
+                }
+                self.state.win.write_a(r, a_s & a_t);
+            }
             2 => self.state.win.write_a(r, a_s | a_t),
             3 => self.state.win.write_a(r, a_s ^ a_t),
             4 => match r {
@@ -147,7 +163,7 @@ impl ExecEngine {
                 let old = self.state.read_sr(sr);
                 self.state.write_sr(sr, a_t);
                 self.state.win.write_a(t, old);
-                if matches!(sr, SR_INTERRUPT | SR_INTENABLE) {
+                if matches!(sr, SR_INTERRUPT | SR_INTENABLE | SR_PS) {
                     *stop_requested = true;
                 }
             }
@@ -192,6 +208,11 @@ impl ExecEngine {
         let a_s = self.state.win.read_a(s);
         let a_t = self.state.win.read_a(t);
         match op2 {
+            6 => self.state.win.write_a(r, u32::from(a_s < a_t)),
+            7 => self
+                .state
+                .win
+                .write_a(r, u32::from((a_s as i32) < (a_t as i32))),
             8 => self.state.win.write_a(r, a_s.wrapping_mul(a_t)),
             10 => self
                 .state
@@ -247,7 +268,7 @@ impl ExecEngine {
             1 => {
                 let sr = insn.sr();
                 self.state.write_sr(sr, a_t);
-                if matches!(sr, SR_INTERRUPT | SR_INTENABLE) {
+                if matches!(sr, SR_INTERRUPT | SR_INTENABLE | SR_PS) {
                     *stop_requested = true;
                 }
             }
@@ -292,7 +313,13 @@ impl ExecEngine {
         self.state.pc = target;
     }
 
-    pub(super) fn exec_si(&mut self, insn: RawInsn, pc: u32, next_pc: u32) {
+    pub(super) fn exec_si(
+        &mut self,
+        insn: RawInsn,
+        pc: u32,
+        next_pc: u32,
+        acc: &mut super::exec::MemAccess<'_, '_>,
+    ) {
         let n = insn.t & 0x3;
         let m = (insn.t >> 2) & 0x3;
         let a_s = self.state.win.read_a(insn.s);
@@ -325,7 +352,13 @@ impl ExecEngine {
             }
             _ => match m {
                 0 => {
+                    let callinc = self.state.ps_callinc();
+                    let sp_old = self.state.win.read_a(insn.s);
                     let _ = exec_entry(&mut self.state, pc, insn.s, insn.imm12());
+                    if callinc == 0 && insn.s == 1 && sp_old != 0 {
+                        let sp_new = self.state.win.read_a(insn.s);
+                        let _ = acc.store_u32(sp_new.wrapping_sub(12), sp_old);
+                    }
                 }
                 1 => match insn.r {
                     0 if !self.state.read_br(insn.s) => {

@@ -54,6 +54,13 @@
       "size": "0x2000",
       "writable": true,
       "executable": true
+    },
+    {
+      "name": "DROM_MASK",
+      "start": "0x3FF00000",
+      "size": "0x20000",
+      "writable": false,
+      "executable": false
     }
   ],
   "fallback_ranges": [
@@ -137,7 +144,7 @@
     },
     {
       "addr": "0x40000040",
-      "kind": "ets_printf"
+      "kind": "ret_zero"
     },
     {
       "addr": "0x40000084",
@@ -181,6 +188,202 @@
     },
     {
       "addr": "0x40000548",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000150",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000134",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000010c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000584",
+      "kind": "ret_160"
+    },
+    {
+      "addr": "0x40000044",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000048",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000068",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000071c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000720",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000724",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000728",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000072c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005f4",
+      "kind": "intr_matrix_set_c3"
+    },
+    {
+      "addr": "0x400005e0",
+      "kind": "esprv_int_set_priority_c3"
+    },
+    {
+      "addr": "0x400005e4",
+      "kind": "esprv_int_set_threshold_c3"
+    },
+    {
+      "addr": "0x400005e8",
+      "kind": "esprv_int_enable_c3"
+    },
+    {
+      "addr": "0x400005ec",
+      "kind": "esprv_int_disable_c3"
+    },
+    {
+      "addr": "0x400005f0",
+      "kind": "esprv_int_set_type_c3"
+    },
+    {
+      "addr": "0x400005f8",
+      "kind": "ets_intr_lock"
+    },
+    {
+      "addr": "0x400005fc",
+      "kind": "ets_intr_unlock"
+    },
+    {
+      "addr": "0x40000434",
+      "kind": "qsort"
+    },
+    {
+      "addr": "0x40000374",
+      "kind": "strlen"
+    },
+    {
+      "addr": "0x4000036c",
+      "kind": "strcmp"
+    },
+    {
+      "addr": "0x40000364",
+      "kind": "strcpy"
+    },
+    {
+      "addr": "0x4000079c",
+      "kind": "clzsi2"
+    },
+    {
+      "addr": "0x400007a8",
+      "kind": "ctzsi2"
+    },
+    {
+      "addr": "0x400007d4",
+      "kind": "ffssi2"
+    },
+    {
+      "addr": "0x40000888",
+      "kind": "popcountsi2"
+    },
+    {
+      "addr": "0x40000350",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000368",
+      "kind": "strncpy"
+    },
+    {
+      "addr": "0x40000370",
+      "kind": "strncmp"
+    },
+    {
+      "addr": "0x40000788",
+      "kind": "bswapsi2"
+    },
+    {
+      "addr": "0x40000428",
+      "kind": "libc_div"
+    },
+    {
+      "addr": "0x40000430",
+      "kind": "libc_div"
+    },
+    {
+      "addr": "0x40000060",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400003c8",
+      "kind": "memchr"
+    },
+    {
+      "addr": "0x400003e0",
+      "kind": "strchr"
+    },
+    {
+      "addr": "0x40000404",
+      "kind": "strnlen"
+    },
+    {
+      "addr": "0x4000037c",
+      "kind": "bzero"
+    },
+    {
+      "addr": "0x400005a0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005a4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005b4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005b8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005bc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005c0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005c4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005c8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005cc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005d0",
       "kind": "ret_zero"
     }
   ],
@@ -240,14 +443,16 @@
       "ip": "esp32c3.uart",
       "base": "0x60010000",
       "size": "0x400",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 22
     },
     {
       "name": "I2C0",
       "ip": "esp32c3.i2c",
       "base": "0x60013000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 29
     },
     {
       "name": "TIMG0",
@@ -319,8 +524,88 @@
       "params": {
         "variant": "c3"
       }
+    },
+    {
+      "name": "SPI1",
+      "ip": "esp32.mspi",
+      "base": "0x60002000",
+      "size": "0x1000"
     }
   ],
   "intc_base": "0x600C2000",
-  "svd_file": "esp32/esp32c3.svd"
+  "svd_file": "esp32/esp32c3.svd",
+  "initial_words": [
+    {
+      "addr": "0x3fcdfff0",
+      "value": "0x3fcdffc0"
+    },
+    {
+      "addr": "0x3fcdffc0",
+      "value": "0x001640c8"
+    },
+    {
+      "addr": "0x3fcdffc4",
+      "value": "0x00400000"
+    },
+    {
+      "addr": "0x3fcdffc8",
+      "value": "0x00010000"
+    },
+    {
+      "addr": "0x3fcdffcc",
+      "value": "0x00001000"
+    },
+    {
+      "addr": "0x3fcdffd0",
+      "value": "0x00000100"
+    },
+    {
+      "addr": "0x3fcdffd4",
+      "value": "0x0000ffff"
+    },
+    {
+      "addr": "0x3fcdffd8",
+      "value": "0x00000000"
+    },
+    {
+      "addr": "0x3c020000",
+      "value": "0x200202e9"
+    },
+    {
+      "addr": "0x3c020004",
+      "value": "0x40380000"
+    },
+    {
+      "addr": "0x3c020008",
+      "value": "0x000000ee"
+    },
+    {
+      "addr": "0x3c02000c",
+      "value": "0x00000005"
+    },
+    {
+      "addr": "0x3c020010",
+      "value": "0x00c70000"
+    },
+    {
+      "addr": "0x3ff1fffc",
+      "value": "0x3ff1ff00"
+    },
+    {
+      "addr": "0x3ff1ff00",
+      "value": "0x3fcde000"
+    },
+    {
+      "addr": "0x3ff1ff04",
+      "value": "0x3fcde000"
+    },
+    {
+      "addr": "0x3ff1ff08",
+      "value": "0x3fcde000"
+    },
+    {
+      "addr": "0x3ff1ff0c",
+      "value": "0x3fce0000"
+    }
+  ]
 }

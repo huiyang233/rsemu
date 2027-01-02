@@ -21,11 +21,11 @@ use rsemu_ip_esp32::{
     Esp32C3IntMatrixMmio, Esp32C3IntMatrixState, Esp32C3RtcCntl, Esp32C3Spi, Esp32C3System,
     Esp32C3Systimer, Esp32C3Timg, Esp32C3Uart, Esp32ClicController, Esp32ClicIntMtxMmio,
     Esp32ClicMmio, Esp32ClicState, Esp32Extmem, Esp32GpioInputHandle, Esp32GpioLayout,
-    Esp32I2cAnaMst, Esp32IntMtxMmio, Esp32LpTimer, Esp32LpWdt, Esp32Pcr, Esp32PcrLayout,
-    Esp32PhyStub, Esp32PlicController, Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, Esp32Rng,
-    Esp32SmpBootState, Esp32WifiMac, Esp32XtensaIntController, Esp32XtensaIntMatrixMmio,
-    Esp32XtensaIntMatrixState, ExtmemVariant, encode_rom_stub, encode_xtensa_j,
-    encode_xtensa_rom_stub,
+    Esp32I2cAnaMst, Esp32IntMtxMmio, Esp32IntPri, Esp32LpTimer, Esp32LpWdt, Esp32Mspi,
+    Esp32P4HpSysClkrst, Esp32Pcr, Esp32PcrLayout, Esp32PhyStub, Esp32PlicController,
+    Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, Esp32Rng, Esp32SmpBootState, Esp32WifiMac,
+    Esp32XtensaIntController, Esp32XtensaIntMatrixMmio, Esp32XtensaIntMatrixState, ExtmemVariant,
+    encode_rom_stub, encode_xtensa_j, encode_xtensa_rom_stub,
 };
 use rsemu_ip_stm32::{
     AdcInputHandle, AdcVariant, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle, FpuMmio,
@@ -77,6 +77,20 @@ pub enum CpuEngine {
 pub struct SocBuilder;
 
 impl SocBuilder {
+    /// Applies declarative `initial_words` from `SocConfig` into `space` whenever the target
+    /// 4-byte slot is currently zero (preserving any bytes explicitly provided by a firmware image).
+    pub fn apply_initial_words(config: &SocConfig, space: &mut AddressSpace) -> Result<(), String> {
+        for entry in &config.initial_words {
+            let addr = parse_u64_addr(&entry.addr)?;
+            let val = parse_u64_addr(&entry.value)? as u32;
+            let mut cur = [0u8; 4];
+            if space.read_mem_bytes(addr, &mut cur).is_err() || cur == [0, 0, 0, 0] {
+                space.load_bytes(addr, &val.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Parses a `SocConfig` JSON manifest from an in-memory string (WASM-friendly).
     pub fn load_config_str(raw: &str) -> Result<SocConfig, String> {
         serde_json::from_str(raw).map_err(|e| format!("failed to parse SoC config: {e}"))
@@ -414,6 +428,8 @@ impl SocBuilder {
             }
         }
 
+        Self::apply_initial_words(config, &mut space)?;
+
         let entry_addr = parse_u64_addr(&config.entry_addr)?;
         if config.arch == SocArchConfig::Xtensa && config.cores >= 2 {
             let profile = match config.cpu_profile.as_str() {
@@ -457,6 +473,7 @@ impl SocBuilder {
             )?;
             if let Some(init_sp) = infer_initial_sp(config)? {
                 machine.set_initial_sp(1, init_sp);
+                machine.set_core_initial_sp(1, 1, init_sp.saturating_sub(0x2000));
             }
             return Ok((machine, handles));
         }
@@ -853,9 +870,17 @@ fn build_peripheral(
             {
                 pcr = pcr.with_bus_clk_update_offset(off);
             }
+            for (k, v) in &p.params {
+                if let Some(off_str) = k.strip_prefix("word_")
+                    && let (Ok(off), Ok(val)) = (parse_u64_addr(off_str), parse_u64_addr(v))
+                {
+                    pcr = pcr.with_preset(off, val as u32);
+                }
+            }
             Ok(Box::new(pcr))
         }
         "esp32.pmu" => Ok(Box::new(Esp32Pmu::new(&p.name))),
+        "esp32.hp_sys_clkrst" => Ok(Box::new(Esp32P4HpSysClkrst::new(&p.name))),
         "esp32.lp_wdt" => Ok(Box::new(Esp32LpWdt::new(&p.name))),
         "esp32.lp_timer" => Ok(Box::new(Esp32LpTimer::new(
             &p.name,
@@ -876,6 +901,24 @@ fn build_peripheral(
                 None => ExtmemVariant::C3,
             };
             Ok(Box::new(Esp32Extmem::new(&p.name, variant)))
+        }
+        "esp32.mspi" => {
+            let mut mspi = Esp32Mspi::new(&p.name);
+            if let Some(raw) = p.params.get("jedec_id")
+                && let Ok(id) = parse_u64_addr(raw)
+            {
+                mspi = mspi.with_jedec_id(id as u32);
+            }
+            Ok(Box::new(mspi))
+        }
+        "esp32.intpri" => {
+            let mut irqs = [22u32, 23, 24, 25];
+            for (dst, &src) in irqs.iter_mut().zip(p.irqs.iter()) {
+                if let Some(irq) = src {
+                    *dst = irq;
+                }
+            }
+            Ok(Box::new(Esp32IntPri::new(&p.name, irqs)))
         }
         "esp32c3.efuse" => {
             let mut words = HashMap::new();

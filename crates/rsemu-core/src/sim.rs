@@ -155,6 +155,9 @@ impl SimMachine {
         }
         slot.intc.reset();
         slot.cpu.reset(&self.address_space, slot.entry_addr)?;
+        if let Some((reg, sp)) = slot.initial_sp {
+            slot.cpu.write_reg(reg, sp)?;
+        }
         slot.started = true;
         slot.wfi_waiting = false;
         Ok(())
@@ -176,6 +179,13 @@ impl SimMachine {
     /// Configures an initial stack pointer written to core 0 register `sp_reg_index` on `reset()`.
     pub fn set_initial_sp(&mut self, sp_reg_index: u32, sp_addr: u64) {
         self.cores[0].initial_sp = Some((sp_reg_index, sp_addr));
+    }
+
+    /// Configures an initial stack pointer written to `core` register `sp_reg_index` on `reset()` / `start_core()`.
+    pub fn set_core_initial_sp(&mut self, core: usize, sp_reg_index: u32, sp_addr: u64) {
+        if let Some(slot) = self.cores.get_mut(core) {
+            slot.initial_sp = Some((sp_reg_index, sp_addr));
+        }
     }
 
     /// Resets all cores, peripherals, interrupt controllers, scheduler, and virtual clock.

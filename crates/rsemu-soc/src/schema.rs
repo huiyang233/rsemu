@@ -32,6 +32,14 @@ pub struct RomStubConfig {
     pub kind: String,
 }
 
+/// Optional initial 32-bit word written into RAM/ROM during SoC assembly
+/// (e.g., ESP32 Mask ROM DRAM variables such as `rom_spiflash_legacy_data`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitialWordConfig {
+    pub addr: String,
+    pub value: String,
+}
+
 /// Contiguous RAM or ROM/Flash segment declaration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryRegionEntryConfig {
@@ -120,6 +128,8 @@ pub struct SocConfig {
     pub fallback_ranges: Vec<FallbackRangeConfig>,
     #[serde(default)]
     pub rom_stubs: Vec<RomStubConfig>,
+    #[serde(default)]
+    pub initial_words: Vec<InitialWordConfig>,
     #[serde(default)]
     pub svd_file: Option<String>,
     #[serde(default)]

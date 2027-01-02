@@ -585,6 +585,7 @@ fn main() -> Result<(), String> {
             .address_space_mut()
             .load_bytes(seg.load_address, &seg.bytes)?;
     }
+    SocBuilder::apply_initial_words(&config, machine.address_space_mut())?;
     if (config.arch == SocArchConfig::Riscv32 || config.arch == SocArchConfig::Xtensa)
         && args.load_addr.is_none()
         && let Some(ep) = image.entry_point()
@@ -676,6 +677,9 @@ fn main() -> Result<(), String> {
     println!("virtual_time_us={}", machine.now_ps() / 1_000_000);
     println!("cpu_hz={}", machine.clocks().hz(&config.cpu_clock_domain));
     println!("pc=0x{:08x}", machine.pc());
+    if let Some(pc1) = machine.core_pc(1) {
+        println!("core1_pc=0x{pc1:08x}");
+    }
     println!("sp=0x{:08x}", machine.sp());
     for i in 0..4u32 {
         if let Ok(v) = machine.read_reg(i) {

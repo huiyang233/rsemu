@@ -50,12 +50,12 @@ impl WindowFile {
     }
 }
 
-/// Checks if a colliding window exists among `new_wb..new_wb+4` (mod 16).
+/// Checks if a colliding window exists among `old_wb+1..=old_wb+callinc+3` (mod 16).
 /// Returns `(colliding_wb, overflow_vector_offset)` when a live frame collides.
-fn find_overflow(ws: u32, new_wb: u32) -> Option<(u32, u32)> {
+fn find_overflow(ws: u32, old_wb: u32, callinc: u32) -> Option<(u32, u32)> {
     let mut colliding = None;
-    for off in 0..4u32 {
-        let w = (new_wb.wrapping_add(off)) & 0xF;
+    for off in 1..=(callinc + 3) {
+        let w = (old_wb.wrapping_add(off)) & 0xF;
         if (ws & (1u32 << w)) != 0 {
             colliding = Some(w);
             break;
@@ -71,6 +71,47 @@ fn find_overflow(ws: u32, new_wb: u32) -> Option<(u32, u32)> {
         VEC_WINDOW_OF12
     };
     Some((w, vec_off))
+}
+
+/// Checks if a colliding window exists among `wb+1..=wb+(max_reg>>2)` (mod 16) when an
+/// instruction accesses register `a4..a15` with `PS.WOE=1 && !PS.EXCM` (e.g. `and a12, a12, a12`
+/// in Xtensa `_xt_context_save` / `xthal_window_spill_nw`).
+/// Returns `true` if a Window Overflow exception was taken.
+pub(crate) fn check_window_overflow_reg(
+    state: &mut XtensaState,
+    insn_pc: u32,
+    max_reg: u8,
+) -> bool {
+    let span = u32::from(max_reg >> 2);
+    if span == 0 {
+        return false;
+    }
+    let wb = state.win.windowbase & 0xF;
+    let ws = state.win.windowstart;
+    let mut colliding = None;
+    for off in 1..=span {
+        let w = (wb.wrapping_add(off)) & 0xF;
+        if (ws & (1u32 << w)) != 0 {
+            colliding = Some(w);
+            break;
+        }
+    }
+    let Some(w) = colliding else {
+        return false;
+    };
+    let vec_off = if (ws & (1u32 << ((w + 1) & 0xF))) != 0 {
+        VEC_WINDOW_OF4
+    } else if (ws & (1u32 << ((w + 2) & 0xF))) != 0 {
+        VEC_WINDOW_OF8
+    } else {
+        VEC_WINDOW_OF12
+    };
+    state.epc[0] = insn_pc;
+    state.set_ps_owb(wb as u8);
+    state.win.windowbase = w;
+    state.set_ps_excm(true);
+    state.pc = state.vecbase.wrapping_add(vec_off);
+    true
 }
 
 /// Executes `ENTRY as, imm12` (framesize = `imm12 << 3`).
@@ -90,7 +131,7 @@ pub(crate) fn exec_entry(state: &mut XtensaState, entry_pc: u32, s: u8, imm12: u
 
     if state.ps_woe()
         && !state.ps_excm()
-        && let Some((w, vec_off)) = find_overflow(state.win.windowstart, new_wb)
+        && let Some((w, vec_off)) = find_overflow(state.win.windowstart, old_wb, callinc)
     {
         state.epc[0] = entry_pc;
         state.set_ps_owb(old_wb as u8);

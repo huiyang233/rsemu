@@ -31,6 +31,13 @@
       "executable": false
     },
     {
+      "name": "DROM_MASK",
+      "start": "0x3FF00000",
+      "size": "0x20000",
+      "writable": false,
+      "executable": false
+    },
+    {
       "name": "IROM_MASK",
       "start": "0x40000000",
       "size": "0x60000",
@@ -359,7 +366,7 @@
     },
     {
       "addr": "0x40005d54",
-      "kind": "ret_zero"
+      "kind": "ret_one"
     },
     {
       "addr": "0x40005d60",
@@ -368,6 +375,186 @@
     {
       "addr": "0x40005d6c",
       "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400016e0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400016d4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400016f8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000a98",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005dc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000648",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001ad0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001adc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001ae8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001af4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001b00",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001b0c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001b24",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001c38",
+      "kind": "xtos_set_intlevel"
+    },
+    {
+      "addr": "0x40001a40",
+      "kind": "ret_240"
+    },
+    {
+      "addr": "0x40001b54",
+      "kind": "intr_matrix_set_s3"
+    },
+    {
+      "addr": "0x40001f74",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001fa4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001f50",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001f5c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001fb0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40002004",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40002010",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000588",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005a0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005b8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006a8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000708",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001b60",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001b6c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001c08",
+      "kind": "xtos_set_intlevel"
+    },
+    {
+      "addr": "0x40001ce0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001c98",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001488",
+      "kind": "qsort"
+    },
+    {
+      "addr": "0x40001248",
+      "kind": "strlen"
+    },
+    {
+      "addr": "0x40001230",
+      "kind": "strcmp"
+    },
+    {
+      "addr": "0x40001218",
+      "kind": "strcpy"
+    },
+    {
+      "addr": "0x40001260",
+      "kind": "bzero"
+    },
+    {
+      "addr": "0x40001344",
+      "kind": "memchr"
+    },
+    {
+      "addr": "0x4000138c",
+      "kind": "strchr"
+    },
+    {
+      "addr": "0x400013f8",
+      "kind": "strnlen"
+    },
+    {
+      "addr": "0x40001464",
+      "kind": "libc_div"
+    },
+    {
+      "addr": "0x4000123c",
+      "kind": "strncmp"
+    },
+    {
+      "addr": "0x40001224",
+      "kind": "strncpy"
+    },
+    {
+      "addr": "0x400021d8",
+      "kind": "bswapsi2"
     }
   ],
   "peripherals": [
@@ -513,6 +700,86 @@
       "params": {
         "variant": "s3"
       }
+    },
+    {
+      "name": "SPI1",
+      "ip": "esp32.mspi",
+      "base": "0x60002000",
+      "size": "0x1000"
+    }
+  ],
+  "initial_words": [
+    {
+      "addr": "0x3fceffe4",
+      "value": "0x3fceffb0"
+    },
+    {
+      "addr": "0x3fceffb0",
+      "value": "0x001640c8"
+    },
+    {
+      "addr": "0x3fceffb4",
+      "value": "0x00400000"
+    },
+    {
+      "addr": "0x3fceffb8",
+      "value": "0x00010000"
+    },
+    {
+      "addr": "0x3fceffbc",
+      "value": "0x00001000"
+    },
+    {
+      "addr": "0x3fceffc0",
+      "value": "0x00000100"
+    },
+    {
+      "addr": "0x3fceffc4",
+      "value": "0x0000ffff"
+    },
+    {
+      "addr": "0x3fceffc8",
+      "value": "0x00000000"
+    },
+    {
+      "addr": "0x3c020000",
+      "value": "0x200202e9"
+    },
+    {
+      "addr": "0x3c020004",
+      "value": "0x40375518"
+    },
+    {
+      "addr": "0x3c020008",
+      "value": "0x000000ee"
+    },
+    {
+      "addr": "0x3c02000c",
+      "value": "0x00000009"
+    },
+    {
+      "addr": "0x3c020010",
+      "value": "0x00c70000"
+    },
+    {
+      "addr": "0x3ff1fffc",
+      "value": "0x3ff1ff00"
+    },
+    {
+      "addr": "0x3ff1ff00",
+      "value": "0x3fcee000"
+    },
+    {
+      "addr": "0x3ff1ff04",
+      "value": "0x3fcee000"
+    },
+    {
+      "addr": "0x3ff1ff08",
+      "value": "0x3fcee000"
+    },
+    {
+      "addr": "0x3ff1ff0c",
+      "value": "0x3fd00000"
     }
   ]
 }

@@ -31,6 +31,7 @@ pub struct Esp32Pcr {
     layout: Esp32PcrLayout,
     xtal_mhz: u32,
     spll_mhz: u32,
+    presets: Vec<(u64, u32)>,
     regs: HashMap<u64, u32>,
 }
 
@@ -46,6 +47,7 @@ impl Esp32Pcr {
             layout: Esp32PcrLayout::V1,
             xtal_mhz,
             spll_mhz,
+            presets: Vec::new(),
             regs: HashMap::new(),
         };
         pcr.reset();
@@ -76,13 +78,21 @@ impl Esp32Pcr {
         self
     }
 
+    /// Adds a reset-default register word preset (`offset -> value`).
+    pub fn with_preset(mut self, offset: u64, value: u32) -> Self {
+        let reg = offset & !3;
+        self.presets.push((reg, value));
+        self.regs.insert(reg, value);
+        self
+    }
+
     fn update_clocks(&self, ctx: &mut SimContext<'_>) {
         let sysclk = self.regs.get(&self.sysclk_offset).copied().unwrap_or(0);
         let sel = (sysclk >> 16) & 0x3;
         let xtal_hz = u64::from(self.xtal_mhz.max(1)) * 1_000_000;
         let (root_hz, is_low_speed) = match self.layout {
             Esp32PcrLayout::V1 => match sel {
-                0 => (xtal_hz, true),                                       // XTAL
+                0 => (xtal_hz, true),                                      // XTAL
                 1 => (u64::from(self.spll_mhz.max(1)) * 1_000_000, false), // SPLL
                 2 => (17_500_000u64, true),                                // FOSC
                 _ => (xtal_hz, true),
@@ -143,6 +153,9 @@ impl MmioPeripheral for Esp32Pcr {
         // Bits 24:30 store XTAL frequency in MHz.
         self.regs
             .insert(self.sysclk_offset, (self.xtal_mhz & 0x7F) << 24);
+        for &(reg, val) in &self.presets {
+            self.regs.insert(reg, val);
+        }
     }
 }
 
@@ -394,6 +407,66 @@ impl MmioPeripheral for Esp32I2cAnaMst {
     }
 }
 
+/// ESP32-P4 `HP_SYS_CLKRST` clock/PLL calibration and divider controller (`0x500E_6000`).
+///
+/// References:
+/// - `esp32p4-0.3.0/src/hp_sys_clkrst.rs` & `esp-hal-1.2.3/src/soc/esp32p4/clocks.rs`
+/// - `0x004` (`ROOT_CLK_CTRL0`): bit 4 `SOC_CLK_DIV_UPDATE` auto-clears on write (WTC).
+/// - `0x0BC` (`ANA_PLL_CTRL0`): read-only `*_CAL_END` bits (`0x155`: PLLA/CPLL/SDIO/SPLL/MPLL)
+///   read as `1` so PLL calibration wait loops complete immediately.
+pub struct Esp32P4HpSysClkrst {
+    name: String,
+    regs: HashMap<u64, u32>,
+}
+
+impl Esp32P4HpSysClkrst {
+    const ROOT_CLK_CTRL0: u64 = 0x004;
+    const SOC_CLK_DIV_UPDATE: u32 = 1 << 4;
+    const ANA_PLL_CTRL0: u64 = 0x0BC;
+    /// `PLLA_CAL_END`(0) | `CPU_PLL_CAL_END`(2) | `SDIO_PLL_CAL_END`(4) | `SYS_PLL_CAL_END`(6) | `MSPI_CAL_END`(8).
+    const ANA_PLL_CAL_END_MASK: u32 = 0x155;
+
+    pub fn new(name: impl Into<String>) -> Self {
+        let mut s = Self {
+            name: name.into(),
+            regs: HashMap::new(),
+        };
+        s.reset();
+        s
+    }
+}
+
+impl MmioPeripheral for Esp32P4HpSysClkrst {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn read(&mut self, offset: u64, width: AccessWidth, _ctx: &mut SimContext<'_>) -> u32 {
+        let reg = offset & !3;
+        let mut word = self.regs.get(&reg).copied().unwrap_or(0);
+        if reg == Self::ANA_PLL_CTRL0 {
+            word |= Self::ANA_PLL_CAL_END_MASK;
+        }
+        extract_read(word, offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: AccessWidth, value: u32, _ctx: &mut SimContext<'_>) {
+        let reg = offset & !3;
+        let cur = self.regs.get(&reg).copied().unwrap_or(0);
+        let mut next = merge_write(cur, offset, width, value);
+        if reg == Self::ROOT_CLK_CTRL0 {
+            next &= !Self::SOC_CLK_DIV_UPDATE;
+        }
+        self.regs.insert(reg, next);
+    }
+
+    fn reset(&mut self) {
+        self.regs.clear();
+        self.regs
+            .insert(Self::ANA_PLL_CTRL0, Self::ANA_PLL_CAL_END_MASK);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,7 +479,15 @@ mod tests {
         let mut sched = EventScheduler::new();
         let mut intc = NullInterruptController;
         let mut stop = false;
-        let mut ctx = SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
 
         pcr.write(0x148, AccessWidth::Word, 0x3, &mut ctx);
         assert_eq!(pcr.read(0x148, AccessWidth::Word, &mut ctx), 0x2);
@@ -423,7 +504,15 @@ mod tests {
         let mut intc = NullInterruptController;
         let mut stop = false;
         {
-            let mut ctx = SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+            let mut ctx = SimContext::new(
+                0,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            );
             pcr_h2.write(0x10C, AccessWidth::Word, 1 << 16, &mut ctx);
             assert_eq!(ctx.clock_hz("cpu"), 96_000_000);
             assert_eq!(ctx.clock_hz("xtal"), 32_000_000);
@@ -447,7 +536,15 @@ mod tests {
         let mut sched = EventScheduler::new();
         let mut intc = NullInterruptController;
         let mut stop = false;
-        let mut ctx = SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
 
         // sel=1 -> RC_FAST (17.5 MHz)
         pcr_c5.write(0x110, AccessWidth::Word, 1 << 16, &mut ctx);
@@ -462,5 +559,56 @@ mod tests {
         pcr_c5.write(0x118, AccessWidth::Word, 0, &mut ctx);
         pcr_c5.write(0x110, AccessWidth::Word, 3 << 16, &mut ctx);
         assert_eq!(ctx.clock_hz("cpu"), 240_000_000);
+    }
+
+    #[test]
+    fn pcr_preset_survives_reset() {
+        let mut pcr = Esp32Pcr::new("PCR", 0x110, 40).with_preset(0x01C, 0x0000_0500);
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+
+        assert_eq!(pcr.read(0x01C, AccessWidth::Word, &mut ctx), 0x0000_0500);
+        pcr.write(0x01C, AccessWidth::Word, 0x1234, &mut ctx);
+        assert_eq!(pcr.read(0x01C, AccessWidth::Word, &mut ctx), 0x1234);
+        pcr.reset();
+        assert_eq!(pcr.read(0x01C, AccessWidth::Word, &mut ctx), 0x0000_0500);
+    }
+
+    #[test]
+    fn p4_hp_sys_clkrst_pll_cal_end_and_div_update() {
+        let mut clkrst = Esp32P4HpSysClkrst::new("HP_SYS_CLKRST");
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+
+        // ANA_PLL_CTRL0 (0x0BC) always reports *_CAL_END bits (0x155) ready.
+        assert_eq!(
+            clkrst.read(0x0BC, AccessWidth::Word, &mut ctx) & 0x155,
+            0x155
+        );
+        // ROOT_CLK_CTRL0 (0x004) bit 4 (SOC_CLK_DIV_UPDATE) auto-clears.
+        clkrst.write(0x004, AccessWidth::Word, 0x1F, &mut ctx);
+        assert_eq!(clkrst.read(0x004, AccessWidth::Word, &mut ctx), 0x0F);
     }
 }

@@ -800,7 +800,7 @@ fn esp32s3_xtensa_wifi_mac_and_dual_core_smp() {
     //   1. Maps SYSTEM FROM_CPU_INTR0 (source 79 -> offset 79*4 = 0x13C) on Core 1 INT_MATRIX (0x600C_2800) to CPU line 0 (L1).
     //   2. Triggers WIFI_MAC TX Probe Req and enables RX.
     //   3. Writes 0x1122_3344 into shared DRAM (0x3FC9_0000).
-    //   4. Triggers SYSTEM CPU_INTR_FROM_CPU_0 (0x600C_0028 = 1) to wake Core 1.
+    //   4. Triggers SYSTEM CPU_INTR_FROM_CPU_0 (0x600C_0030 = 1) to wake Core 1.
     //   5. Loops reading completion flag (0x3FC9_0004) until non-zero, then waiti 0.
     let core0_entry = 0x4037_8000u32;
     let core0_lit = 0x4037_7E00u32;
@@ -825,8 +825,8 @@ fn esp32s3_xtensa_wifi_mac_and_dual_core_smp() {
     c0.extend_from_slice(&xt_l32r(7, core0_entry + c0.len() as u32, core0_lit + 16)); // a7 = 0x3FC9_0000
     c0.extend_from_slice(&xt_l32r(8, core0_entry + c0.len() as u32, core0_lit + 20)); // a8 = 0x1122_3344
     c0.extend_from_slice(&xt_s32i(8, 7, 0));
-    // Trigger SYSTEM CPU_INTR_FROM_CPU_0 (0x600C_0028 = 1).
-    c0.extend_from_slice(&xt_l32r(9, core0_entry + c0.len() as u32, core0_lit + 24)); // a9 = 0x600C_0028
+    // Trigger SYSTEM CPU_INTR_FROM_CPU_0 (0x600C_0030 = 1).
+    c0.extend_from_slice(&xt_l32r(9, core0_entry + c0.len() as u32, core0_lit + 24)); // a9 = 0x600C_0030
     c0.extend_from_slice(&xt_movi_n(6, 1));
     c0.extend_from_slice(&xt_s32i(6, 9, 0));
     // Wait for Core 1 wake-up and WIFI_MAC RX poll.
@@ -840,7 +840,7 @@ fn esp32s3_xtensa_wifi_mac_and_dual_core_smp() {
         0x600C_293Cu32,
         shared_addr,
         0x1122_3344u32,
-        0x600C_0028u32,
+        0x600C_0030u32,
     ] {
         c0_lits.extend_from_slice(&v.to_le_bytes());
     }
@@ -866,7 +866,7 @@ fn esp32s3_xtensa_wifi_mac_and_dual_core_smp() {
     isr.extend_from_slice(&xt_s32c1i(6, 4, 0)); // atomic CAS -> 0x5566_7788
     isr.extend_from_slice(&xt_movi_n(7, 1));
     isr.extend_from_slice(&xt_s32i(7, 4, 1)); // done flag = 1 at 0x3FC9_0004
-    isr.extend_from_slice(&xt_l32r(8, isr_addr + isr.len() as u32, isr_lit + 12)); // 0x600C_0028
+    isr.extend_from_slice(&xt_l32r(8, isr_addr + isr.len() as u32, isr_lit + 12)); // 0x600C_0030
     isr.extend_from_slice(&xt_movi_n(7, 0));
     isr.extend_from_slice(&xt_s32i(7, 8, 0)); // clear FROM_CPU_INTR0
     isr.extend_from_slice(&xt_rfe());
@@ -874,7 +874,7 @@ fn esp32s3_xtensa_wifi_mac_and_dual_core_smp() {
     let mut c1_lits = Vec::new();
     c1_lits.extend_from_slice(&core1_vecbase.to_le_bytes());
     let mut isr_lits = Vec::new();
-    for v in [shared_addr, 0x1122_3344u32, 0x5566_7788u32, 0x600C_0028u32] {
+    for v in [shared_addr, 0x1122_3344u32, 0x5566_7788u32, 0x600C_0030u32] {
         isr_lits.extend_from_slice(&v.to_le_bytes());
     }
 
