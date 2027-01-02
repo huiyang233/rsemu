@@ -235,6 +235,7 @@ fn board_editor_view(s: &AppState, ctx: &UiCtx<'_>) -> El {
             PeripheralCategory::Input => ctx.t("输入控件", "Input"),
             PeripheralCategory::SensorStorage => ctx.t("传感器与存储", "Sensors & Storage"),
             PeripheralCategory::Communication => ctx.t("通信接口", "Communication"),
+            PeripheralCategory::Wireless => ctx.t("无线电台", "Wireless RF"),
         };
         let mut group = col().w_full().gap(4.0).child(section_title(cat_title, p));
         for kind in PeripheralKind::ALL

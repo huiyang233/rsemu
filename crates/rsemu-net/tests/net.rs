@@ -928,3 +928,33 @@ fn telemetry_deauth_offline_and_export_pcap() {
     medium.clear_packets();
     assert!(medium.telemetry_snapshot().packets.is_empty());
 }
+
+#[test]
+fn packet_capture_pause_and_resume_preserves_frozen_buffer() {
+    let mut medium = VirtualWifiMedium::new(WifiConfig::default()).expect("create medium");
+    assert!(medium.is_capturing());
+    assert!(medium.telemetry_snapshot().capturing);
+
+    let now_ps = 1_000_000_000u64;
+    let _ = medium.poll_rx(now_ps);
+    associate_sta(&mut medium, now_ps);
+    let captured_before = medium.telemetry_snapshot().packets.len();
+    assert!(captured_before > 0);
+
+    // Pause capture: new TX/RX frames still advance frame counters, but packet buffer stays frozen.
+    medium.set_capturing(false);
+    assert!(!medium.is_capturing());
+    assert!(!medium.telemetry_snapshot().capturing);
+    let tx_before = medium.telemetry_snapshot().tx_frames;
+    let probe = ieee80211::build_probe_req(STA_MAC, "rsemu-wifi", 1);
+    medium.tx_frame(AP_CH, &probe);
+    let snap_paused = medium.telemetry_snapshot();
+    assert_eq!(snap_paused.tx_frames, tx_before + 1);
+    assert_eq!(snap_paused.packets.len(), captured_before);
+
+    // Resume capture: new frames append again.
+    medium.set_capturing(true);
+    medium.tx_frame(AP_CH, &probe);
+    let snap_resumed = medium.telemetry_snapshot();
+    assert_eq!(snap_resumed.packets.len(), captured_before + 1);
+}

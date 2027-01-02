@@ -785,6 +785,43 @@ impl AppState {
         }
     }
 
+    pub fn net_toggle_capture(&mut self) {
+        let next = if let Some(m) = self.host.as_ref().and_then(|h| h.wifi_medium.as_ref())
+            && let Ok(mut w) = m.lock()
+        {
+            let next = !w.is_capturing();
+            w.set_capturing(next);
+            Some(next)
+        } else {
+            None
+        };
+        if let Some(capturing) = next {
+            self.show_toast(
+                if capturing {
+                    ToastKind::Success
+                } else {
+                    ToastKind::Info
+                },
+                if capturing {
+                    self.tr_str("已开始录制网络包", "Packet Capture Started")
+                } else {
+                    self.tr_str("已暂停录制网络包", "Packet Capture Paused")
+                },
+                if capturing {
+                    self.tr_str(
+                        "新收发的 802.11 帧将记录到抓包缓存",
+                        "Recording live 802.11 TX/RX frames",
+                    )
+                } else {
+                    self.tr_str(
+                        "当前抓包列表已冻结，可直接导出 PCAP",
+                        "Packet log frozen; ready for PCAP export",
+                    )
+                },
+            );
+        }
+    }
+
     pub fn net_export_pcap(&mut self) {
         let out_path = repo_root().join("configs/capture.pcap");
         let res = self
@@ -1328,6 +1365,22 @@ impl AppState {
         }
     }
 
+    pub fn set_editor_freq_mhz(&mut self, id: u32, freq_mhz: u32) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.freq_mhz = freq_mhz;
+        }
+    }
+
+    pub fn set_editor_net_id(&mut self, id: u32, net_id: u8) {
+        if let Some(board) = &mut self.editing_board
+            && let Some(p) = board.peripherals.iter_mut().find(|x| x.id == id)
+        {
+            p.net_id = net_id;
+        }
+    }
+
     pub fn toggle_editor_probe(&mut self, pin: &str) {
         if let Some(board) = &mut self.editing_board {
             if let Some(idx) = board.probes.iter().position(|p| p == pin) {
@@ -1573,6 +1626,82 @@ impl AppState {
     pub fn cycle_trigger(&mut self, pin: &str) {
         if let Some(host) = &mut self.host {
             host.logic.cycle_trigger(pin);
+        }
+    }
+
+    pub fn toggle_logic_recording(&mut self) {
+        let next = self.host.as_mut().map(|host| host.logic.toggle_recording());
+        if let Some(recording) = next {
+            self.show_toast(
+                if recording {
+                    ToastKind::Success
+                } else {
+                    ToastKind::Info
+                },
+                if recording {
+                    self.tr_str("逻辑分析仪已开始录制", "Logic Recording Started")
+                } else {
+                    self.tr_str("逻辑分析仪已停止录制", "Logic Recording Stopped")
+                },
+                if recording {
+                    self.tr_str("正在采集引脚电平与协议事件", "Capturing pin waveforms")
+                } else {
+                    self.tr_str(
+                        "波形已冻结，可缩放查看或导出 VCD/CSV/JSON",
+                        "Waveform frozen; ready to zoom or export",
+                    )
+                },
+            );
+        }
+    }
+
+    pub fn clear_logic(&mut self) {
+        if let Some(host) = &mut self.host {
+            host.logic.clear();
+        }
+    }
+
+    pub fn set_logic_time_scale(&mut self, scale: crate::logic::TimeScale) {
+        if let Some(host) = &mut self.host {
+            host.logic.set_time_scale(scale);
+        }
+    }
+
+    pub fn zoom_logic_in(&mut self) {
+        if let Some(host) = &mut self.host {
+            host.logic.zoom_in();
+        }
+    }
+
+    pub fn zoom_logic_out(&mut self) {
+        if let Some(host) = &mut self.host {
+            host.logic.zoom_out();
+        }
+    }
+
+    pub fn export_logic(&mut self, format: crate::logic::ExportFormat) {
+        let res = self
+            .host
+            .as_ref()
+            .ok_or_else(|| "No active target".to_string())
+            .and_then(|host| {
+                let path = repo_root().join("configs/captures").join(format!(
+                    "logic_{}.{}",
+                    host.soc_name,
+                    format.ext()
+                ));
+                let count = host.logic.save_export(&path, format, &host.board.probes)?;
+                Ok((count, path))
+            });
+        match res {
+            Ok((count, path)) => {
+                self.show_info(format!(
+                    "Exported {} ({count} samples) -> {}",
+                    format.label(),
+                    path.display()
+                ));
+            }
+            Err(err) => self.show_error(err),
         }
     }
 

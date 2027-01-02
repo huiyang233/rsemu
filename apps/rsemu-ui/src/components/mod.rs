@@ -6,13 +6,17 @@
 pub mod button;
 pub mod i2c_eeprom;
 pub mod led;
+pub mod nrf24l01;
 pub mod potentiometer;
 pub mod rotary_encoder;
 pub mod spi_flash;
 pub mod spi_loopback;
 pub mod ssd1306;
 pub mod st7789;
+pub mod sx1262;
+pub mod sx1280;
 pub mod tmp102;
+pub mod transparent_radio;
 pub mod uart;
 
 use std::collections::HashMap;
@@ -92,6 +96,18 @@ pub fn render_board_canvas(
             PeripheralKind::I2cEeprom => {
                 i2c_eeprom::render_card(b, s, ctx, selected, !editable, has_conflict)
             }
+            PeripheralKind::Nrf24l01 => {
+                nrf24l01::render_card(b, s, ctx, selected, !editable, has_conflict)
+            }
+            PeripheralKind::Sx1262 => {
+                sx1262::render_card(b, s, ctx, selected, !editable, has_conflict)
+            }
+            PeripheralKind::Sx1280 => {
+                sx1280::render_card(b, s, ctx, selected, !editable, has_conflict)
+            }
+            PeripheralKind::TransparentRadio => {
+                transparent_radio::render_card(b, s, ctx, selected, !editable, has_conflict)
+            }
         };
         grid = grid.child(card_el);
     }
@@ -135,6 +151,12 @@ pub fn render_selected_properties(
         PeripheralKind::SpiLoopback => spi_loopback::render_props(b, s, ctx, is_riscv, &conflicts),
         PeripheralKind::Tmp102 => tmp102::render_props(b, s, ctx, is_riscv, &conflicts),
         PeripheralKind::I2cEeprom => i2c_eeprom::render_props(b, s, ctx, is_riscv, &conflicts),
+        PeripheralKind::Nrf24l01 => nrf24l01::render_props(b, s, ctx, is_riscv, &conflicts),
+        PeripheralKind::Sx1262 => sx1262::render_props(b, s, ctx, is_riscv, &conflicts),
+        PeripheralKind::Sx1280 => sx1280::render_props(b, s, ctx, is_riscv, &conflicts),
+        PeripheralKind::TransparentRadio => {
+            transparent_radio::render_props(b, s, ctx, is_riscv, &conflicts)
+        }
     };
 
     let id = b.id;

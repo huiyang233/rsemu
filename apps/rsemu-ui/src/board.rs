@@ -14,18 +14,20 @@ pub enum PeripheralCategory {
     Input,
     SensorStorage,
     Communication,
+    Wireless,
 }
 
 impl PeripheralCategory {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Display,
         Self::Input,
         Self::SensorStorage,
         Self::Communication,
+        Self::Wireless,
     ];
 }
 
-/// All 11 real board-level peripherals modeled in `rsemu-peripherals` / `rsemu-ui`.
+/// All 15 real board-level peripherals modeled in `rsemu-peripherals` / `rsemu-ui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeripheralKind {
@@ -40,10 +42,14 @@ pub enum PeripheralKind {
     SpiLoopback,
     Tmp102,
     I2cEeprom,
+    Nrf24l01,
+    Sx1262,
+    Sx1280,
+    TransparentRadio,
 }
 
 impl PeripheralKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 15] = [
         Self::Ssd1306,
         Self::St7789,
         Self::Led,
@@ -55,6 +61,10 @@ impl PeripheralKind {
         Self::SpiFlash,
         Self::UartConsole,
         Self::SpiLoopback,
+        Self::Nrf24l01,
+        Self::Sx1262,
+        Self::Sx1280,
+        Self::TransparentRadio,
     ];
 
     pub const fn category(self) -> PeripheralCategory {
@@ -63,6 +73,9 @@ impl PeripheralKind {
             Self::Button | Self::RotaryEncoder | Self::AdcPot => PeripheralCategory::Input,
             Self::Tmp102 | Self::I2cEeprom | Self::SpiFlash => PeripheralCategory::SensorStorage,
             Self::UartConsole | Self::SpiLoopback => PeripheralCategory::Communication,
+            Self::Nrf24l01 | Self::Sx1262 | Self::Sx1280 | Self::TransparentRadio => {
+                PeripheralCategory::Wireless
+            }
         }
     }
 
@@ -79,6 +92,10 @@ impl PeripheralKind {
             Self::SpiLoopback => "SPI 回环从机",
             Self::Tmp102 => "TMP102 温度计",
             Self::I2cEeprom => "I2C EEPROM",
+            Self::Nrf24l01 => "nRF24L01+ 2.4G",
+            Self::Sx1262 => "SX1262 LoRa",
+            Self::Sx1280 => "SX1280 ELRS 2.4G",
+            Self::TransparentRadio => "串口透传电台",
         }
     }
 
@@ -95,6 +112,10 @@ impl PeripheralKind {
             Self::SpiLoopback => "SPI Loopback",
             Self::Tmp102 => "TMP102 Temp",
             Self::I2cEeprom => "I2C EEPROM",
+            Self::Nrf24l01 => "nRF24L01+ 2.4G",
+            Self::Sx1262 => "SX1262 LoRa",
+            Self::Sx1280 => "SX1280 ELRS 2.4G",
+            Self::TransparentRadio => "Transparent Radio",
         }
     }
 }
@@ -131,6 +152,10 @@ pub struct PeripheralBinding {
     pub height: u16,
     #[serde(default)]
     pub size_kb: u32,
+    #[serde(default)]
+    pub freq_mhz: u32,
+    #[serde(default)]
+    pub net_id: u8,
 }
 
 impl PeripheralBinding {
@@ -204,6 +229,36 @@ impl PeripheralBinding {
                 }
                 if let Some(sck) = &self.secondary_pin {
                     out.push((sck.clone(), format!("SPI_CLK:{}.SCK", self.name)));
+                }
+            }
+            PeripheralKind::Nrf24l01 => {
+                if let Some(csn) = &self.pin {
+                    out.push((csn.clone(), format!("{}.CSN", self.name)));
+                }
+                if let Some(ce) = &self.secondary_pin {
+                    out.push((ce.clone(), format!("{}.CE", self.name)));
+                }
+                if let Some(irq) = &self.tertiary_pin {
+                    out.push((irq.clone(), format!("{}.IRQ", self.name)));
+                }
+            }
+            PeripheralKind::Sx1262 | PeripheralKind::Sx1280 => {
+                if let Some(csn) = &self.pin {
+                    out.push((csn.clone(), format!("{}.CSN", self.name)));
+                }
+                if let Some(dio1) = &self.secondary_pin {
+                    out.push((dio1.clone(), format!("{}.DIO1", self.name)));
+                }
+                if let Some(rst) = &self.tertiary_pin {
+                    out.push((rst.clone(), format!("{}.RST", self.name)));
+                }
+            }
+            PeripheralKind::TransparentRadio => {
+                if let Some(tx) = &self.pin {
+                    out.push((tx.clone(), format!("{}.TX", self.name)));
+                }
+                if let Some(rx) = &self.secondary_pin {
+                    out.push((rx.clone(), format!("{}.RX", self.name)));
                 }
             }
         }
@@ -334,6 +389,8 @@ impl BoardConfig {
                 width: 128,
                 height: 64,
                 size_kb: 0,
+                freq_mhz: 0,
+                net_id: 0,
             },
             PeripheralKind::St7789 => PeripheralBinding {
                 id,
@@ -352,6 +409,8 @@ impl BoardConfig {
                 width: 240,
                 height: 320,
                 size_kb: 0,
+                freq_mhz: 0,
+                net_id: 0,
             },
             PeripheralKind::Led => PeripheralBinding {
                 id,
@@ -379,6 +438,8 @@ impl BoardConfig {
                 width: 0,
                 height: 0,
                 size_kb: 0,
+                freq_mhz: 0,
+                net_id: 0,
             },
             PeripheralKind::Button => PeripheralBinding {
                 id,
@@ -397,6 +458,8 @@ impl BoardConfig {
                 width: 0,
                 height: 0,
                 size_kb: 0,
+                freq_mhz: 0,
+                net_id: 0,
             },
             PeripheralKind::RotaryEncoder => PeripheralBinding {
                 id,
@@ -415,6 +478,8 @@ impl BoardConfig {
                 width: 0,
                 height: 0,
                 size_kb: 0,
+                freq_mhz: 0,
+                net_id: 0,
             },
             PeripheralKind::AdcPot => PeripheralBinding {
                 id,
@@ -433,6 +498,8 @@ impl BoardConfig {
                 width: 0,
                 height: 0,
                 size_kb: 0,
+                freq_mhz: 0,
+                net_id: 0,
             },
             PeripheralKind::UartConsole => PeripheralBinding {
                 id,
@@ -451,6 +518,8 @@ impl BoardConfig {
                 width: 0,
                 height: 0,
                 size_kb: 0,
+                freq_mhz: 0,
+                net_id: 0,
             },
             PeripheralKind::SpiFlash => PeripheralBinding {
                 id,
@@ -469,6 +538,8 @@ impl BoardConfig {
                 width: 0,
                 height: 0,
                 size_kb: 4096,
+                freq_mhz: 0,
+                net_id: 0,
             },
             PeripheralKind::SpiLoopback => PeripheralBinding {
                 id,
@@ -487,6 +558,8 @@ impl BoardConfig {
                 width: 0,
                 height: 0,
                 size_kb: 0,
+                freq_mhz: 0,
+                net_id: 0,
             },
             PeripheralKind::Tmp102 => PeripheralBinding {
                 id,
@@ -505,6 +578,8 @@ impl BoardConfig {
                 width: 0,
                 height: 0,
                 size_kb: 0,
+                freq_mhz: 0,
+                net_id: 0,
             },
             PeripheralKind::I2cEeprom => PeripheralBinding {
                 id,
@@ -523,6 +598,88 @@ impl BoardConfig {
                 width: 0,
                 height: 0,
                 size_kb: 32,
+                freq_mhz: 0,
+                net_id: 0,
+            },
+            PeripheralKind::Nrf24l01 => PeripheralBinding {
+                id,
+                kind,
+                name: format!("NRF24_{id}"),
+                bus: Some(if is_riscv { "SPI2" } else { "SPI1" }.to_string()),
+                pin: Some(if is_riscv { "GPIO10" } else { "PA4" }.to_string()),
+                secondary_pin: Some(if is_riscv { "GPIO4" } else { "PB0" }.to_string()),
+                tertiary_pin: Some(if is_riscv { "GPIO5" } else { "PB1" }.to_string()),
+                address: None,
+                active_high: false,
+                pull_up: false,
+                baud: 0,
+                xor_mask: 0,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 0,
+                freq_mhz: 2402,
+                net_id: 0,
+            },
+            PeripheralKind::Sx1262 => PeripheralBinding {
+                id,
+                kind,
+                name: format!("SX1262_{id}"),
+                bus: Some(if is_riscv { "SPI2" } else { "SPI1" }.to_string()),
+                pin: Some(if is_riscv { "GPIO10" } else { "PB12" }.to_string()),
+                secondary_pin: Some(if is_riscv { "GPIO4" } else { "PB1" }.to_string()),
+                tertiary_pin: Some(if is_riscv { "GPIO5" } else { "PB2" }.to_string()),
+                address: None,
+                active_high: false,
+                pull_up: false,
+                baud: 0,
+                xor_mask: 0,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 0,
+                freq_mhz: 915,
+                net_id: 0,
+            },
+            PeripheralKind::Sx1280 => PeripheralBinding {
+                id,
+                kind,
+                name: format!("SX1280_{id}"),
+                bus: Some(if is_riscv { "SPI2" } else { "SPI1" }.to_string()),
+                pin: Some(if is_riscv { "GPIO10" } else { "PB12" }.to_string()),
+                secondary_pin: Some(if is_riscv { "GPIO4" } else { "PB1" }.to_string()),
+                tertiary_pin: Some(if is_riscv { "GPIO5" } else { "PB2" }.to_string()),
+                address: None,
+                active_high: false,
+                pull_up: false,
+                baud: 0,
+                xor_mask: 0,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 0,
+                freq_mhz: 2440,
+                net_id: 0,
+            },
+            PeripheralKind::TransparentRadio => PeripheralBinding {
+                id,
+                kind,
+                name: format!("RADIO{id}"),
+                bus: Some(if is_riscv { "UART1" } else { "USART2" }.to_string()),
+                pin: Some(if is_riscv { "GPIO4" } else { "PA2" }.to_string()),
+                secondary_pin: Some(if is_riscv { "GPIO5" } else { "PA3" }.to_string()),
+                tertiary_pin: None,
+                address: None,
+                active_high: true,
+                pull_up: false,
+                baud: 64_000,
+                xor_mask: 0,
+                color: String::new(),
+                width: 0,
+                height: 0,
+                size_kb: 0,
+                freq_mhz: 915,
+                net_id: 25,
             },
         };
         self.peripherals.push(binding);
@@ -685,21 +842,32 @@ pub fn bus_options(
         (PeripheralKind::Ssd1306 | PeripheralKind::Tmp102 | PeripheralKind::I2cEeprom, true) => {
             &[("I2C0", "GPIO5", "GPIO4"), ("I2C0", "GPIO6", "GPIO7")]
         }
-        (PeripheralKind::UartConsole, false) => &[
+        (PeripheralKind::UartConsole | PeripheralKind::TransparentRadio, false) => &[
             ("USART1", "PA9", "PA10"),
             ("USART2", "PA2", "PA3"),
             ("USART3", "PB10", "PB11"),
         ],
-        (PeripheralKind::UartConsole, true) => {
+        (PeripheralKind::UartConsole | PeripheralKind::TransparentRadio, true) => {
             &[("UART0", "GPIO21", "GPIO20"), ("UART1", "GPIO4", "GPIO5")]
         }
         (
-            PeripheralKind::SpiLoopback | PeripheralKind::SpiFlash | PeripheralKind::St7789,
+            PeripheralKind::SpiLoopback
+            | PeripheralKind::SpiFlash
+            | PeripheralKind::St7789
+            | PeripheralKind::Nrf24l01
+            | PeripheralKind::Sx1262
+            | PeripheralKind::Sx1280,
             false,
         ) => &[("SPI1", "PA4", "PA5"), ("SPI2", "PB12", "PB13")],
-        (PeripheralKind::SpiLoopback | PeripheralKind::SpiFlash | PeripheralKind::St7789, true) => {
-            &[("SPI2", "GPIO10", "GPIO6"), ("SPI2", "GPIO7", "GPIO6")]
-        }
+        (
+            PeripheralKind::SpiLoopback
+            | PeripheralKind::SpiFlash
+            | PeripheralKind::St7789
+            | PeripheralKind::Nrf24l01
+            | PeripheralKind::Sx1262
+            | PeripheralKind::Sx1280,
+            true,
+        ) => &[("SPI2", "GPIO10", "GPIO6"), ("SPI2", "GPIO7", "GPIO6")],
         (PeripheralKind::AdcPot, false) => &[("ADC1", "PA0", ""), ("ADC2", "PA1", "")],
         (PeripheralKind::AdcPot, true) => &[("ADC1", "GPIO0", ""), ("ADC1", "GPIO1", "")],
         _ => &[],

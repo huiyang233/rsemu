@@ -319,6 +319,16 @@ impl VirtualWifiMedium {
         self.offline
     }
 
+    /// Enables or pauses live packet capture into the telemetry ring buffer and PCAP writer.
+    pub fn set_capturing(&mut self, capturing: bool) {
+        self.packet_log.set_capturing(capturing);
+    }
+
+    /// Returns `true` if packet capture is currently active.
+    pub fn is_capturing(&self) -> bool {
+        self.packet_log.is_capturing()
+    }
+
     pub fn export_pcap(&self, path: &Path) -> Result<usize, String> {
         let packets = self.packet_log.raw_packets();
         pcap::write_pcap_file(path, &packets)
@@ -360,6 +370,7 @@ impl VirtualWifiMedium {
             tx_bytes: self.packet_log.tx_bytes(),
             rx_bytes: self.packet_log.rx_bytes(),
             offline_simulated: self.offline,
+            capturing: self.packet_log.is_capturing(),
             active_aps: self.active_aps(),
             port_forwards: self.gateway.port_forward_pairs(),
             active_sessions: self.gateway.active_sessions(),
@@ -374,7 +385,9 @@ impl VirtualWifiMedium {
 
 impl WifiMedium for VirtualWifiMedium {
     fn tx_frame(&mut self, channel: u8, frame: &[u8]) {
-        if let Some(pcap) = self.pcap.as_mut() {
+        if self.packet_log.is_capturing()
+            && let Some(pcap) = self.pcap.as_mut()
+        {
             pcap.record(self.last_now_ps, frame);
         }
         let mut decoded_eth = None;
@@ -432,7 +445,9 @@ impl WifiMedium for VirtualWifiMedium {
             .and_then(VirtualAp::pop_rx)
             .or_else(|| self.sta.as_mut().and_then(VirtualSta::pop_rx));
         if let Some(rx) = frame.as_ref() {
-            if let Some(pcap) = self.pcap.as_mut() {
+            if self.packet_log.is_capturing()
+                && let Some(pcap) = self.pcap.as_mut()
+            {
                 pcap.record(now_ps, &rx.data);
             }
             self.packet_log

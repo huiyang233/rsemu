@@ -28,7 +28,7 @@ fn sections_board_editor_dropdowns_and_sidebars_work() {
     let mut rt = Runtime::new(
         AppState::new_for_test(settings_path.clone()),
         view::view,
-        (1280.0, 760.0),
+        (1280.0, 920.0),
         env,
     );
     rt.frame(0.0);
@@ -272,7 +272,7 @@ fn environment_section_add_toggle_and_delete_wpa2_ap() {
     let mut rt = Runtime::new(
         AppState::new_for_test(settings_path.clone()),
         view::view,
-        (1280.0, 760.0),
+        (1280.0, 920.0),
         env,
     );
     rt.frame(0.0);
@@ -320,7 +320,7 @@ fn network_debug_tab_visibility_matches_target_capability() {
     let mut rt = Runtime::new(
         AppState::new_for_test(settings_path.clone()),
         view::view,
-        (1280.0, 760.0),
+        (1280.0, 920.0),
         env,
     );
     rt.frame(0.0);
@@ -400,7 +400,7 @@ fn console_uart_and_gdb_tabs_switch_and_execute_commands() {
     let mut rt = Runtime::new(
         AppState::new_for_test(settings_path.clone()),
         view::view,
-        (1280.0, 760.0),
+        (1280.0, 920.0),
         env,
     );
     rt.frame(0.0);
@@ -507,6 +507,139 @@ fn env_apply_and_save_preserves_port_forward_binding() {
         vec![free_port],
         "env_apply_and_save must preserve port forward binding without EADDRINUSE"
     );
+
+    let _ = std::fs::remove_file(&settings_path);
+}
+
+#[test]
+fn network_capture_toggle_and_logic_analyzer_controls_work() {
+    let settings_path = temp_settings_path("net_logic_controls");
+    let _ = std::fs::remove_file(&settings_path);
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(
+        AppState::new_for_test(settings_path.clone()),
+        view::view,
+        (1280.0, 920.0),
+        env,
+    );
+    rt.frame(0.0);
+
+    // 1. Network capture toggle on ESP32-C3 Wi-Fi target
+    rt.state.select_preset(BoardPreset::Esp32c3Wifi);
+    rt.invalidate();
+    rt.frame(0.0);
+    click(&mut rt, "dbg-tab-network");
+    assert!(rt.find("net-btn-capture").is_some());
+    assert!(
+        rt.state
+            .host
+            .as_ref()
+            .and_then(|h| h.wifi_medium.as_ref())
+            .and_then(|m| m.lock().ok())
+            .is_some_and(|w| w.is_capturing())
+    );
+    click(&mut rt, "net-btn-capture");
+    assert!(
+        !rt.state
+            .host
+            .as_ref()
+            .and_then(|h| h.wifi_medium.as_ref())
+            .and_then(|m| m.lock().ok())
+            .is_some_and(|w| w.is_capturing())
+    );
+    click(&mut rt, "net-btn-capture");
+    assert!(
+        rt.state
+            .host
+            .as_ref()
+            .and_then(|h| h.wifi_medium.as_ref())
+            .and_then(|m| m.lock().ok())
+            .is_some_and(|w| w.is_capturing())
+    );
+
+    // 2. Logic analyzer record/stop + timebase zoom controls in Debugger tab
+    click(&mut rt, "dbg-tab-debugger");
+    assert!(rt.find("logic-btn-record").is_some());
+    assert!(rt.find("logic-scale-100us").is_some());
+    assert!(rt.find("logic-export-vcd").is_some());
+
+    assert!(rt.state.host.as_ref().unwrap().logic.recording);
+    click(&mut rt, "logic-btn-record");
+    assert!(!rt.state.host.as_ref().unwrap().logic.recording);
+    click(&mut rt, "logic-btn-record");
+    assert!(rt.state.host.as_ref().unwrap().logic.recording);
+
+    click(&mut rt, "logic-scale-100us");
+    assert_eq!(
+        rt.state.host.as_ref().unwrap().logic.time_scale,
+        crate::logic::TimeScale::Us100
+    );
+    click(&mut rt, "logic-zoom-in");
+    assert_eq!(
+        rt.state.host.as_ref().unwrap().logic.time_scale,
+        crate::logic::TimeScale::Us10
+    );
+    click(&mut rt, "logic-zoom-out");
+    assert_eq!(
+        rt.state.host.as_ref().unwrap().logic.time_scale,
+        crate::logic::TimeScale::Us100
+    );
+
+    let _ = std::fs::remove_file(&settings_path);
+}
+
+#[test]
+fn board_editor_adds_wireless_rf_components_and_configures_frequency() {
+    let settings_path = temp_settings_path("rf_components");
+    let _ = std::fs::remove_file(&settings_path);
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(
+        AppState::new_for_test(settings_path.clone()),
+        view::view,
+        (1280.0, 920.0),
+        env,
+    );
+    rt.frame(0.0);
+
+    click(&mut rt, "nav-board");
+    click(&mut rt, "btn-new-board");
+
+    // Add all 4 wireless RF components from the Wireless category
+    for key in [
+        "lib-add-Nrf24l01",
+        "lib-add-Sx1262",
+        "lib-add-Sx1280",
+        "lib-add-TransparentRadio",
+    ] {
+        click(&mut rt, key);
+    }
+
+    let radio_id = rt.state.selected_component_id.unwrap();
+    click(&mut rt, &format!("dd-trig-radio-freq-{radio_id}"));
+    click(&mut rt, &format!("dd-opt-radio-freq-{radio_id}-433 MHz"));
+    let radio = rt
+        .state
+        .editing_board
+        .as_ref()
+        .unwrap()
+        .peripherals
+        .iter()
+        .find(|p| p.id == radio_id)
+        .unwrap();
+    assert_eq!(radio.kind, PeripheralKind::TransparentRadio);
+    assert_eq!(radio.freq_mhz, 433);
+
+    // Verify JSON roundtrip preserves RF fields
+    let cfg = rt.state.editing_board.as_ref().unwrap().clone();
+    let json = serde_json::to_string(&cfg).expect("serialize board with RF");
+    let back: BoardConfig = serde_json::from_str(&json).expect("deserialize board with RF");
+    assert_eq!(cfg, back);
 
     let _ = std::fs::remove_file(&settings_path);
 }

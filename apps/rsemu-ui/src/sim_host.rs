@@ -14,7 +14,10 @@ use rsemu_core::{
 };
 use rsemu_net::{VirtualWifiMedium, WifiConfig};
 use rsemu_peripherals::ssd1306::Ssd1306I2c;
-use rsemu_peripherals::{PinMapping, SharedDevice, St7789};
+use rsemu_peripherals::{
+    Nrf24Config, Nrf24l01, PinMapping, RfMedium, RfMediumConfig, SharedDevice, St7789, Sx1262,
+    Sx1262Config, Sx1280, Sx1280Config, TransparentRadio, TransparentRadioConfig,
+};
 use rsemu_soc::schema::parse_u64_addr;
 use rsemu_soc::{BoardDevices, BoardHandles, CpuEngine, SocArchConfig, SocBuilder};
 use rsemu_svd::{SvdDevice, parse_svd};
@@ -518,6 +521,7 @@ pub struct SimHost {
     pub has_network: bool,
     pub env_settings: EnvironmentSettings,
     pub wifi_medium: Option<Arc<Mutex<VirtualWifiMedium>>>,
+    pub rf_medium: Option<RfMedium>,
     pub fw_path: PathBuf,
     pub board: BoardConfig,
     pub svd: Option<SvdDevice>,
@@ -789,6 +793,113 @@ impl SimHost {
             }
         }
 
+        // Wire virtual RF transceivers (nRF24L01+, SX1262, SX1280, TransparentRadio) onto a
+        // shared `RfMedium` when present on the board.
+        let has_rf = board.peripherals.iter().any(|p| {
+            matches!(
+                p.kind,
+                PeripheralKind::Nrf24l01
+                    | PeripheralKind::Sx1262
+                    | PeripheralKind::Sx1280
+                    | PeripheralKind::TransparentRadio
+            )
+        });
+        let rf_medium = has_rf.then(|| RfMedium::new(RfMediumConfig::default()));
+        if let Some(ref medium) = rf_medium {
+            for p in &board.peripherals {
+                match p.kind {
+                    PeripheralKind::Nrf24l01 => {
+                        let spi_bus = p
+                            .bus
+                            .clone()
+                            .unwrap_or_else(|| if is_riscv { "SPI2" } else { "SPI1" }.to_string());
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            devices.spi_slaves.entry(spi_bus)
+                        {
+                            let csn_pin = p.pin.as_deref().and_then(parse_pin_mapping);
+                            let ce_pin = p.secondary_pin.as_deref().and_then(parse_pin_mapping);
+                            let radio =
+                                Nrf24l01::new(medium.clone(), Nrf24Config { ce_pin, csn_pin });
+                            e.insert(Box::new(radio.clone()));
+                            for pin_opt in [&p.pin, &p.secondary_pin] {
+                                if let Some(pin_name) = pin_opt.as_deref() {
+                                    let port = PeripheralBinding::gpio_port(pin_name).to_string();
+                                    devices
+                                        .gpio_listeners
+                                        .entry(port)
+                                        .or_default()
+                                        .push((None, Box::new(radio.clone())));
+                                }
+                            }
+                        }
+                    }
+                    PeripheralKind::Sx1262 => {
+                        let spi_bus = p
+                            .bus
+                            .clone()
+                            .unwrap_or_else(|| if is_riscv { "SPI2" } else { "SPI1" }.to_string());
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            devices.spi_slaves.entry(spi_bus)
+                        {
+                            let csn_pin = p.pin.as_deref().and_then(parse_pin_mapping);
+                            let radio = Sx1262::new(medium.clone(), Sx1262Config { csn_pin });
+                            e.insert(Box::new(radio.clone()));
+                            if let Some(pin_name) = p.pin.as_deref() {
+                                let port = PeripheralBinding::gpio_port(pin_name).to_string();
+                                devices
+                                    .gpio_listeners
+                                    .entry(port)
+                                    .or_default()
+                                    .push((None, Box::new(radio)));
+                            }
+                        }
+                    }
+                    PeripheralKind::Sx1280 => {
+                        let spi_bus = p
+                            .bus
+                            .clone()
+                            .unwrap_or_else(|| if is_riscv { "SPI2" } else { "SPI1" }.to_string());
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            devices.spi_slaves.entry(spi_bus)
+                        {
+                            let csn_pin = p.pin.as_deref().and_then(parse_pin_mapping);
+                            let radio = Sx1280::new(medium.clone(), Sx1280Config { csn_pin });
+                            e.insert(Box::new(radio.clone()));
+                            if let Some(pin_name) = p.pin.as_deref() {
+                                let port = PeripheralBinding::gpio_port(pin_name).to_string();
+                                devices
+                                    .gpio_listeners
+                                    .entry(port)
+                                    .or_default()
+                                    .push((None, Box::new(radio)));
+                            }
+                        }
+                    }
+                    PeripheralKind::TransparentRadio => {
+                        let bus = p.bus.clone().unwrap_or_else(|| {
+                            if is_esp_style { "UART1" } else { "USART2" }.to_string()
+                        });
+                        devices.uarts.entry(bus).or_insert_with(|| {
+                            let freq_hz = u64::from(if p.freq_mhz == 0 { 915 } else { p.freq_mhz })
+                                * 1_000_000;
+                            let net_id = vec![if p.net_id == 0 { 25 } else { p.net_id }];
+                            let air_baud = if p.baud == 0 { 64_000 } else { p.baud };
+                            let radio = TransparentRadio::new(
+                                medium.clone(),
+                                TransparentRadioConfig {
+                                    freq_hz,
+                                    net_id,
+                                    air_baud,
+                                },
+                            );
+                            Box::new(radio)
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // Wire SSD1306 OLED
         let ssd1306 = board
             .peripherals
@@ -914,6 +1025,7 @@ impl SimHost {
             has_network,
             env_settings: env_settings.clone(),
             wifi_medium,
+            rf_medium,
             fw_path: fw_path.to_path_buf(),
             board,
             svd,
@@ -1789,7 +1901,9 @@ impl SimHost {
         }
 
         // Replay drained real edges so transitions are visibly captured on the waveform.
-        for (edge_pin, high) in drained {
+        let now_us = self.telemetry.virtual_time_us;
+        let edge_count = drained.len() as u64;
+        for (idx, (edge_pin, high)) in drained.into_iter().enumerate() {
             levels.insert(edge_pin.clone(), high);
             let sample_pairs: Vec<(&str, f32)> = pins
                 .iter()
@@ -1805,7 +1919,11 @@ impl SimHost {
                 })
                 .collect();
             let marker = if high { "↑" } else { "↓" };
-            self.logic.record(&sample_pairs, Some((&edge_pin, marker)));
+            // Spread rapid intra-tick edges slightly backwards from `now_us` so they stay
+            // distinct even when zoomed into 1 µs..100 µs timebases.
+            let edge_ts = now_us.saturating_sub(edge_count.saturating_sub(idx as u64));
+            self.logic
+                .record(edge_ts, &sample_pairs, Some((&edge_pin, marker)));
         }
 
         // Always record the current steady-state snapshot for every probed/bound pin.
@@ -1822,7 +1940,7 @@ impl SimHost {
                 (pin.as_str(), v)
             })
             .collect();
-        self.logic.record(&sample_pairs, event);
+        self.logic.record(now_us, &sample_pairs, event);
     }
 
     fn refresh_telemetry(&mut self, stop_label: &str, fault: Option<FaultDiagnostic>) {

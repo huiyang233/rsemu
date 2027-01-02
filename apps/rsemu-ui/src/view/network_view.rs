@@ -108,12 +108,42 @@ fn status_bar(snap: &WifiTelemetrySnapshot, ctx: &UiCtx<'_>) -> El {
     } else {
         ctx.t("模拟断网", "Sim Offline")
     };
+    let capture_label = if snap.capturing {
+        ctx.t("⏸ 暂停录制", "⏸ Pause Capture")
+    } else {
+        ctx.t("● 开始录制", "● Start Capture")
+    };
+    let capture_badge = if snap.capturing {
+        badge(ctx.t("● 录制中", "● REC"), p.red, p.red_bg)
+    } else {
+        badge(ctx.t("⏸ 已暂停", "⏸ PAUSED"), p.amber, p.amber_bg)
+    };
+    let export_label = format!(
+        "{} ({})",
+        ctx.t("导出 PCAP", "Export PCAP"),
+        snap.packets.len()
+    );
 
     let actions = row()
         .w_full()
         .gap(6.0)
         .center_y()
         .flex_wrap()
+        .child(capture_badge)
+        .child(secondary_btn(
+            "net-btn-capture",
+            capture_label,
+            snap.capturing,
+            p,
+            |s: &mut AppState| s.net_toggle_capture(),
+        ))
+        .child(secondary_btn(
+            "net-btn-pcap",
+            &export_label,
+            false,
+            p,
+            |s: &mut AppState| s.net_export_pcap(),
+        ))
         .child(secondary_btn(
             "net-btn-deauth",
             ctx.t("断开重连 (Deauth)", "Deauth"),
@@ -127,13 +157,6 @@ fn status_bar(snap: &WifiTelemetrySnapshot, ctx: &UiCtx<'_>) -> El {
             snap.offline_simulated,
             p,
             |s: &mut AppState| s.net_toggle_offline(),
-        ))
-        .child(secondary_btn(
-            "net-btn-pcap",
-            ctx.t("导出 PCAP", "Export PCAP"),
-            false,
-            p,
-            |s: &mut AppState| s.net_export_pcap(),
         ))
         .child(spacer())
         .child(small_btn(

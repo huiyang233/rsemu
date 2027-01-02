@@ -1,11 +1,14 @@
-//! Selectable-channel vector Logic Analyzer view powered by `rune::canvas_with`.
+//! Selectable-channel vector Logic Analyzer view powered by `rune::canvas_with`,
+//! featuring start/stop recording, VCD/CSV/JSON export, and multi-scale timebase zoom.
 
 use rune::{Color, El, ScrollSpec, canvas_with, col, row, spacer, text};
 
 use crate::AppState;
 use crate::board::PeripheralKind;
-use crate::logic::{LaneStyle, LogicAnalyzer, TriggerMode};
-use crate::view::theme::{UiCtx, mono, sans, section_title, small_btn};
+use crate::logic::{
+    ExportFormat, LaneStyle, LogicAnalyzer, TimeScale, TriggerMode, format_time_us,
+};
+use crate::view::theme::{UiCtx, badge, mono, sans, section_title, small_btn};
 
 pub fn logic_panel(s: &AppState, ctx: &UiCtx<'_>) -> El {
     let p = ctx.p;
@@ -32,6 +35,139 @@ pub fn logic_panel(s: &AppState, ctx: &UiCtx<'_>) -> El {
         }
     }
 
+    let rec_badge = if host.logic.recording {
+        badge(
+            &format!(
+                "{} · {}",
+                ctx.t("● 录制中", "● REC"),
+                host.logic.sample_count()
+            ),
+            p.red,
+            p.red_bg,
+        )
+    } else {
+        badge(
+            &format!(
+                "{} · {}",
+                ctx.t("■ 已停止", "■ STOPPED"),
+                host.logic.sample_count()
+            ),
+            p.amber,
+            p.amber_bg,
+        )
+    };
+
+    let header_controls = row()
+        .gap(4.0)
+        .center_y()
+        .flex_wrap()
+        .child(rec_badge)
+        .child(small_btn(
+            "logic-btn-record",
+            if host.logic.recording {
+                ctx.t("■ 停止录制", "■ Stop")
+            } else {
+                ctx.t("● 开始录制", "● Record")
+            },
+            host.logic.recording,
+            false,
+            p,
+            |s: &mut AppState| s.toggle_logic_recording(),
+        ))
+        .child(small_btn(
+            "logic-btn-clear",
+            ctx.t("清空", "Clear"),
+            false,
+            true,
+            p,
+            |s: &mut AppState| s.clear_logic(),
+        ))
+        .child(small_btn(
+            "logic-export-vcd",
+            "VCD",
+            false,
+            false,
+            p,
+            |s: &mut AppState| s.export_logic(ExportFormat::Vcd),
+        ))
+        .child(small_btn(
+            "logic-export-csv",
+            "CSV",
+            false,
+            false,
+            p,
+            |s: &mut AppState| s.export_logic(ExportFormat::Csv),
+        ))
+        .child(small_btn(
+            "logic-export-json",
+            "JSON",
+            false,
+            false,
+            p,
+            |s: &mut AppState| s.export_logic(ExportFormat::Json),
+        ))
+        .child(small_btn(
+            "logic-toggle-proto",
+            if host.logic.show_proto_overlay {
+                ctx.t("协议: 开", "Proto: ON")
+            } else {
+                ctx.t("协议: 关", "Proto: OFF")
+            },
+            host.logic.show_proto_overlay,
+            false,
+            p,
+            |s: &mut AppState| s.toggle_proto_overlay(),
+        ));
+
+    // Timebase zoom toolbar (`1 s` .. `1 µs`) + active viewport range
+    let active_scale = host.logic.time_scale;
+    let (t_start, t_end) = host.logic.viewport_range_us();
+    let mut timebase_bar = row()
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(ctx.t("时间基准:", "Timebase:"))
+                .font(mono(10.0, 600.0))
+                .color(p.text_muted),
+        )
+        .child(small_btn(
+            "logic-zoom-out",
+            "−",
+            false,
+            false,
+            p,
+            |s: &mut AppState| s.zoom_logic_out(),
+        ))
+        .child(small_btn(
+            "logic-zoom-in",
+            "+",
+            false,
+            false,
+            p,
+            |s: &mut AppState| s.zoom_logic_in(),
+        ));
+    for scale in TimeScale::ALL {
+        timebase_bar = timebase_bar.child(small_btn(
+            format!("logic-scale-{}", scale.key_suffix()),
+            scale.label(),
+            active_scale == scale,
+            false,
+            p,
+            move |s: &mut AppState| s.set_logic_time_scale(scale),
+        ));
+    }
+    timebase_bar = timebase_bar.child(spacer()).child(
+        text(format!(
+            "{} .. {}",
+            format_time_us(t_start),
+            format_time_us(t_end)
+        ))
+        .font(mono(9.5, 500.0))
+        .color(p.text_dim),
+    );
+
     let mut picker = row().w_full().gap(4.0).center_y().flex_wrap();
     picker = picker.child(
         text(ctx.t("板载引脚探头:", "Board Probes:"))
@@ -50,19 +186,6 @@ pub fn logic_panel(s: &AppState, ctx: &UiCtx<'_>) -> El {
             move |s: &mut AppState| s.toggle_probe(&pin_owned),
         ));
     }
-
-    let overlay_btn = small_btn(
-        "logic-toggle-proto",
-        if host.logic.show_proto_overlay {
-            ctx.t("协议事件: 开", "Proto: ON")
-        } else {
-            ctx.t("协议事件: 关", "Proto: OFF")
-        },
-        host.logic.show_proto_overlay,
-        false,
-        p,
-        |s: &mut AppState| s.toggle_proto_overlay(),
-    );
 
     let mut lanes = col().w_full().gap(3.0);
     if host.board.probes.is_empty() {
@@ -84,8 +207,45 @@ pub fn logic_panel(s: &AppState, ctx: &UiCtx<'_>) -> El {
                 ),
         );
     } else {
+        // Time ruler header aligned with the waveform canvas column.
+        let win_us = active_scale.window_us();
+        let ruler = row()
+            .w_full()
+            .h(18.0)
+            .center_y()
+            .child(
+                row().w(116.0).px(6.0).center_y().child(
+                    text(format!("{} / win", active_scale.label()))
+                        .font(mono(9.0, 600.0))
+                        .color(p.text_muted),
+                ),
+            )
+            .child(
+                row()
+                    .grow(1.0)
+                    .px(4.0)
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        text(format_time_us(t_start))
+                            .font(mono(8.5, 400.0))
+                            .color(p.text_muted),
+                    )
+                    .child(
+                        text(format_time_us(t_start.saturating_add(win_us / 2)))
+                            .font(mono(8.5, 400.0))
+                            .color(p.text_muted),
+                    )
+                    .child(
+                        text(format_time_us(t_end))
+                            .font(mono(8.5, 400.0))
+                            .color(p.text_muted),
+                    ),
+            );
+        lanes = lanes.child(ruler);
+
         let colors = [p.green, p.amber, p.purple, p.accent, Color::srgb(0xEC4899)];
-        let seq = host.logic.sample_seq;
+        let timestamps: Vec<u64> = host.logic.timestamps_us.iter().copied().collect();
         let show_proto = host.logic.show_proto_overlay;
         for (idx, pin) in host.board.probes.iter().enumerate() {
             let stroke = colors[idx % colors.len()];
@@ -98,16 +258,14 @@ pub fn logic_panel(s: &AppState, ctx: &UiCtx<'_>) -> El {
                 .get(pin)
                 .map(|q| q.iter().copied().collect())
                 .unwrap_or_default();
-            let event_positions: Vec<f32> = host
+            let event_times: Vec<u64> = host
                 .logic
                 .events
                 .iter()
                 .filter(|e| &e.pin == pin)
-                .map(|e| {
-                    let delta = seq.saturating_sub(e.sample_index) as f32;
-                    1.0 - (delta / samples.len().max(1) as f32).min(1.0)
-                })
+                .map(|e| e.time_us)
                 .collect();
+            let ts_clone = timestamps.clone();
             let trig = host.logic.trigger(pin);
             let pin_trig = pin.clone();
             let pin_rm = pin.clone();
@@ -158,8 +316,10 @@ pub fn logic_panel(s: &AppState, ctx: &UiCtx<'_>) -> El {
                     .child(
                         canvas_with(move |size, _scale| {
                             LogicAnalyzer::build_lane_shape(
+                                &ts_clone,
                                 &samples,
-                                &event_positions,
+                                &event_times,
+                                active_scale,
                                 size,
                                 LaneStyle {
                                     stroke,
@@ -191,12 +351,15 @@ pub fn logic_panel(s: &AppState, ctx: &UiCtx<'_>) -> El {
                 .w_full()
                 .center_y()
                 .justify_between()
+                .gap(6.0)
+                .flex_wrap()
                 .child(section_title(
                     ctx.t("逻辑分析仪 / 波形", "LOGIC ANALYZER"),
                     p,
                 ))
-                .child(overlay_btn),
+                .child(header_controls),
         )
+        .child(timebase_bar)
         .child(picker)
         .child(
             col()

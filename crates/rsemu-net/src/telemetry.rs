@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 use crate::crypto::{self, ETHERTYPE_EAPOL, KEY_INFO_ACK, KEY_INFO_MIC, KEY_INFO_SECURE};
 use crate::ieee80211::{self, ETH_HDR_LEN, ETHERTYPE_IPV4, ParsedMgmtFrame};
 
-pub const PACKET_RING_CAP: usize = 256;
+pub const PACKET_RING_CAP: usize = 1024;
 
 /// Wireless security mode advertised by a virtual Access Point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,6 +86,7 @@ pub struct WifiTelemetrySnapshot {
     pub tx_bytes: u64,
     pub rx_bytes: u64,
     pub offline_simulated: bool,
+    pub capturing: bool,
     pub active_aps: Vec<ApProfile>,
     pub port_forwards: Vec<(u16, u16)>,
     pub active_sessions: Vec<ActiveTcpSession>,
@@ -99,6 +100,7 @@ pub(crate) struct PacketLog {
     rx_frames: u64,
     tx_bytes: u64,
     rx_bytes: u64,
+    capturing: bool,
     records: VecDeque<NetPacketRecord>,
 }
 
@@ -110,8 +112,17 @@ impl PacketLog {
             rx_frames: 0,
             tx_bytes: 0,
             rx_bytes: 0,
+            capturing: true,
             records: VecDeque::with_capacity(PACKET_RING_CAP),
         }
+    }
+
+    pub fn set_capturing(&mut self, capturing: bool) {
+        self.capturing = capturing;
+    }
+
+    pub fn is_capturing(&self) -> bool {
+        self.capturing
     }
 
     pub fn record_frame(
@@ -127,6 +138,9 @@ impl PacketLog {
         } else {
             self.rx_frames += 1;
             self.rx_bytes += raw_80211.len() as u64;
+        }
+        if !self.capturing {
+            return;
         }
         let (proto, src, dst, summary) = classify_frame(raw_80211, decoded_eth);
         let rec = NetPacketRecord {
