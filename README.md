@@ -30,7 +30,7 @@
 | `configs/boards/esp32c3-devkit.json` | ESP32-C3 | RV32IMC | `hal-esp32c3` |
 | `configs/boards/esp32c3-wifi-net.json` | ESP32-C3 | RV32IMC | `esp32c3-wifi-net` (`sta_http`) |
 | `configs/boards/esp32c6-tft-encoder.json` | ESP32-C6 | RV32IMAC | `hal-esp32c6` |
-| `configs/boards/esp32s3-devkit.json` | ESP32-S3 | Xtensa LX7×2 | `firmware-tests/esp32s3/build/esp32s3_demo.bin` |
+| `configs/boards/esp32s3-devkit.json` | ESP32-S3 | Xtensa LX7×2 | `firmware-tests/esp32/esp32s3/build/esp32s3_demo.bin` |
 
 ## Supported Board Peripherals
 
@@ -64,7 +64,7 @@ Run any firmware headless via `rsemu-soc`'s `fw_runner` example:
 # ESP32-S3 Xtensa LX7 demo (UART + GPIO0 LED + 802.11 Probe Req)
 cargo run -p rsemu-soc --example fw_runner -- \
   --soc esp32s3 \
-  --fw firmware-tests/esp32s3/build/esp32s3_demo.bin \
+  --fw firmware-tests/esp32/esp32s3/build/esp32s3_demo.bin \
   --uart UART0 \
   --wifi-ap rsemu-wifi \
   --run-ms 5
@@ -72,7 +72,7 @@ cargo run -p rsemu-soc --example fw_runner -- \
 # ESP32-C3 Wi-Fi STA (WPA2-PSK) with custom gateway/IP and port forwarding
 cargo run -p rsemu-soc --example fw_runner -- \
   --soc esp32c3 \
-  --fw firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/sta_wpa2 \
+  --fw firmware-tests/esp32/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/sta_wpa2 \
   --uart UART0 \
   --wifi-ap rsemu-wpa2 \
   --wifi-pass secretpass \
@@ -87,7 +87,7 @@ Common flags: `--soc`, `--fw` / `--bin`, `--backend`, `--load-addr`, `--run-ms`,
 To regenerate the ESP32-S3 demo binary:
 
 ```bash
-python3 firmware-tests/esp32s3/gen_demo_bin.py
+python3 firmware-tests/esp32/esp32s3/gen_demo_bin.py
 ```
 
 ## Workspace Layout

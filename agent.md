@@ -144,9 +144,10 @@ Layer 1: 可插拔 CPU 执行后端
 ## 5. 固件验证与子代理分工规范
 
 ### 5.1 固件资产管理（源码 + 预编译成品 + 统一清单）
-- `firmware-tests/` 采用**源码、预编译成品、清单与文档一体化**布局，确保未安装交叉编译链的机器也能直接验证模拟器：
-  - `firmware-tests/manifest.json`：机器可读总清单，登记全部用例的 `id`、`soc`、`prebuilt`、`source_dir`、`build_output`、`sha256`、`args`、`expect` 与 `status`/`issue`。
-  - `firmware-tests/prebuilt/<soc>/*.elf`：经 `--strip-debug` 精简后的最终可运行 ELF（仅保留程序段与符号表，**严禁**使用 `--strip-all` 以免破坏加载器依赖的节头）。
+- `firmware-tests/` 采用**按厂商分组的源码、预编译成品、分片清单与文档一体化**布局，确保未安装交叉编译链的机器也能直接验证模拟器：
+  - `firmware-tests/<vendor>/`（如 `stm32/`、`esp32/`）：按厂商归类的裸机 / HAL / SDK 测试固件源码工程。
+  - `firmware-tests/manifests/<vendor>.json`：按厂商拆分的机器可读清单（如 `stm32.json`、`esp32.json`），登记全部用例的 `id`、`soc`、`prebuilt`、`source_dir`、`build_output`、`sha256`、`args`、`expect` 与 `status`/`issue`。
+  - `firmware-tests/prebuilt/<vendor>/<soc>/*.elf`：经 `--strip-debug` 精简后的最终可运行 ELF（仅保留程序段与符号表，**严禁**使用 `--strip-all` 以免破坏加载器依赖的节头）。
   - `firmware-tests/run_tests.py`：唯一跨平台统一测试入口脚本（纯 Python 3 标准库，支持 Windows / macOS / Linux；支持 `--suite`、`--filter`、`--backend`、`--verify-hash`、`--include-blocked`、`--build-runner`、`--rebuild`、`--sync-prebuilt`）。
   - `firmware-tests/doc/`：`TEST_TASKS.md` 仅维护 **SoC 级别的功能/外设覆盖清单**（`[x]`/`[ ]`）；缺陷与失败现场统一在 GitHub Issues 跟踪，不再保留静态测试报告 Markdown。
 - **零环境验证命令（Windows / macOS / Linux）**：
@@ -154,7 +155,7 @@ Layer 1: 可插拔 CPU 执行后端
   # Windows 若无 python3 可用 python
   python3 firmware-tests/run_tests.py --suite all --verify-hash
   ```
-- **修改测试固件后的强制同步**：任何对 `firmware-tests/` 下测试源码的改动，必须同步执行 `python3 firmware-tests/run_tests.py --rebuild`（或 `--sync-prebuilt`）刷新 `prebuilt/` 与 `manifest.json` 中的 `sha256`，并同步更新 `firmware-tests/doc/TEST_TASKS.md`。
+- **修改测试固件后的强制同步**：任何对 `firmware-tests/` 下测试源码的改动，必须同步执行 `python3 firmware-tests/run_tests.py --rebuild`（或 `--sync-prebuilt`）刷新 `prebuilt/` 与 `manifests/*.json` 中的 `sha256`，并同步更新 `firmware-tests/doc/TEST_TASKS.md`。
 - 参考工具链（各平台按 `PATH` 自动发现，Windows/macOS/Linux 亦支持常见默认目录）：
   - ARM C/ASM：`arm-none-eabi-gcc` / `arm-none-eabi-strip`、`cmake` + `ninja` + STM32Cube 源码包
   - Rust 裸机目标：`thumbv7m-none-eabi`、`thumbv7em-none-eabihf`、`riscv32imc-unknown-none-elf`、`riscv32imac-unknown-none-elf`、`cargo +esp`（`xtensa-esp32s3-none-elf`）
@@ -200,7 +201,7 @@ Layer 1: 可插拔 CPU 执行后端
   - `docs: ...`
 - 提交要求：
   - 粒度原子化，一次提交只做一件事。
-  - **严禁**提交 `.DS_Store`、临时 dump 文件或未说明的二进制垃圾。在 `firmware-tests/manifest.json` 登记的 `firmware-tests/prebuilt/` 精简成品 ELF 为受控追踪资产，允许入库；`target/`、`firmware-tests/*/build/` 与未登记二进制仍严禁提交。
+  - **严禁**提交 `.DS_Store`、临时 dump 文件或未说明的二进制垃圾。在 `firmware-tests/manifests/*.json` 登记的 `firmware-tests/prebuilt/` 精简成品 ELF 为受控追踪资产，允许入库；`target/`、`firmware-tests/*/*/build/` 与未登记二进制仍严禁提交。
   - **严禁**覆盖或混入工作区中与当前任务无关的他人改动。
   - **严禁** `git push --force` 或重写共享分支历史。
 

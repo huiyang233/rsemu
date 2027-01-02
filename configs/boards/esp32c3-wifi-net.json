@@ -1,7 +1,7 @@
 {
   "name": "esp32c3-wifi-net",
   "soc": "esp32c3",
-  "firmware": "firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/web_server",
+  "firmware": "firmware-tests/esp32/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/web_server",
   "peripherals": [
     {
       "id": 1,

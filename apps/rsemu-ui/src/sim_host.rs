@@ -139,24 +139,24 @@ impl BoardPreset {
     pub const fn fw_rel_path(self) -> &'static str {
         match self {
             Self::Stm32f4 => {
-                "firmware-tests/hal-stm32f4/target/thumbv7em-none-eabihf/release/hal-stm32f4"
+                "firmware-tests/stm32/hal-stm32f4/target/thumbv7em-none-eabihf/release/hal-stm32f4"
             }
             Self::Stm32f1 => {
-                "firmware-tests/hal-stm32f1/target/thumbv7m-none-eabi/release/hal-stm32f1"
+                "firmware-tests/stm32/hal-stm32f1/target/thumbv7m-none-eabi/release/hal-stm32f1"
             }
             Self::Stm32g4 => {
-                "firmware-tests/hal-stm32g4/target/thumbv7em-none-eabihf/release/hal-stm32g4"
+                "firmware-tests/stm32/hal-stm32g4/target/thumbv7em-none-eabihf/release/hal-stm32g4"
             }
             Self::Esp32c3 => {
-                "firmware-tests/hal-esp32c3/target/riscv32imc-unknown-none-elf/release/hal-esp32c3"
+                "firmware-tests/esp32/hal-esp32c3/target/riscv32imc-unknown-none-elf/release/hal-esp32c3"
             }
             Self::Esp32c3Wifi => {
-                "firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/web_server"
+                "firmware-tests/esp32/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/web_server"
             }
             Self::Esp32c6 => {
-                "firmware-tests/hal-esp32c6/target/riscv32imac-unknown-none-elf/release/hal-esp32c6"
+                "firmware-tests/esp32/hal-esp32c6/target/riscv32imac-unknown-none-elf/release/hal-esp32c6"
             }
-            Self::Esp32s3 => "firmware-tests/esp32s3/build/esp32s3_demo.bin",
+            Self::Esp32s3 => "firmware-tests/esp32/esp32s3/build/esp32s3_demo.bin",
         }
     }
 

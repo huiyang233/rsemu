@@ -573,12 +573,12 @@ pub fn list_boards(repo_root: &Path) -> Vec<BoardListItem> {
     if items.is_empty() {
         let stm32 = BoardConfig::default_for(
             "stm32f407",
-            "firmware-tests/hal-stm32f4/target/thumbv7em-none-eabihf/release/hal-stm32f4",
+            "firmware-tests/stm32/hal-stm32f4/target/thumbv7em-none-eabihf/release/hal-stm32f4",
             false,
         );
         let esp32 = BoardConfig::default_for(
             "esp32c3",
-            "firmware-tests/hal-esp32c3/target/riscv32imc-unknown-none-elf/release/hal-esp32c3",
+            "firmware-tests/esp32/hal-esp32c3/target/riscv32imc-unknown-none-elf/release/hal-esp32c3",
             true,
         );
         let _ = stm32.save_json(&dir.join("stm32f407-devkit.json"));

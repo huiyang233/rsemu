@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Cross-platform zero-toolchain firmware regression runner for rsemu (Windows / macOS / Linux).
 
-Reads test definitions from firmware-tests/manifest.json and executes stripped
-prebuilt ELFs under firmware-tests/prebuilt/ via target/release/examples/fw_runner[.exe].
+Reads per-vendor test definitions from firmware-tests/manifests/*.json and executes stripped
+prebuilt ELFs under firmware-tests/prebuilt/<vendor>/<soc>/ via target/release/examples/fw_runner[.exe].
 """
 
 from __future__ import annotations
@@ -24,8 +24,24 @@ EXE_SUFFIX = ".exe" if IS_WINDOWS else ""
 
 FW_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = FW_ROOT.parent
-MANIFEST_PATH = FW_ROOT / "manifest.json"
+MANIFESTS_DIR = FW_ROOT / "manifests"
 FW_RUNNER = REPO_ROOT / "target" / "release" / "examples" / f"fw_runner{EXE_SUFFIX}"
+
+
+def load_manifests() -> dict[Path, dict]:
+    if not MANIFESTS_DIR.is_dir():
+        sys.exit(f"ERROR: manifests directory not found at {MANIFESTS_DIR}")
+    paths = sorted(MANIFESTS_DIR.glob("*.json"))
+    if not paths:
+        sys.exit(f"ERROR: no *.json manifests found in {MANIFESTS_DIR}")
+    loaded: dict[Path, dict] = {}
+    for p in paths:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        suite_default = data.get("suite") or p.stem
+        for c in data.get("cases", []):
+            c.setdefault("suite", suite_default)
+        loaded[p] = data
+    return loaded
 
 
 def find_tool(names: Iterable[str], search_roots: Iterable[Path]) -> Path | None:
@@ -211,10 +227,11 @@ def rebuild_sources(selected_cases: list[dict], idf_path: str, idf_tools_path: s
             print(f"SKIP rebuild for unknown project layout: {src_rel}")
 
 
-def sync_prebuilt(manifest: dict, selected_cases: list[dict]) -> None:
+def sync_prebuilt(manifests: dict[Path, dict], selected_cases: list[tuple[Path, dict]]) -> None:
     print("=== Syncing stripped prebuilt ELFs & manifest hashes ===")
     strip_cache: dict[str, Path | None] = {}
-    for c in selected_cases:
+    dirty_paths: set[Path] = set()
+    for manifest_path, c in selected_cases:
         src_bin = FW_ROOT / c["build_output"]
         dst_bin = FW_ROOT / c["prebuilt"]
         if not src_bin.exists():
@@ -233,14 +250,13 @@ def sync_prebuilt(manifest: dict, selected_cases: list[dict]) -> None:
             sys.exit(f"ERROR: strip failed for {c['id']}")
         digest = sha256_file(dst_bin)
         c["sha256"] = digest
+        dirty_paths.add(manifest_path)
         print(f"Synced {c['id']} -> {c['prebuilt']} (sha256={digest[:12]})")
 
-    MANIFEST_PATH.write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    print(f"Updated {MANIFEST_PATH}")
+    for manifest_path in sorted(dirty_paths):
+        with manifest_path.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(manifests[manifest_path], indent=2, ensure_ascii=False) + "\n")
+        print(f"Updated {manifest_path}")
 
 
 def build_runner(backend: str) -> None:
@@ -279,10 +295,13 @@ def main() -> int:
         r"C:\Espressif" if IS_WINDOWS else str(Path.home() / ".espressif"),
     )
 
+    manifests = load_manifests()
+    available_suites = sorted({c["suite"] for m in manifests.values() for c in m.get("cases", [])})
+
     parser = argparse.ArgumentParser(
         description="Cross-platform zero-toolchain firmware regression runner for rsemu."
     )
-    parser.add_argument("--suite", choices=("all", "stm32", "esp32"), default="all")
+    parser.add_argument("--suite", choices=("all", *available_suites), default="all")
     parser.add_argument("--filter", dest="filter_re", default="", help="Regex matched against id or soc.")
     parser.add_argument("--backend", choices=("interp", "unicorn"), default="interp")
     parser.add_argument("--include-blocked", action="store_true", help="Execute blocked cases and report XFAIL.")
@@ -294,27 +313,25 @@ def main() -> int:
     parser.add_argument("--idf-tools-path", default=default_idf_tools)
     args = parser.parse_args()
 
-    if not MANIFEST_PATH.exists():
-        sys.exit(f"ERROR: manifest.json not found at {MANIFEST_PATH}")
-
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     filter_pat = re.compile(args.filter_re) if args.filter_re else None
 
-    selected = [
-        c
-        for c in manifest["cases"]
+    selected_pairs = [
+        (mpath, c)
+        for mpath, m in manifests.items()
+        for c in m.get("cases", [])
         if (args.suite == "all" or c["suite"] == args.suite)
         and (filter_pat is None or filter_pat.search(c["id"]) or filter_pat.search(c["soc"]))
     ]
+    selected = [c for _, c in selected_pairs]
     if not selected:
         print(f"No test cases matched (suite={args.suite}, filter={args.filter_re!r}).")
         return 0
 
     if args.rebuild:
         rebuild_sources(selected, args.idf_path, args.idf_tools_path)
-        sync_prebuilt(manifest, selected)
+        sync_prebuilt(manifests, selected_pairs)
     elif args.sync_prebuilt:
-        sync_prebuilt(manifest, selected)
+        sync_prebuilt(manifests, selected_pairs)
 
     if not FW_RUNNER.exists() and args.build_runner:
         build_runner(args.backend)

@@ -1,7 +1,7 @@
 {
   "name": "esp32s3-devkit",
   "soc": "esp32s3",
-  "firmware": "firmware-tests/esp32s3/build/esp32s3_demo.bin",
+  "firmware": "firmware-tests/esp32/esp32s3/build/esp32s3_demo.bin",
   "peripherals": [
     {
       "id": 1,

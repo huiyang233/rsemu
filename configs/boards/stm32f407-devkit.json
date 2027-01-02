@@ -1,7 +1,7 @@
 {
   "name": "stm32f407-devkit",
   "soc": "stm32f407",
-  "firmware": "firmware-tests/hal-stm32f4/target/thumbv7em-none-eabihf/release/hal-stm32f4",
+  "firmware": "firmware-tests/stm32/hal-stm32f4/target/thumbv7em-none-eabihf/release/hal-stm32f4",
   "peripherals": [
     {
       "id": 1,

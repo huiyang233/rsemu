@@ -38,9 +38,9 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # Firmware test build outputs (reproducible via build.sh)
-firmware-tests/*/build/
-!firmware-tests/esp32s3/build/
-!firmware-tests/esp32s3/build/esp32s3_demo.bin
+firmware-tests/*/*/build/
+!firmware-tests/esp32/esp32s3/build/
+!firmware-tests/esp32/esp32s3/build/esp32s3_demo.bin
 # Prebuilt stripped firmware binaries for zero-toolchain verification
 !firmware-tests/prebuilt/
 !firmware-tests/prebuilt/**

@@ -481,7 +481,7 @@ fn xt_s32c1i(t: u8, s: u8, imm8_words: u8) -> [u8; 3] {
 #[test]
 fn esp32c3_real_fw_sta_dhcp_nat_and_port_forward() {
     let fw_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "../../firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/sta_http",
+        "../../firmware-tests/esp32/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/sta_http",
     );
     if !fw_path.exists() {
         eprintln!(
@@ -624,7 +624,7 @@ fn esp32c3_real_fw_sta_dhcp_nat_and_port_forward() {
 #[test]
 fn esp32c3_real_fw_softap_virtual_sta_and_host_http() {
     let fw_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/softap_http");
+        .join("../../firmware-tests/esp32/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/softap_http");
     if !fw_path.exists() {
         eprintln!(
             "skipping esp32c3_real_fw_softap_virtual_sta_and_host_http: {} not built",
@@ -955,7 +955,7 @@ fn esp32s3_xtensa_wifi_mac_and_dual_core_smp() {
 #[test]
 fn esp32c3_real_fw_sta_wpa2_psk_dhcp_and_http() {
     let fw_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "../../firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/sta_wpa2",
+        "../../firmware-tests/esp32/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/sta_wpa2",
     );
     if !fw_path.exists() {
         eprintln!(
@@ -1104,7 +1104,7 @@ fn esp32c3_real_fw_sta_wpa2_psk_dhcp_and_http() {
 #[test]
 fn esp32c3_real_fw_sta_wpa2_wrong_password_rejected() {
     let fw_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "../../firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/sta_wpa2",
+        "../../firmware-tests/esp32/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/sta_wpa2",
     );
     if !fw_path.exists() {
         eprintln!(
@@ -1191,7 +1191,7 @@ fn esp32s3_demo_bin_runs_uart_gpio_and_wifi_probe() {
     let manifest =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/soc/esp32/esp32s3.json");
     let fw_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../firmware-tests/esp32s3/build/esp32s3_demo.bin");
+        .join("../../firmware-tests/esp32/esp32s3/build/esp32s3_demo.bin");
     assert!(
         fw_path.exists(),
         "missing ESP32-S3 demo firmware at {}",
@@ -1263,7 +1263,7 @@ fn esp32c3_web_server_serves_multiple_browser_requests_and_toggles_led() {
     let manifest =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/soc/esp32/esp32c3.json");
     let fw_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "../../firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/web_server",
+        "../../firmware-tests/esp32/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/web_server",
     );
     assert!(
         fw_path.exists(),

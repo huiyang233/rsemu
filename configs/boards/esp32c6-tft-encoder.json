@@ -1,7 +1,7 @@
 {
   "name": "esp32c6-tft-encoder",
   "soc": "esp32c6",
-  "firmware": "firmware-tests/hal-esp32c6/target/riscv32imac-unknown-none-elf/release/hal-esp32c6",
+  "firmware": "firmware-tests/esp32/hal-esp32c6/target/riscv32imac-unknown-none-elf/release/hal-esp32c6",
   "peripherals": [
     {
       "id": 1,

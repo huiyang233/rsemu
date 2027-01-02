@@ -1,7 +1,7 @@
 {
   "name": "esp32c3-devkit",
   "soc": "esp32c3",
-  "firmware": "firmware-tests/hal-esp32c3/target/riscv32imc-unknown-none-elf/release/hal-esp32c3",
+  "firmware": "firmware-tests/esp32/hal-esp32c3/target/riscv32imc-unknown-none-elf/release/hal-esp32c3",
   "peripherals": [
     {
       "id": 6,
