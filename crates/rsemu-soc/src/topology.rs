@@ -13,9 +13,9 @@ use rsemu_core::{FirmwareLoader, MultiMachine, us_to_ps};
 use rsemu_net::{WifiAirMedium, WifiLanConfig, WifiLanSwitch};
 use rsemu_peripherals::{
     GpioWire, GpioWireHandle, Nrf24Config, Nrf24Handle, Nrf24l01, PinMapping, RfMedium,
-    RfMediumConfig, Sx1262, Sx1262Config, Sx1262Handle, Sx1280, Sx1280Config, Sx1280Handle,
-    TransparentRadio, TransparentRadioConfig, UartCrossLink, UartLinkConfig, VirtualUart,
-    VirtualUartHandle,
+    RfMediumConfig, RfPosition, Sx1262, Sx1262Config, Sx1262Handle, Sx1280, Sx1280Config,
+    Sx1280Handle, TransparentRadio, TransparentRadioConfig, UartCrossLink, UartLinkConfig,
+    VirtualUart, VirtualUartHandle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -159,6 +159,9 @@ pub struct RfEndpointRef {
     /// Optional over-the-air baud rate (`transparent_uart`, default `64000`).
     #[serde(default)]
     pub baud: Option<u32>,
+    /// Optional 3D position `[x_m, y_m, z_m]` in meters for FSPL distance RSSI modeling.
+    #[serde(default)]
+    pub position_m: Option<[f64; 3]>,
 }
 
 fn default_rf_kind() -> String {
@@ -216,6 +219,15 @@ pub enum LinkConfig {
         /// Optional PRNG seed for deterministic packet loss.
         #[serde(default)]
         seed: Option<u64>,
+        /// Enables co-channel overlapping-airtime collision detection.
+        #[serde(default)]
+        enable_collision: bool,
+        /// Optional receiver sensitivity floor in dBm (packets below this RSSI are dropped).
+        #[serde(default)]
+        rx_sensitivity_dbm: Option<i8>,
+        /// Enables in-memory RF packet capture for inspection/export.
+        #[serde(default)]
+        enable_capture: bool,
     },
     /// Shared virtual Wi-Fi AP + L2 Ethernet switch connecting multiple Wi-Fi MCUs (TCP/UDP).
     WifiLan {
@@ -464,8 +476,16 @@ impl TopologyBuilder {
                     endpoints,
                     loss_rate,
                     seed,
+                    enable_collision,
+                    rx_sensitivity_dbm,
+                    enable_capture,
                 } => {
-                    let mut rf_cfg = RfMediumConfig::default();
+                    let mut rf_cfg = RfMediumConfig {
+                        enable_collision: *enable_collision,
+                        rx_sensitivity_dbm: *rx_sensitivity_dbm,
+                        enable_capture: *enable_capture,
+                        ..RfMediumConfig::default()
+                    };
                     if let Some(rate) = loss_rate {
                         rf_cfg.loss_rate = *rate;
                     }
@@ -473,7 +493,7 @@ impl TopologyBuilder {
                         rf_cfg.seed = *s;
                     }
                     let medium = RfMedium::new(rf_cfg);
-                    for ep in endpoints {
+                    for (ep_idx, ep) in endpoints.iter().enumerate() {
                         let dev = node_devices.get_mut(&ep.node).ok_or_else(|| {
                             format!("RF link references unknown node '{}'", ep.node)
                         })?;
@@ -620,6 +640,9 @@ impl TopologyBuilder {
                                     ep.node
                                 ));
                             }
+                        }
+                        if let Some([x, y, z]) = ep.position_m {
+                            medium.set_endpoint_position(ep_idx, RfPosition::new(x, y, z));
                         }
                     }
                     rf_media.push(medium);

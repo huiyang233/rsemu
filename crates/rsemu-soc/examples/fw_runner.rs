@@ -515,8 +515,13 @@ fn maybe_run_topology() -> Result<Option<()>, String> {
     for (i, rf) in assembled.rf_media.iter().enumerate() {
         let s = rf.stats();
         println!(
-            "rf_medium.{i}=sent:{} delivered:{} dropped:{}",
-            s.packets_sent, s.packets_delivered, s.packets_dropped
+            "rf_medium.{i}=sent:{} delivered:{} dropped:{} collided:{} out_of_range:{} captured:{}",
+            s.packets_sent,
+            s.packets_delivered,
+            s.packets_dropped,
+            s.packets_collided,
+            s.packets_out_of_range,
+            rf.capture_records().len()
         );
     }
     for (i, lan) in assembled.wifi_lans.iter().enumerate() {
