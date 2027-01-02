@@ -176,6 +176,7 @@ fn rng_is_nonzero_deterministic_and_supports_offsets() {
     let mut rng_b = Esp32Rng::new("RNG", 0x0B0, 0x1234_5678_9ABC_DEF0);
     let mut rng_zero = Esp32Rng::new("RNG0", 0x110, 0);
     let mut rng_esp32 = Esp32Rng::new("RNG32", 0x144, 42);
+    let mut rng_lp_peri = Esp32Rng::new("RNG_LP", 0x008, 0xCAFE_BABE_1234_5678);
 
     let mut ctx = SimContext::new(
         0,
@@ -203,6 +204,13 @@ fn rng_is_nonzero_deterministic_and_supports_offsets() {
 
     assert_ne!(rng_zero.read(0x110, AccessWidth::Word, &mut ctx), 0);
     assert_ne!(rng_esp32.read(0x144, AccessWidth::Word, &mut ctx), 0);
+    // ESP32-C6 / ESP32-H2 LP_PERI RNG_DATA offset (0x08).
+    assert_eq!(rng_lp_peri.read(0x000, AccessWidth::Word, &mut ctx), 0);
+    let lp0 = rng_lp_peri.read(0x008, AccessWidth::Word, &mut ctx);
+    let lp1 = rng_lp_peri.read(0x008, AccessWidth::Word, &mut ctx);
+    assert_ne!(lp0, 0);
+    assert_ne!(lp1, 0);
+    assert_ne!(lp0, lp1);
 }
 
 #[test]

@@ -176,6 +176,114 @@ fn gpio_w1ts_w1tc_and_input_injection() {
 }
 
 #[test]
+fn systimer_comp_load_work_en_periodic_and_unit_load_isolation() {
+    let state = Esp32C3IntMatrixState::shared();
+    let mut intc = Esp32C3IntController::new(state);
+    let mut clocks = ClockTree::new();
+    let mut sched = EventScheduler::new();
+    let mut stop = false;
+    let mut st = Esp32C3Systimer::new("SYSTIMER", [Some(57), Some(58), Some(59)]);
+
+    // Follow esp-hal Alarm0 sequence:
+    // 1. enable_auto_reload(true)
+    // 2. load_value(1ms): set period, COMP0_LOAD (0x50), toggle PERIOD_MODE 0 -> 1
+    // 3. enable_interrupt(true)
+    // 4. UNIT0_LOAD (0x5C) / UNIT1_LOAD (0x60) must NOT arm TARGET1/2
+    // 5. start(): CONF.TARGET0_WORK_EN = 1
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        st.write(0x34, AccessWidth::Word, 1 << 30, &mut ctx);
+        st.write(0x34, AccessWidth::Word, (1 << 30) | 16_000, &mut ctx);
+        st.write(0x50, AccessWidth::Word, 1, &mut ctx); // COMP0_LOAD
+        st.write(0x34, AccessWidth::Word, 16_000, &mut ctx); // toggle PERIOD_MODE 0
+        st.write(0x34, AccessWidth::Word, (1 << 30) | 16_000, &mut ctx); // toggle PERIOD_MODE 1
+        st.write(0x64, AccessWidth::Word, 1, &mut ctx); // INT_ENA target0
+        st.write(0x5C, AccessWidth::Word, 1, &mut ctx); // UNIT0_LOAD (must not arm TARGET1)
+        st.write(0x60, AccessWidth::Word, 1, &mut ctx); // UNIT1_LOAD (must not arm TARGET2)
+    }
+    assert!(
+        sched.next_fire_time().is_none(),
+        "TARGET0 must not fire before TARGET0_WORK_EN is set"
+    );
+
+    // Enable TARGET0_WORK_EN and verify first periodic alarm at 1ms.
+    {
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        st.write(0x00, AccessWidth::Word, (1 << 31) | (1 << 24), &mut ctx);
+    }
+    let ev1 = sched
+        .pop_due(ms_to_ps(1))
+        .expect("expected first TARGET0 alarm at 1ms");
+    assert_eq!(ev1.fire_at_ps, ms_to_ps(1));
+    assert_eq!(ev1.tag, 10);
+
+    // Deliver event: sets INT_RAW, re-arms for 2ms, and ISR clears INT_CLR.
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(1),
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        st.on_event(ev1.tag, &mut ctx);
+        assert_eq!(st.read(0x68, AccessWidth::Word, &mut ctx), 1);
+        assert_eq!(st.read(0x70, AccessWidth::Word, &mut ctx), 1);
+        st.write(0x6C, AccessWidth::Word, 1, &mut ctx); // INT_CLR
+        assert_eq!(st.read(0x68, AccessWidth::Word, &mut ctx), 0);
+    }
+    assert_eq!(sched.next_fire_time(), Some(ms_to_ps(2)));
+
+    // Clearing TARGET0_WORK_EN cancels the pending periodic event.
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(1),
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        st.write(0x00, AccessWidth::Word, 1 << 31, &mut ctx);
+    }
+    assert!(sched.next_fire_time().is_none());
+
+    // Re-enabling TARGET0_WORK_EN re-arms cleanly using retained target state.
+    {
+        let mut ctx = SimContext::new(
+            ms_to_ps(5),
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        st.write(0x00, AccessWidth::Word, (1 << 31) | (1 << 24), &mut ctx);
+    }
+    assert_eq!(sched.next_fire_time(), Some(ms_to_ps(6)));
+}
+
+#[test]
 fn systimer_and_timg_alarms_and_wdt_protect() {
     let mut clocks = ClockTree::new();
     clocks.set_hz("apb", 80_000_000);
@@ -196,7 +304,8 @@ fn systimer_and_timg_alarms_and_wdt_protect() {
         );
         st.write(0x34, AccessWidth::Word, (1 << 30) | 16_000, &mut ctx); // periodic 1ms @ 16MHz
         st.write(0x64, AccessWidth::Word, 1, &mut ctx); // INT_ENA target0
-        st.write(0x58, AccessWidth::Word, 1, &mut ctx); // COMP0_LOAD
+        st.write(0x50, AccessWidth::Word, 1, &mut ctx); // COMP0_LOAD (0x50)
+        st.write(0x00, AccessWidth::Word, (1 << 31) | (1 << 24), &mut ctx); // TARGET0_WORK_EN
     }
     let ev = sched
         .pop_due(ms_to_ps(1))

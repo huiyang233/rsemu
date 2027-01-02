@@ -1,8 +1,24 @@
-//! ESP32-C3 System Timer (`SYSTIMER`, `0x6002_3000`, size `0x1000`).
+//! ESP32-C3 / C6 / H2 / S3 System Timer (`SYSTIMER`, size `0x1000`).
 //!
-//! Reference: ESP32-C3 TRM Chapter 10 (System Timer).
-//! Runs at fixed 16 MHz counter frequency using lazy timestamps for UNIT0/UNIT1 and
+//! Reference: ESP32-C3 TRM Chapter 10 (System Timer); register layout verified against
+//! `esp32c3`, `esp32c6`, `esp32h2`, and `esp32s3` SVD/PAC definitions.
+//! Runs at fixed 16 MHz counter frequency using lazy timestamps for UNIT0 and
 //! `EventScheduler` for TARGET0..2 periodic or one-shot alarms.
+//!
+//! Register map (implemented subset):
+//! - `0x000` `CONF` (RW): bit 31 `CLK_EN`, bits 24/23/22 `TARGET0/1/2_WORK_EN`
+//! - `0x004` `UNIT0_OP` (RW/RO): bit 30 `UPDATE` (WO), bit 29 `VALUE_VALID` (RO)
+//! - `0x01C..=0x030` `TARGET{0..2}_{HI,LO}` (RW): comparator target values (52-bit)
+//! - `0x034..=0x03C` `TARGET{0..2}_CONF` (RW): bit 30 `PERIOD_MODE`, bits 25:0 `PERIOD`
+//! - `0x040..=0x044` `UNIT0_VALUE_{HI,LO}` (RO): latched UNIT0 counter value
+//! - `0x050..=0x058` `COMP{0..2}_LOAD` (WO): bit 0 syncs target/period and arms comparator
+//! - `0x064` `INT_ENA` (RW): bits 2:0 `TARGET{2..0}_INT_ENA`
+//! - `0x068` `INT_RAW` (RO): bits 2:0 `TARGET{2..0}_INT_RAW`
+//! - `0x06C` `INT_CLR` (W1C): bits 2:0 `TARGET{2..0}_INT_CLR`
+//! - `0x070` `INT_ST` (RO): bits 2:0 `INT_RAW & INT_ENA`
+//!
+//! Unmodeled: UNIT1 counter/load (`0x008`, `0x014..=0x018`, `0x048..=0x04C`, `0x060`),
+//! UNIT0 load (`0x00C..=0x010`, `0x05C`), ETM tasks, core stall gating.
 
 use rsemu_core::{
     AccessWidth, EventToken, MmioPeripheral, SimContext, SimTimePs, cycles_to_ps, ps_to_cycles,
@@ -12,12 +28,16 @@ use crate::{extract_read, merge_write};
 
 const SYSTIMER_HZ: u64 = 16_000_000;
 const TAG_TARGET_BASE: u32 = 10;
+const CONF_TARGET0_WORK_EN_BIT: u32 = 24;
+const TARGET_CONF_PERIOD_MODE: u32 = 1 << 30;
+const TARGET_CONF_PERIOD_MASK: u32 = 0x03FF_FFFF;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct TargetAlarm {
     hi: u32,
     lo: u32,
     conf: u32,
+    loaded: bool,
     event: Option<EventToken>,
 }
 
@@ -56,14 +76,22 @@ impl Esp32C3Systimer {
         self.unit0_base_val.wrapping_add(ticks) & ((1u64 << 52) - 1)
     }
 
-    fn arm_target(&mut self, idx: usize, ctx: &mut SimContext<'_>) {
+    fn target_work_en(&self, idx: usize) -> bool {
+        (self.conf & (1u32 << (CONF_TARGET0_WORK_EN_BIT - idx as u32))) != 0
+    }
+
+    fn cancel_target(&mut self, idx: usize, ctx: &mut SimContext<'_>) {
         if let Some(tok) = self.targets[idx].event.take() {
             ctx.cancel_event(tok);
         }
+    }
+
+    fn arm_target(&mut self, idx: usize, ctx: &mut SimContext<'_>) {
+        self.cancel_target(idx, ctx);
         let conf = self.targets[idx].conf;
-        let is_period = (conf & (1 << 30)) != 0;
+        let is_period = (conf & TARGET_CONF_PERIOD_MODE) != 0;
         let delay_ticks = if is_period {
-            u64::from(conf & 0x03FF_FFFF).max(1)
+            u64::from(conf & TARGET_CONF_PERIOD_MASK).max(1)
         } else {
             let target_val = (u64::from(self.targets[idx].hi & 0x000F_FFFF) << 32)
                 | u64::from(self.targets[idx].lo);
@@ -116,7 +144,20 @@ impl MmioPeripheral for Esp32C3Systimer {
         let reg = offset & !3;
         let w = merge_write(0, offset, width, value);
         match reg {
-            0x000 => self.conf = merge_write(self.conf, offset, width, value),
+            0x000 => {
+                let prev = self.conf;
+                self.conf = merge_write(self.conf, offset, width, value);
+                for idx in 0..3 {
+                    let mask = 1u32 << (CONF_TARGET0_WORK_EN_BIT - idx as u32);
+                    let was_en = (prev & mask) != 0;
+                    let now_en = (self.conf & mask) != 0;
+                    if was_en && !now_en {
+                        self.cancel_target(idx, ctx);
+                    } else if !was_en && now_en && self.targets[idx].loaded {
+                        self.arm_target(idx, ctx);
+                    }
+                }
+            }
             0x004 => {
                 // UNIT0_OP bit 30 latches current counter value.
                 if (w & (1 << 30)) != 0 {
@@ -128,22 +169,30 @@ impl MmioPeripheral for Esp32C3Systimer {
                 let idx = (rel / 8) as usize;
                 if idx < 3 {
                     if rel.is_multiple_of(8) {
-                        self.targets[idx].hi = w;
+                        self.targets[idx].hi =
+                            merge_write(self.targets[idx].hi, offset, width, value);
                     } else {
-                        self.targets[idx].lo = w;
+                        self.targets[idx].lo =
+                            merge_write(self.targets[idx].lo, offset, width, value);
                     }
                 }
             }
             0x034..=0x03C => {
                 let idx = ((reg - 0x034) / 4) as usize;
                 if idx < 3 {
-                    self.targets[idx].conf = w;
+                    self.targets[idx].conf =
+                        merge_write(self.targets[idx].conf, offset, width, value);
                 }
             }
-            0x058..=0x060 => {
-                let idx = ((reg - 0x058) / 4) as usize;
+            0x050..=0x058 => {
+                // COMP0_LOAD (0x50), COMP1_LOAD (0x54), COMP2_LOAD (0x58).
+                // (0x5C / 0x60 are UNIT0_LOAD / UNIT1_LOAD.)
+                let idx = ((reg - 0x050) / 4) as usize;
                 if idx < 3 && (w & 1) != 0 {
-                    self.arm_target(idx, ctx);
+                    self.targets[idx].loaded = true;
+                    if self.target_work_en(idx) {
+                        self.arm_target(idx, ctx);
+                    }
                 }
             }
             0x064 => {
@@ -183,8 +232,8 @@ impl MmioPeripheral for Esp32C3Systimer {
             {
                 ctx.raise_irq(src);
             }
-            // Re-arm automatically in periodic mode.
-            if (self.targets[idx].conf & (1 << 30)) != 0 {
+            // Re-arm automatically in periodic mode while comparator work enable is active.
+            if (self.targets[idx].conf & TARGET_CONF_PERIOD_MODE) != 0 && self.target_work_en(idx) {
                 self.arm_target(idx, ctx);
             }
         }

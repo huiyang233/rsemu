@@ -215,6 +215,15 @@
       "ip": "esp32.lp_wdt",
       "base": "0x600B1C00",
       "size": "0x400"
+    },
+    {
+      "name": "RNG",
+      "ip": "esp32.rng",
+      "base": "0x600B2800",
+      "size": "0x400",
+      "params": {
+        "data_offset": "0x08"
+      }
     }
   ],
   "intc_base": "0x60010000",
