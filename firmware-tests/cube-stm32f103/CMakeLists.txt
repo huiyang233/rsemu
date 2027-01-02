@@ -121,3 +121,55 @@ add_custom_command(TARGET cube_stm32f103.elf POST_BUILD
   COMMAND "${CMAKE_SIZE}" "$<TARGET_FILE:cube_stm32f103.elf>"
   COMMENT "Generating cube_stm32f103.bin and printing size"
 )
+
+# Extended bare-HAL peripheral test firmware (no FreeRTOS)
+add_executable(cube_stm32f103_ext.elf
+  Src/startup_stm32f103xb.s
+  Src/system_stm32f1xx.c
+  Src/stm32f1xx_it_ext.c
+  Src/main_ext.c
+  ${HAL_SOURCES}
+)
+
+target_include_directories(cube_stm32f103_ext.elf PRIVATE
+  Inc
+  "${HAL_DIR}/Inc"
+  "${HAL_DIR}/Inc/Legacy"
+  "${CMSIS_DEV}/Include"
+  "${CMSIS_CORE}/Include"
+)
+
+target_compile_definitions(cube_stm32f103_ext.elf PRIVATE
+  USE_HAL_DRIVER
+  STM32F103xB
+  HSE_VALUE=8000000U
+  HSI_VALUE=8000000U
+)
+
+target_compile_options(cube_stm32f103_ext.elf PRIVATE
+  ${MCU_FLAGS}
+  -Og
+  -g3
+  -Wall
+  -Wextra
+  -Wno-unused-parameter
+  -ffunction-sections
+  -fdata-sections
+  $<$<COMPILE_LANGUAGE:C>:-std=c11>
+)
+
+target_link_options(cube_stm32f103_ext.elf PRIVATE
+  ${MCU_FLAGS}
+  -T${CMAKE_CURRENT_SOURCE_DIR}/linker.ld
+  -specs=nano.specs
+  -specs=nosys.specs
+  -Wl,--gc-sections
+  -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/cube_stm32f103_ext.map
+  -Wl,--print-memory-usage
+)
+
+add_custom_command(TARGET cube_stm32f103_ext.elf POST_BUILD
+  COMMAND "${CMAKE_OBJCOPY}" -O binary "$<TARGET_FILE:cube_stm32f103_ext.elf>" "${CMAKE_CURRENT_BINARY_DIR}/cube_stm32f103_ext.bin"
+  COMMAND "${CMAKE_SIZE}" "$<TARGET_FILE:cube_stm32f103_ext.elf>"
+  COMMENT "Generating cube_stm32f103_ext.bin and printing size"
+)

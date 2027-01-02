@@ -148,3 +148,55 @@ add_custom_command(TARGET ${PROJECT_NAME}.elf POST_BUILD
     COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${PROJECT_NAME}.elf>
     COMMENT "Generating ${PROJECT_NAME}.bin and printing section sizes"
 )
+
+# Extended bare-HAL peripheral test firmware (no FreeRTOS)
+set(EXT_TARGET_NAME ${PROJECT_NAME}_ext)
+
+add_executable(${EXT_TARGET_NAME}.elf
+    Src/startup_stm32f411xe.s
+    Src/system_stm32f4xx.c
+    Src/stm32f4xx_it_ext.c
+    Src/main_ext.c
+    ${HAL_SOURCES}
+)
+
+target_include_directories(${EXT_TARGET_NAME}.elf PRIVATE
+    Inc
+    ${HAL_DIR}/Inc
+    ${CMSIS_DEV}/Include
+    ${CMSIS_CORE}
+)
+
+target_compile_definitions(${EXT_TARGET_NAME}.elf PRIVATE
+    STM32F411xE
+    USE_HAL_DRIVER
+    HSE_VALUE=8000000U
+)
+
+target_compile_options(${EXT_TARGET_NAME}.elf PRIVATE
+    ${MCU_FLAGS}
+    -Og
+    -g3
+    -Wall
+    -ffunction-sections
+    -fdata-sections
+    $<$<COMPILE_LANGUAGE:C>:-std=gnu11>
+    $<$<COMPILE_LANGUAGE:ASM>:-x assembler-with-cpp>
+)
+
+target_link_options(${EXT_TARGET_NAME}.elf PRIVATE
+    ${MCU_FLAGS}
+    -specs=nano.specs
+    -specs=nosys.specs
+    -T${CMAKE_SOURCE_DIR}/linker.ld
+    -Wl,--gc-sections
+    -Wl,-Map=${CMAKE_BINARY_DIR}/${EXT_TARGET_NAME}.map
+)
+
+target_link_libraries(${EXT_TARGET_NAME}.elf PRIVATE c m nosys)
+
+add_custom_command(TARGET ${EXT_TARGET_NAME}.elf POST_BUILD
+    COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${EXT_TARGET_NAME}.elf> ${CMAKE_BINARY_DIR}/${EXT_TARGET_NAME}.bin
+    COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${EXT_TARGET_NAME}.elf>
+    COMMENT "Generating ${EXT_TARGET_NAME}.bin and printing section sizes"
+)

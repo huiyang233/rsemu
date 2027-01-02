@@ -131,3 +131,53 @@ add_custom_command(TARGET ${PROJECT_NAME}.elf POST_BUILD
     COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${PROJECT_NAME}.elf>
     COMMENT "Generating .bin and printing ELF size"
 )
+
+# Extended bare-HAL peripheral test firmware (no FreeRTOS)
+set(EXT_TARGET_NAME ${PROJECT_NAME}_ext)
+
+add_executable(${EXT_TARGET_NAME}.elf
+    Src/startup_stm32g431xx.s
+    Src/system_stm32g4xx.c
+    Src/stm32g4xx_it_ext.c
+    Src/main_ext.c
+    ${HAL_SRCS}
+)
+
+target_include_directories(${EXT_TARGET_NAME}.elf PRIVATE
+    Inc
+    ${HAL_DIR}/Inc
+    ${CMSIS_DEV_DIR}/Include
+    ${CMSIS_CORE_DIR}/Include
+)
+
+target_compile_definitions(${EXT_TARGET_NAME}.elf PRIVATE
+    STM32G431xx
+    USE_HAL_DRIVER
+)
+
+target_compile_options(${EXT_TARGET_NAME}.elf PRIVATE
+    ${MCU_FLAGS}
+    -Og
+    -g3
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -ffunction-sections
+    -fdata-sections
+    -std=gnu11
+)
+
+target_link_options(${EXT_TARGET_NAME}.elf PRIVATE
+    ${MCU_FLAGS}
+    -T${CMAKE_CURRENT_SOURCE_DIR}/linker.ld
+    -specs=nano.specs
+    -specs=nosys.specs
+    -Wl,--gc-sections
+    -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/${EXT_TARGET_NAME}.map
+)
+
+add_custom_command(TARGET ${EXT_TARGET_NAME}.elf POST_BUILD
+    COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${EXT_TARGET_NAME}.elf> ${CMAKE_CURRENT_BINARY_DIR}/${EXT_TARGET_NAME}.bin
+    COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${EXT_TARGET_NAME}.elf>
+    COMMENT "Generating ${EXT_TARGET_NAME}.bin and printing ELF size"
+)

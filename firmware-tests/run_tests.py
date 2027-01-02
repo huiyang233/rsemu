@@ -143,7 +143,16 @@ def rebuild_sources(selected_cases: list[dict], idf_path: str, idf_tools_path: s
     for src_rel in source_dirs:
         src_abs = FW_ROOT / src_rel
         base = Path(src_rel).name
-        if base.startswith("hal-stm32") or base in {"hal-esp32c3", "hal-esp32c6", "hal-esp32h2"}:
+        if base.startswith("hal-stm32") or base in {
+            "hal-esp32c2",
+            "hal-esp32c3",
+            "hal-esp32c5",
+            "hal-esp32c6",
+            "hal-esp32c61",
+            "hal-esp32h2",
+            "hal-esp32p4",
+            "esp32c3-wifi-net",
+        }:
             print(f"Building Rust crate {src_rel}...")
             rc = run_cmd(["cargo", "build", "--release"], cwd=src_abs)
             if rc != 0:
