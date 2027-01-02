@@ -249,3 +249,4 @@ Layer 1: 可插拔 CPU 执行后端
 4. **禁止**修改公共 Trait 后不编译、不同步更新全部实现方与 workspace。
 5. **禁止**验证子代理为凑测试通过而私自修改模拟器代码或弱化硬件断言。
 6. **禁止**无复现固件、无实际命令输出验证的“口头验收”。
+7. **禁止**直接无参运行 `python3 tools/gen_socs.py` 覆盖 `configs/soc/esp32/*.json`：ESP32 系列芯片数量少，且清单包含大量手工维护的 Mask ROM stub、EXTMEM Flash MMU 窗口、MSPI/Wi-Fi/PHY/SARADC 外设与 eFuse 配置，不适合批量生成覆盖；需要重新生成 STM32 芯片清单时，**必须**传入 `--stm32-only`（`python3 tools/gen_socs.py --stm32-only`）。
