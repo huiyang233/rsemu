@@ -714,6 +714,10 @@ impl MmioPeripheral for ScbMmio {
             0x0C => {
                 if (value >> 16) == 0x05FA {
                     s.aircr = (value & 0x0000_FFFF) | 0xFA05_0000;
+                    if (value & (1 << 2)) != 0 {
+                        // SYSRESETREQ (ARMv7-M §B3.2.6): trigger a warm system reset.
+                        ctx.request_system_reset();
+                    }
                 }
             }
             0x10 => s.scr = merge_write(s.scr, offset, width, value),
@@ -828,5 +832,48 @@ mod tests {
         // RO MVFR registers ignore writes
         fpu.write(0x10, AccessWidth::Word, 0, &mut ctx);
         assert_eq!(fpu.read(0x10, AccessWidth::Word, &mut ctx), 0x1011_0021);
+    }
+
+    #[test]
+    fn scb_aircr_sysresetreq_emits_system_reset() {
+        let state = ArmNvicState::shared(0x410F_C241);
+        let mut scb = ScbMmio::new(Arc::clone(&state));
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = ArmNvicController::new(Arc::clone(&state));
+        let mut stop = false;
+        let mut ops = Vec::new();
+        // Wrong VECTKEY must be ignored.
+        {
+            let mut ctx = SimContext::new(
+                0,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            )
+            .with_core_ops(&mut ops);
+            scb.write(0x0C, AccessWidth::Word, 0x1234_0004, &mut ctx);
+        }
+        assert!(ops.is_empty());
+
+        // Valid VECTKEY (0x05FA) + SYSRESETREQ (bit 2) must queue CoreControlOp::SystemReset.
+        {
+            let mut ctx = SimContext::new(
+                0,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            )
+            .with_core_ops(&mut ops);
+            scb.write(0x0C, AccessWidth::Word, 0x05FA_0004, &mut ctx);
+        }
+        assert_eq!(ops, vec![rsemu_core::CoreControlOp::SystemReset]);
+        assert!(stop);
     }
 }

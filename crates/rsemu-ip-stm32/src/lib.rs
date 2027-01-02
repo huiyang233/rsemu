@@ -13,6 +13,7 @@ pub mod gpio_v2;
 pub mod i2c_v1;
 pub mod i2c_v2;
 pub mod nvic;
+pub mod otg_fs;
 pub mod pwr_flash;
 pub mod rcc;
 pub mod rtc;
@@ -33,6 +34,7 @@ pub use i2c_v2::Stm32I2cV2;
 pub use nvic::{
     ArmNvicController, ArmNvicState, DwtMmio, FpuMmio, NvicMmio, ScbMmio, StirMmio, SysTickMmio,
 };
+pub use otg_fs::Stm32OtgFs;
 pub use pwr_flash::{Stm32Flash, Stm32Pwr};
 pub use rcc::{RccVariant, Stm32Rcc};
 pub use rtc::Stm32Rtc;
@@ -44,15 +46,31 @@ pub use usart_v2::Stm32UsartV2;
 
 /// Shared external input injection handle for GPIO ports.
 #[derive(Debug, Clone)]
-pub struct GpioInputHandle(pub std::sync::Arc<std::sync::Mutex<u16>>);
+pub struct GpioInputHandle {
+    input_mask: std::sync::Arc<std::sync::Mutex<u16>>,
+    driven_mask: std::sync::Arc<std::sync::Mutex<u16>>,
+}
 
 impl GpioInputHandle {
+    pub(crate) fn new(
+        input_mask: std::sync::Arc<std::sync::Mutex<u16>>,
+        driven_mask: std::sync::Arc<std::sync::Mutex<u16>>,
+    ) -> Self {
+        Self {
+            input_mask,
+            driven_mask,
+        }
+    }
+
     /// Drives a single input pin high or low on the associated GPIO port.
     pub fn set_pin(&self, pin: u8, high: bool) {
         if pin >= 16 {
             return;
         }
-        if let Ok(mut mask) = self.0.lock() {
+        if let Ok(mut driven) = self.driven_mask.lock() {
+            *driven |= 1u16 << pin;
+        }
+        if let Ok(mut mask) = self.input_mask.lock() {
             if high {
                 *mask |= 1u16 << pin;
             } else {
@@ -63,7 +81,7 @@ impl GpioInputHandle {
 
     /// Reads the current external input pin mask.
     pub fn get_mask(&self) -> u16 {
-        self.0.lock().map(|m| *m).unwrap_or(0)
+        self.input_mask.lock().map(|m| *m).unwrap_or(0)
     }
 }
 

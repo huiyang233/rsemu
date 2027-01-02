@@ -332,3 +332,91 @@ fn rv32_rom_stubs_shift_and_printf_uart0_work() {
         std::mem::size_of::<DispatchEnv>,
     );
 }
+
+#[test]
+fn xtensa_utoa_and_isatty_rom_stubs() {
+    let cfg = load_esp_cfg("esp32/esp32s3.json");
+    let (mut machine, _handles) =
+        SocBuilder::build_with_engine(&cfg, None, BoardDevices::default(), CpuEngine::Interp)
+            .unwrap();
+    let entry = 0x4037_8000u64;
+    let buf_out = 0x3FC9_0200u64;
+    let lit_addr = 0x4037_7F00u64;
+    let imm16 = ((-64i16) as u16).to_le_bytes();
+    let tramp = vec![
+        0x81, imm16[0], imm16[1], // l32r a8, 0x4037_7F00
+        0xE0, 0x08, 0x00, //       callx8 a8
+        0x00, 0x70, 0x00, //       waiti 0
+    ];
+    machine
+        .address_space_mut()
+        .load_bytes(entry, &tramp)
+        .unwrap();
+    machine.set_entry_addr(entry);
+
+    // 1. Test utoa(0xFFFF_FFFF, buf_out, 10) at ROM 0x4000_14B8 -> "4294967295" (unsigned!)
+    machine
+        .address_space_mut()
+        .load_bytes(lit_addr, &0x4000_14B8u32.to_le_bytes())
+        .unwrap();
+    machine.reset().unwrap();
+    machine.write_reg(10, 0xFFFF_FFFF).unwrap();
+    machine.write_reg(11, buf_out).unwrap();
+    machine.write_reg(12, 10).unwrap();
+    let r = machine.step_quantum(512).unwrap();
+    assert_eq!(r.stop_reason, StopReason::Wfi);
+    assert_eq!(machine.read_reg(10).unwrap(), buf_out);
+    let mut out = [0u8; 11];
+    machine.read_mem(buf_out, &mut out).unwrap();
+    assert_eq!(&out, b"4294967295\0");
+
+    // 2. Test utoa(0xDEAD_BEEF, buf_out, 16) -> "deadbeef"
+    machine.reset().unwrap();
+    machine.write_reg(10, 0xDEAD_BEEF).unwrap();
+    machine.write_reg(11, buf_out).unwrap();
+    machine.write_reg(12, 16).unwrap();
+    let r = machine.step_quantum(512).unwrap();
+    assert_eq!(r.stop_reason, StopReason::Wfi);
+    let mut hex_out = [0u8; 9];
+    machine.read_mem(buf_out, &mut hex_out).unwrap();
+    assert_eq!(&hex_out, b"deadbeef\0");
+
+    // 3. Test _isatty_r at ROM 0x4000_126C returns 1
+    machine
+        .address_space_mut()
+        .load_bytes(lit_addr, &0x4000_126Cu32.to_le_bytes())
+        .unwrap();
+    machine.reset().unwrap();
+    machine.write_reg(10, 0x3FC9_0000).unwrap();
+    machine.write_reg(11, 1).unwrap();
+    let r = machine.step_quantum(64).unwrap();
+    assert_eq!(r.stop_reason, StopReason::Wfi);
+    assert_eq!(machine.read_reg(10).unwrap(), 1);
+}
+
+#[test]
+fn stm32f4_system_mem_uid_and_cal_mapped() {
+    let cfg = load_esp_cfg("stm32f4/stm32f405rg.json");
+    let (mut machine, _handles) =
+        SocBuilder::build_with_engine(&cfg, None, BoardDevices::default(), CpuEngine::Interp)
+            .unwrap();
+    machine.reset().unwrap();
+    let mut uid = [0u8; 12];
+    machine
+        .address_space()
+        .read_mem_bytes(0x1FFF_7A10, &mut uid)
+        .unwrap();
+    assert_ne!(uid, [0u8; 12]);
+    let mut flash_kb = [0u8; 2];
+    machine
+        .address_space()
+        .read_mem_bytes(0x1FFF_7A22, &mut flash_kb)
+        .unwrap();
+    assert_eq!(u16::from_le_bytes(flash_kb), 1024);
+    let mut vrefint_cal = [0u8; 2];
+    machine
+        .address_space()
+        .read_mem_bytes(0x1FFF_7A2A, &mut vrefint_cal)
+        .unwrap();
+    assert_ne!(u16::from_le_bytes(vrefint_cal), 0);
+}

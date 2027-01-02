@@ -18,7 +18,7 @@
         "--load-addr",
         "0x08000000",
         "--uart",
-        "USART2",
+        "USB_OTG_FS",
         "--uart-rx",
         "\r\nprint(1+2)\r\n",
         "--run-ms",
@@ -32,8 +32,8 @@
         "ssd1306": false,
         "st7789": false
       },
-      "status": "blocked",
-      "issue": "#76"
+      "status": "active",
+      "issue": null
     },
     {
       "id": "oss/micropython-pybv11",
@@ -51,7 +51,9 @@
         "--load-addr",
         "0x08000000",
         "--uart",
-        "USART1",
+        "USB_OTG_FS",
+        "--uart-rx",
+        "\r\nprint(1+2)\r\n",
         "--run-ms",
         "2500"
       ],
@@ -63,8 +65,8 @@
         "ssd1306": false,
         "st7789": false
       },
-      "status": "blocked",
-      "issue": "#76"
+      "status": "active",
+      "issue": null
     },
     {
       "id": "oss/micropython-esp32c3",

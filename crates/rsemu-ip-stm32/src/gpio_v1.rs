@@ -54,7 +54,7 @@ impl Stm32GpioV1 {
 
     /// Returns a thread-safe handle to inject external input levels onto this port.
     pub fn input_handle(&self) -> GpioInputHandle {
-        GpioInputHandle(Arc::clone(&self.input_mask))
+        GpioInputHandle::new(Arc::clone(&self.input_mask), Arc::new(Mutex::new(0)))
     }
 
     /// Attaches a `GpioListener` for either a specific pin or all pins (`None`).

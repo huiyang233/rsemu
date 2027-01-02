@@ -188,6 +188,26 @@ impl SimMachine {
         }
     }
 
+    /// Performs a warm system reset triggered by software (e.g., ARM Cortex-M `AIRCR.SYSRESETREQ`).
+    ///
+    /// Resets all cores, peripherals, interrupt controllers, and pending scheduler events while
+    /// preserving non-volatile Flash/ROM contents in `address_space`, monotonic virtual time,
+    /// and cumulative instruction count.
+    pub fn system_reset(&mut self) -> Result<(), String> {
+        self.scheduler.clear();
+        self.address_space.reset_peripherals();
+        for slot in &mut self.cores {
+            slot.intc.reset();
+            slot.started = slot.initial_started;
+            slot.wfi_waiting = false;
+            slot.cpu.reset(&self.address_space, slot.entry_addr)?;
+            if let Some((reg_idx, sp_val)) = slot.initial_sp {
+                let _ = slot.cpu.write_reg(reg_idx, sp_val);
+            }
+        }
+        Ok(())
+    }
+
     /// Resets all cores, peripherals, interrupt controllers, scheduler, and virtual clock.
     pub fn reset(&mut self) -> Result<(), String> {
         self.scheduler.clear();
@@ -438,6 +458,10 @@ impl SimMachine {
                 }
                 CoreControlOp::Halt { core } => {
                     self.halt_core(core);
+                }
+                CoreControlOp::SystemReset => {
+                    self.system_reset()?;
+                    break;
                 }
             }
         }

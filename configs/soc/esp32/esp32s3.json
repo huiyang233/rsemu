@@ -241,6 +241,14 @@
       "kind": "memcmp"
     },
     {
+      "addr": "0x4000126c",
+      "kind": "ret_one"
+    },
+    {
+      "addr": "0x400014b8",
+      "kind": "utoa"
+    },
+    {
       "addr": "0x400015fc",
       "kind": "ret_zero"
     },

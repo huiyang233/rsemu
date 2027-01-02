@@ -29,6 +29,13 @@
       "executable": true
     },
     {
+      "name": "SYSTEM_MEM",
+      "start": "0x1FFF7A10",
+      "size": "0xF0",
+      "writable": false,
+      "executable": false
+    },
+    {
       "name": "SRAM",
       "start": "0x20000000",
       "size": "0x40000",
@@ -396,5 +403,31 @@
       }
     }
   ],
-  "svd_file": "stm32f4/stm32f412.svd"
+  "svd_file": "stm32f4/stm32f412.svd",
+  "initial_words": [
+    {
+      "addr": "0x1FFF7A10",
+      "value": "0x31323334"
+    },
+    {
+      "addr": "0x1FFF7A14",
+      "value": "0x35363738"
+    },
+    {
+      "addr": "0x1FFF7A18",
+      "value": "0x39303132"
+    },
+    {
+      "addr": "0x1FFF7A20",
+      "value": "0x02000000"
+    },
+    {
+      "addr": "0x1FFF7A28",
+      "value": "0x05E60000"
+    },
+    {
+      "addr": "0x1FFF7A2C",
+      "value": "0x04C403AF"
+    }
+  ]
 }

@@ -347,6 +347,10 @@
       "kind": "bzero"
     },
     {
+      "addr": "0x40000380",
+      "kind": "ret_one"
+    },
+    {
       "addr": "0x400005a0",
       "kind": "ret_zero"
     },
@@ -401,6 +405,10 @@
     {
       "addr": "0x40000830",
       "kind": "lshrdi3"
+    },
+    {
+      "addr": "0x400018ac",
+      "kind": "empty_str"
     }
   ],
   "peripherals": [
@@ -519,6 +527,13 @@
       "base": "0x60033000",
       "size": "0x1000",
       "irq": 0
+    },
+    {
+      "name": "APB_SARADC",
+      "ip": "esp32.saradc",
+      "base": "0x60040000",
+      "size": "0x1000",
+      "irq": 43
     },
     {
       "name": "SYSTEM",

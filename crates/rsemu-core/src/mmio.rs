@@ -101,7 +101,7 @@ pub trait MmioBusAccess: Send {
     }
 }
 
-/// Dynamic CPU core start/halt request emitted by power/system control peripherals.
+/// Dynamic CPU core start/halt/reset request emitted by power/system control peripherals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreControlOp {
     Start {
@@ -111,6 +111,7 @@ pub enum CoreControlOp {
     Halt {
         core: usize,
     },
+    SystemReset,
 }
 
 /// Execution context passed to every `MmioPeripheral` read, write, and event callback.
@@ -233,6 +234,15 @@ impl<'a> SimContext<'a> {
     pub fn request_core_halt(&mut self, core: usize) {
         if let Some(ops) = self.core_ops.as_deref_mut() {
             ops.push(CoreControlOp::Halt { core });
+        }
+        *self.stop_requested = true;
+    }
+
+    /// Requests a warm system reset (resets CPU cores, INTCs, peripherals, and scheduler while
+    /// preserving non-volatile memory and monotonic virtual time).
+    pub fn request_system_reset(&mut self) {
+        if let Some(ops) = self.core_ops.as_deref_mut() {
+            ops.push(CoreControlOp::SystemReset);
         }
         *self.stop_requested = true;
     }

@@ -24,16 +24,16 @@ use rsemu_ip_esp32::{
     Esp32ClicMmio, Esp32ClicState, Esp32Extmem, Esp32GpioInputHandle, Esp32GpioLayout,
     Esp32I2cAnaMst, Esp32IntMtxMmio, Esp32IntPri, Esp32LpTimer, Esp32LpWdt, Esp32Mspi,
     Esp32P4HpSysClkrst, Esp32Pcr, Esp32PcrLayout, Esp32PhyStub, Esp32PlicController,
-    Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, Esp32Rng, Esp32Sens, Esp32SmpBootState,
+    Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, Esp32Rng, Esp32SarAdc, Esp32Sens, Esp32SmpBootState,
     Esp32WifiMac, Esp32XtensaIntController, Esp32XtensaIntMatrixMmio, Esp32XtensaIntMatrixState,
     ExtmemVariant, encode_rom_stub, encode_xtensa_j, encode_xtensa_rom_stub, rom_xtensa_md5,
 };
 use rsemu_ip_stm32::{
     AdcInputHandle, AdcVariant, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle, FpuMmio,
     GpioInputHandle, NvicMmio, RccVariant, ScbMmio, StirMmio, Stm32Adc, Stm32Dbgmcu, Stm32DmaV1,
-    Stm32DmaV2, Stm32Exti, Stm32Flash, Stm32GpioV1, Stm32GpioV2, Stm32I2cV1, Stm32I2cV2, Stm32Pwr,
-    Stm32Rcc, Stm32Rtc, Stm32SpiV1, Stm32SpiV2, Stm32Timer, Stm32UsartV1, Stm32UsartV2,
-    SysTickMmio,
+    Stm32DmaV2, Stm32Exti, Stm32Flash, Stm32GpioV1, Stm32GpioV2, Stm32I2cV1, Stm32I2cV2,
+    Stm32OtgFs, Stm32Pwr, Stm32Rcc, Stm32Rtc, Stm32SpiV1, Stm32SpiV2, Stm32Timer, Stm32UsartV1,
+    Stm32UsartV2, SysTickMmio,
 };
 use rsemu_svd::parse_svd;
 
@@ -785,6 +785,13 @@ fn build_peripheral(
             Ok(Box::new(flash))
         }
         "stm32.rtc" => Ok(Box::new(Stm32Rtc::new(&p.name))),
+        "stm32.otg_fs" => {
+            let uart = devices
+                .uarts
+                .remove(&p.name)
+                .or_else(|| devices.uarts.remove("OTG_FS"));
+            Ok(Box::new(Stm32OtgFs::new(&p.name, p.irq, uart)))
+        }
         "stm32.dbgmcu" => Ok(Box::new(Stm32Dbgmcu::new(
             &p.name,
             param_u64(p, "idcode", 0x1001_6413) as u32,
@@ -1035,6 +1042,7 @@ fn build_peripheral(
             }
             Ok(Box::new(mspi))
         }
+        "esp32.saradc" => Ok(Box::new(Esp32SarAdc::new(&p.name, p.irq))),
         "esp32.sens" => Ok(Box::new(Esp32Sens::new(&p.name))),
         "esp32.intpri" => {
             let mut irqs = [22u32, 23, 24, 25];

@@ -33,6 +33,7 @@ pub struct Stm32GpioV2 {
     afrl: u32,
     afrh: u32,
     input_mask: Arc<Mutex<u16>>,
+    driven_mask: Arc<Mutex<u16>>,
     last_input_mask: u16,
     exti: Option<ExtiHandle>,
     listeners: Vec<(Option<u8>, Box<dyn GpioListener>)>,
@@ -53,6 +54,7 @@ impl Stm32GpioV2 {
             afrl: 0,
             afrh: 0,
             input_mask: Arc::new(Mutex::new(0)),
+            driven_mask: Arc::new(Mutex::new(0)),
             last_input_mask: 0,
             exti: None,
             listeners: Vec::new(),
@@ -66,7 +68,7 @@ impl Stm32GpioV2 {
 
     /// Returns a thread-safe handle to inject external input levels onto this port.
     pub fn input_handle(&self) -> GpioInputHandle {
-        GpioInputHandle(Arc::clone(&self.input_mask))
+        GpioInputHandle::new(Arc::clone(&self.input_mask), Arc::clone(&self.driven_mask))
     }
 
     /// Attaches a `GpioListener` for either a specific pin or all pins (`None`).
@@ -91,6 +93,17 @@ impl Stm32GpioV2 {
                 }
             }
         }
+    }
+
+    fn pullup_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for pin in 0..16u32 {
+            let pupd = (self.pupdr >> (pin * 2)) & 0x3;
+            if pupd == 0b01 {
+                mask |= 1u32 << pin;
+            }
+        }
+        mask
     }
 
     fn output_mode_mask(&self) -> u32 {
@@ -119,8 +132,11 @@ impl MmioPeripheral for Stm32GpioV2 {
             0x0C => self.pupdr,
             0x10 => {
                 let ext = self.input_mask.lock().map(|m| u32::from(*m)).unwrap_or(0);
+                let driven = self.driven_mask.lock().map(|m| u32::from(*m)).unwrap_or(0);
                 let out_mask = self.output_mode_mask();
-                (self.odr & out_mask) | (ext & !out_mask)
+                let pullup = self.pullup_mask();
+                let input_bits = (ext & driven) | (pullup & !driven);
+                (self.odr & out_mask) | (input_bits & !out_mask)
             }
             0x14 => self.odr,
             0x1C => self.lckr,

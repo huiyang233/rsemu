@@ -314,6 +314,17 @@ def map_stm32_peripheral(
             "base": hex_u64(addr),
             "size": "0x400",
         }
+    if name == "USB_OTG_FS" and family == "f4":
+        irq = lookup_irq(irqs, "OTG_FS")
+        entry = {
+            "name": "USB_OTG_FS",
+            "ip": "stm32.otg_fs",
+            "base": hex_u64(addr),
+            "size": "0x40000",
+        }
+        if irq is not None:
+            entry["irq"] = irq
+        return entry
     return None
 
 
@@ -413,6 +424,27 @@ def generate_stm32_families(metapac_dir: Path) -> dict[str, int]:
                     "executable": True,
                 })
 
+            initial_words: list[dict[str, str]] = []
+            if fam_short == "f4":
+                # RM0090 §39.1/§39.2: System Memory read-only UID (0x1FFF7A10..0x1FFF7A1B),
+                # Flash size in KB (0x1FFF7A22), VREFINT_CAL (0x1FFF7A2A), TS_CAL1/2 (0x1FFF7A2C..2F).
+                mem_entries.append({
+                    "name": "SYSTEM_MEM",
+                    "start": "0x1FFF7A10",
+                    "size": "0xF0",
+                    "writable": False,
+                    "executable": False,
+                })
+                flash_kb = (flash_size // 1024) if flash_size > 0 else 512
+                initial_words = [
+                    {"addr": "0x1FFF7A10", "value": "0x31323334"},
+                    {"addr": "0x1FFF7A14", "value": "0x35363738"},
+                    {"addr": "0x1FFF7A18", "value": "0x39303132"},
+                    {"addr": "0x1FFF7A20", "value": f"0x{(flash_kb & 0xFFFF):04X}0000"},
+                    {"addr": "0x1FFF7A28", "value": "0x05E60000"},
+                    {"addr": "0x1FFF7A2C", "value": "0x04C403AF"},
+                ]
+
             periphs: list[dict[str, Any]] = []
             for rp in raw_periphs:
                 mapped = map_stm32_peripheral(fam_short, rp, irqs, hsi_hz, hse_hz)
@@ -470,6 +502,8 @@ def generate_stm32_families(metapac_dir: Path) -> dict[str, int]:
             svd_rel = stm32_svd_path(fam_key, chip_id)
             if svd_rel is not None:
                 manifest["svd_file"] = svd_rel
+            if initial_words:
+                manifest["initial_words"] = initial_words
             (out_dir / f"{chip_id}.json").write_text(
                 json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
             )
@@ -708,6 +742,13 @@ def generate_esp32_riscv(reg: Path, rom_sys_dir: Path) -> int:
                     "base": "0x60033000",
                     "size": "0x1000",
                     "irq": 0,
+                },
+                {
+                    "name": "APB_SARADC",
+                    "ip": "esp32.saradc",
+                    "base": "0x60040000",
+                    "size": "0x1000",
+                    "irq": 43,
                 },
             ])
 
