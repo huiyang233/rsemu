@@ -467,3 +467,46 @@ fn settings_persist_across_restarts_without_touching_repo_config() {
 
     let _ = std::fs::remove_file(&settings_path);
 }
+
+#[test]
+fn env_apply_and_save_preserves_port_forward_binding() {
+    let settings_path = temp_settings_path("fwd_rebind");
+    let _ = std::fs::remove_file(&settings_path);
+
+    let free_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        listener.local_addr().expect("local addr").port()
+    };
+
+    let mut s = AppState::new_for_test(settings_path.clone());
+    s.settings.env.port_forwards = vec![crate::settings::PortForwardSetting {
+        host_port: free_port,
+        mcu_port: 80,
+    }];
+    s.select_preset(BoardPreset::Esp32c3Wifi);
+    assert_eq!(
+        s.host
+            .as_ref()
+            .and_then(|h| h.wifi_medium.as_ref())
+            .and_then(|m| m.lock().ok())
+            .map(|w| w.local_forward_ports())
+            .unwrap_or_default(),
+        vec![free_port],
+        "initial load should bind configured port forward"
+    );
+
+    // Clicking Save & Apply rebuilds SimHost; old listener must be released so rebind succeeds.
+    s.env_apply_and_save();
+    assert_eq!(
+        s.host
+            .as_ref()
+            .and_then(|h| h.wifi_medium.as_ref())
+            .and_then(|m| m.lock().ok())
+            .map(|w| w.local_forward_ports())
+            .unwrap_or_default(),
+        vec![free_port],
+        "env_apply_and_save must preserve port forward binding without EADDRINUSE"
+    );
+
+    let _ = std::fs::remove_file(&settings_path);
+}

@@ -55,5 +55,6 @@ configs/svd/**/*.svd
 # Local UI runtime preferences & saved project files (contain local paths)
 configs/ui_settings.json
 configs/projects/
+configs/capture.pcap
 
 

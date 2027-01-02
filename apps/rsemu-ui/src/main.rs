@@ -544,9 +544,17 @@ impl AppState {
     pub fn select_preset(&mut self, preset: BoardPreset) {
         self.pause_machine();
         self.project_name = format!("{}-demo", preset.soc_name());
+        if let Some(h) = &self.host {
+            h.release_port_forwards();
+        }
         match SimHost::load_preset_with_env(preset, &self.settings.env) {
             Ok(host) => self.install_host(host),
-            Err(err) => self.show_error(err),
+            Err(err) => {
+                if let Some(h) = &self.host {
+                    h.restore_port_forwards(&self.settings.env);
+                }
+                self.show_error(err);
+            }
         }
     }
 
@@ -1090,6 +1098,9 @@ impl AppState {
                 };
                 self.pause_machine();
                 self.project_name = cfg.name.clone();
+                if let Some(h) = &self.host {
+                    h.release_port_forwards();
+                }
                 match SimHost::load_custom_with_env(
                     &cfg.soc,
                     &fw_path,
@@ -1105,7 +1116,12 @@ impl AppState {
                         self.debug_tab = DebugTab::Overview;
                         self.show_info(format!("Loaded board {}", cfg.name));
                     }
-                    Err(err) => self.show_error(err),
+                    Err(err) => {
+                        if let Some(h) = &self.host {
+                            h.restore_port_forwards(&self.settings.env);
+                        }
+                        self.show_error(err);
+                    }
                 }
             }
             Err(err) => self.show_error(err),
@@ -1392,6 +1408,9 @@ impl AppState {
             Ok(proj) => {
                 let fw = PathBuf::from(&proj.firmware_path);
                 self.pause_machine();
+                if let Some(h) = &self.host {
+                    h.release_port_forwards();
+                }
                 match SimHost::load_custom_with_env(&proj.soc, &fw, proj.board, &self.settings.env)
                 {
                     Ok(mut host) => {
@@ -1405,7 +1424,12 @@ impl AppState {
                         }
                         self.show_info(format!("Loaded project {}", path.display()));
                     }
-                    Err(err) => self.show_error(err),
+                    Err(err) => {
+                        if let Some(h) = &self.host {
+                            h.restore_port_forwards(&self.settings.env);
+                        }
+                        self.show_error(err);
+                    }
                 }
             }
             Err(err) => self.show_error(err),
@@ -1432,6 +1456,9 @@ impl AppState {
             ),
         };
         self.pause_machine();
+        if let Some(h) = &self.host {
+            h.release_port_forwards();
+        }
         match SimHost::load_custom_with_env(&soc, &path, board, &self.settings.env) {
             Ok(next) => {
                 self.settings.last_firmware = Some(path.to_string_lossy().into_owned());
@@ -1439,7 +1466,12 @@ impl AppState {
                 self.install_host(next);
                 self.show_info(format!("Loaded {}", path.display()));
             }
-            Err(err) => self.show_error(err),
+            Err(err) => {
+                if let Some(h) = &self.host {
+                    h.restore_port_forwards(&self.settings.env);
+                }
+                self.show_error(err);
+            }
         }
     }
 

@@ -1257,3 +1257,118 @@ fn esp32s3_demo_bin_runs_uart_gpio_and_wifi_probe() {
         snap.rx_frames
     );
 }
+
+#[test]
+fn esp32c3_web_server_serves_multiple_browser_requests_and_toggles_led() {
+    let manifest =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/soc/esp32/esp32c3.json");
+    let fw_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/web_server",
+    );
+    assert!(
+        fw_path.exists(),
+        "missing web_server firmware at {}",
+        fw_path.display()
+    );
+    let config = SocBuilder::load_config(&manifest).expect("load esp32c3.json");
+
+    let uart_out = Arc::new(Mutex::new(Vec::new()));
+    let gpio_log = Arc::new(Mutex::new(Vec::new()));
+    let medium = Arc::new(Mutex::new(
+        VirtualWifiMedium::new(WifiConfig {
+            ap_ssid: Some("rsemu-wifi".to_string()),
+            ap_channel: 1,
+            enable_internet_nat: false,
+            port_forwards: vec![PortForward {
+                host_port: 0,
+                mcu_port: 80,
+            }],
+            ..WifiConfig::default()
+        })
+        .expect("create VirtualWifiMedium"),
+    ));
+    let fwd_port = medium
+        .lock()
+        .expect("lock")
+        .local_forward_ports()
+        .into_iter()
+        .next()
+        .expect("forward port bound");
+
+    let mut devices = BoardDevices::default();
+    devices
+        .uarts
+        .insert("UART0".into(), Box::new(CaptureUart(uart_out.clone())));
+    devices
+        .gpio_listeners
+        .entry("GPIO".into())
+        .or_default()
+        .push((None, Box::new(CaptureGpio(gpio_log.clone()))));
+    devices
+        .wifi
+        .insert("WIFI_MAC".into(), Box::new(SharedWifi(medium.clone())));
+
+    let (mut machine, _handles) =
+        SocBuilder::build_with_engine(&config, None, devices, CpuEngine::Interp)
+            .expect("build esp32c3");
+    let image = FirmwareLoader::load_file(&fw_path, 0x4038_0000).expect("load web_server");
+    for seg in image.segments() {
+        machine
+            .address_space_mut()
+            .load_bytes(seg.load_address, &seg.bytes)
+            .expect("load segment");
+    }
+    if let Some(ep) = image.entry_point() {
+        machine.set_entry_addr(ep);
+    }
+    machine.reset().expect("reset");
+
+    let http_get = move |path: &str| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", fwd_port)).expect("connect forward");
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).expect("write req");
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp);
+        String::from_utf8_lossy(&resp).into_owned()
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut client_handle: Option<thread::JoinHandle<(String, String, String)>> = None;
+    let mut result = None;
+
+    while Instant::now() < deadline {
+        let _ = machine.run_for_ps(ms_to_ps(2)).expect("step 2ms");
+        if client_handle.is_none() {
+            let uart = String::from_utf8_lossy(&uart_out.lock().expect("uart")).into_owned();
+            if uart.contains("WEB:HTTP_READY") {
+                client_handle = Some(thread::spawn(move || {
+                    let r1 = http_get("/");
+                    let r2 = http_get("/toggle");
+                    let r3 = http_get("/api/status");
+                    (r1, r2, r3)
+                }));
+            }
+        } else if client_handle.as_ref().is_some_and(|h| h.is_finished()) {
+            result = Some(client_handle.take().unwrap().join().expect("client join"));
+            break;
+        }
+    }
+
+    let (home, toggle, status) = result.unwrap_or_else(|| {
+        let uart = String::from_utf8_lossy(&uart_out.lock().expect("uart")).into_owned();
+        panic!("timed out waiting for web_server HTTP responses; uart:\n{uart}");
+    });
+    assert!(home.contains("200 OK"), "home resp:\n{home}");
+    assert!(home.contains("ESP32-C3"), "home resp:\n{home}");
+    assert!(toggle.contains("302 Found"), "toggle resp:\n{toggle}");
+    assert!(status.contains("200 OK"), "status resp:\n{status}");
+    assert!(status.contains("\"led\":true"), "status resp:\n{status}");
+
+    let gpios = gpio_log.lock().expect("gpio lock").clone();
+    assert!(
+        gpios.iter().any(|&(_, pin, high)| pin == 8 && high),
+        "expected GPIO8 toggled HIGH, got {gpios:?}"
+    );
+}

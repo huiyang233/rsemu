@@ -151,7 +151,7 @@ impl BoardPreset {
                 "firmware-tests/hal-esp32c3/target/riscv32imc-unknown-none-elf/release/hal-esp32c3"
             }
             Self::Esp32c3Wifi => {
-                "firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/sta_http"
+                "firmware-tests/esp32c3-wifi-net/target/riscv32imc-unknown-none-elf/release/web_server"
             }
             Self::Esp32c6 => {
                 "firmware-tests/hal-esp32c6/target/riscv32imac-unknown-none-elf/release/hal-esp32c6"
@@ -660,7 +660,8 @@ impl SimHost {
             let mut wifi_cfg = env_settings
                 .to_wifi_config()
                 .unwrap_or_else(|_| WifiConfig::default());
-            let built = VirtualWifiMedium::new(wifi_cfg.clone()).or_else(|_| {
+            let built = VirtualWifiMedium::new(wifi_cfg.clone()).or_else(|err| {
+                eprintln!("[rsemu-ui] warn: Wi-Fi port forward bind failed ({err}); retrying without forwards");
                 wifi_cfg.port_forwards.clear();
                 VirtualWifiMedium::new(wifi_cfg)
                     .or_else(|_| VirtualWifiMedium::new(WifiConfig::default()))
@@ -959,6 +960,32 @@ impl SimHost {
         Ok(host)
     }
 
+    /// Releases all bound host TCP port-forwarding listeners (prevents `EADDRINUSE` on reload).
+    pub fn release_port_forwards(&self) {
+        if let Some(m) = self.wifi_medium.as_ref()
+            && let Ok(mut w) = m.lock()
+        {
+            w.clear_port_forwards();
+        }
+    }
+
+    /// Re-binds all configured host TCP port forwards (used if a reload fails and rolls back).
+    pub fn restore_port_forwards(&self, env: &EnvironmentSettings) {
+        let Ok(cfg) = env.to_wifi_config() else {
+            return;
+        };
+        if let Some(m) = self.wifi_medium.as_ref()
+            && let Ok(mut w) = m.lock()
+        {
+            w.clear_port_forwards();
+            for fwd in cfg.port_forwards {
+                if let Err(err) = w.add_port_forward(fwd) {
+                    eprintln!("[rsemu-ui] warn: failed to restore port forward: {err}");
+                }
+            }
+        }
+    }
+
     /// Re-applies global virtual Wi-Fi environment settings onto this session,
     /// rebuilding the machine and medium cleanly when the active SoC supports networking.
     pub fn apply_env_wifi(&mut self, env: &EnvironmentSettings) -> Result<(), String> {
@@ -966,8 +993,19 @@ impl SimHost {
         self.stop_async();
         self.env_settings = env.clone();
         if self.has_network {
-            let next =
-                Self::load_custom_with_env(&self.soc_name, &self.fw_path, self.board.clone(), env)?;
+            self.release_port_forwards();
+            let next = match Self::load_custom_with_env(
+                &self.soc_name,
+                &self.fw_path,
+                self.board.clone(),
+                env,
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    self.restore_port_forwards(env);
+                    return Err(err);
+                }
+            };
             *self = next;
         }
         Ok(())

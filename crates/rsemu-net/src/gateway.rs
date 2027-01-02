@@ -203,6 +203,15 @@ impl Gateway {
         false
     }
 
+    /// Drops all active host TCP port-forwarding listeners so ports can be rebound cleanly.
+    #[cfg(feature = "native-net")]
+    pub fn clear_port_forwards(&mut self) {
+        self.forwards.clear();
+    }
+
+    #[cfg(not(feature = "native-net"))]
+    pub fn clear_port_forwards(&mut self) {}
+
     #[cfg(feature = "native-net")]
     pub fn active_sessions(&self) -> Vec<ActiveTcpSession> {
         self.tcp_conns

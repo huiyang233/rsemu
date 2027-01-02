@@ -286,6 +286,10 @@ impl VirtualWifiMedium {
         self.gateway.remove_port_forward(host_port)
     }
 
+    pub fn clear_port_forwards(&mut self) {
+        self.gateway.clear_port_forwards();
+    }
+
     pub fn mcu_mac(&self) -> Option<[u8; 6]> {
         self.mcu_mac
     }
