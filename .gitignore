@@ -24,9 +24,6 @@ target/
 # Logs
 *.log
 
-# Project docs (local only)
-docs/
-
 # Claude Code
 .claude/
 
