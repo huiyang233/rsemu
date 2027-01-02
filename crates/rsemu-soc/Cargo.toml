@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["unicorn"]
+default = []
 unicorn = ["dep:rsemu-cpu-unicorn"]
 
 [dependencies]

@@ -262,8 +262,8 @@ def sync_prebuilt(manifests: dict[Path, dict], selected_cases: list[tuple[Path, 
 def build_runner(backend: str) -> None:
     print(f"=== Building fw_runner ({backend}) ===")
     cmd = ["cargo", "build", "-p", "rsemu-soc", "--example", "fw_runner", "--release"]
-    if backend == "interp":
-        cmd.append("--no-default-features")
+    if backend == "unicorn":
+        cmd.extend(["--features", "unicorn"])
     rc = run_cmd(cmd, cwd=REPO_ROOT)
     if rc != 0:
         sys.exit(rc)
@@ -339,7 +339,7 @@ def main() -> int:
         sys.exit(
             f"ERROR: fw_runner not found at {FW_RUNNER}\n"
             "Pass --build-runner or build with: "
-            "cargo build -p rsemu-soc --example fw_runner --release --no-default-features"
+            "cargo build -p rsemu-soc --example fw_runner --release"
         )
 
     rows: list[tuple[str, str, str, str, str, str, str]] = []

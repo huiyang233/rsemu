@@ -65,11 +65,10 @@ pub struct BoardHandles {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CpuEngine {
     /// Pure-Rust, WASM-compatible interpreter backend (`rsemu-cpu-interp`).
-    #[cfg_attr(not(feature = "unicorn"), default)]
+    #[default]
     Interp,
     /// Native Unicorn/QEMU TCG backend (`rsemu-cpu-unicorn`).
     #[cfg(feature = "unicorn")]
-    #[cfg_attr(feature = "unicorn", default)]
     Unicorn,
 }
 
@@ -104,7 +103,7 @@ impl SocBuilder {
             .map_err(|e| format!("failed to parse SoC config '{}': {e}", path.display()))
     }
 
-    /// Assembles a `SimMachine` using the default engine (`Unicorn` when enabled, else `Interp`).
+    /// Assembles a `SimMachine` using the default engine (`Interp`).
     pub fn build(
         config: &SocConfig,
         svd_xml: Option<&str>,

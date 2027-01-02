@@ -149,11 +149,7 @@ fn parse_args() -> Result<Args, String> {
     let mut it = env::args().skip(1);
     let mut soc = None;
     let mut bin = None;
-    let mut backend = if cfg!(feature = "unicorn") {
-        "unicorn".to_string()
-    } else {
-        "interp".to_string()
-    };
+    let mut backend = "interp".to_string();
     let mut load_addr = None;
     let mut run_ms = None;
     let mut max_insns = 500_000u64;
