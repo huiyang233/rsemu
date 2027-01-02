@@ -173,8 +173,10 @@ impl Stm32Adc {
                 // RM0008 §11.12.4/5: SMPR2 (ch 0..9), SMPR1 (ch 10..17), plus 12.5 SAR cycles.
                 let smp = if ch < 10 {
                     (self.smpr2 >> (u32::from(ch) * 3)) & 0x7
-                } else {
+                } else if ch <= 17 {
                     (self.smpr1 >> (u32::from(ch - 10) * 3)) & 0x7
+                } else {
+                    0
                 };
                 match smp {
                     0 => 14,
@@ -191,8 +193,10 @@ impl Stm32Adc {
                 // RM0090 §13.13.4/5: SMPR2 (ch 0..9), SMPR1 (ch 10..18), plus 12 SAR cycles.
                 let smp = if ch < 10 {
                     (self.smpr2 >> (u32::from(ch) * 3)) & 0x7
-                } else {
+                } else if ch <= 18 {
                     (self.smpr1 >> (u32::from(ch - 10) * 3)) & 0x7
+                } else {
+                    0
                 };
                 match smp {
                     0 => 15,
@@ -209,8 +213,10 @@ impl Stm32Adc {
                 // RM0440 §21.7.6/7: SMPR1 (ch 0..9), SMPR2 (ch 10..18), plus 12.5 SAR cycles.
                 let smp = if ch < 10 {
                     (self.smpr1 >> (u32::from(ch) * 3)) & 0x7
-                } else {
+                } else if ch <= 18 {
                     (self.smpr2 >> (u32::from(ch - 10) * 3)) & 0x7
+                } else {
+                    0
                 };
                 match smp {
                     0 => 15,

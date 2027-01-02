@@ -707,6 +707,15 @@ fn decode_dp_reg_mul_div(hw1: u16, hw2: u16, insn_pc: u32, op: &mut ArmOp, ends_
             op.kind = OpKind::Mls;
             return;
         }
+        // ARMv7E-M DSP 32-bit multiply family (0xFB10..=0xFB7F, DDI0403E §A7.7).
+        if matches!(
+            (op1, op2),
+            (1, 0..=3) | (2, 0..=1) | (3, 0..=1) | (4, 0..=1) | (5, 0..=1) | (6, 0..=1) | (7, 0)
+        ) {
+            op.kind = OpKind::DspMul;
+            op.shift = ((op1 as u8) << 4) | (op2 as u8);
+            return;
+        }
     } else if (hw1 & 0xFF80) == 0xFB80 {
         op.rd = ra_or_lo;
         op.aux = rd_or_hi;

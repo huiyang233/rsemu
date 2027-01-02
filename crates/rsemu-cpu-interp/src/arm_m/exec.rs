@@ -20,6 +20,7 @@ pub(crate) struct ExecState<'a, 'b> {
     pub z: bool,
     pub c: bool,
     pub v: bool,
+    pub q: bool,
     pub ipsr: u32,
     pub msp: u32,
     pub psp: u32,
@@ -572,6 +573,119 @@ pub(crate) fn exec_block(
             OpKind::Mls => {
                 let prod = st.regs[usize::from(op.rn)].wrapping_mul(st.regs[usize::from(op.rm)]);
                 st.regs[usize::from(op.rd)] = st.regs[usize::from(op.aux)].wrapping_sub(prod);
+            }
+            OpKind::DspMul => {
+                let op1 = op.shift >> 4;
+                let op2 = op.shift & 0xF;
+                let rn = st.regs[usize::from(op.rn)];
+                let rm = st.regs[usize::from(op.rm)];
+                let ra_idx = usize::from(op.aux);
+                let rd_idx = usize::from(op.rd);
+                let half = |v: u32, top: bool| -> i32 {
+                    let h = if top { (v >> 16) as u16 } else { v as u16 };
+                    i32::from(h as i16)
+                };
+                let res = match op1 {
+                    // SMLA<x><y> (ra != 15) / SMUL<x><y> (ra == 15)
+                    1 => {
+                        let op_n = half(rn, (op2 & 2) != 0);
+                        let op_m = half(rm, (op2 & 1) != 0);
+                        let prod = i64::from(op_n) * i64::from(op_m);
+                        if ra_idx == 15 {
+                            prod as i32 as u32
+                        } else {
+                            let sum = prod + i64::from(st.regs[ra_idx] as i32);
+                            if sum < i64::from(i32::MIN) || sum > i64::from(i32::MAX) {
+                                st.q = true;
+                            }
+                            sum as i32 as u32
+                        }
+                    }
+                    // SMLAD{X} (ra != 15) / SMUAD{X} (ra == 15)
+                    2 => {
+                        let swap = (op2 & 1) != 0;
+                        let m_lo = half(rm, swap);
+                        let m_hi = half(rm, !swap);
+                        let sum_p = i64::from(half(rn, false)) * i64::from(m_lo)
+                            + i64::from(half(rn, true)) * i64::from(m_hi);
+                        let total = if ra_idx == 15 {
+                            sum_p
+                        } else {
+                            sum_p + i64::from(st.regs[ra_idx] as i32)
+                        };
+                        if total < i64::from(i32::MIN) || total > i64::from(i32::MAX) {
+                            st.q = true;
+                        }
+                        total as i32 as u32
+                    }
+                    // SMLAW<y> (ra != 15) / SMULW<y> (ra == 15)
+                    3 => {
+                        let op_m = half(rm, (op2 & 1) != 0);
+                        let prod = (i64::from(rn as i32) * i64::from(op_m)) >> 16;
+                        if ra_idx == 15 {
+                            prod as i32 as u32
+                        } else {
+                            let total = prod + i64::from(st.regs[ra_idx] as i32);
+                            if total < i64::from(i32::MIN) || total > i64::from(i32::MAX) {
+                                st.q = true;
+                            }
+                            total as i32 as u32
+                        }
+                    }
+                    // SMLSD{X} (ra != 15) / SMUSD{X} (ra == 15)
+                    4 => {
+                        let swap = (op2 & 1) != 0;
+                        let m_lo = half(rm, swap);
+                        let m_hi = half(rm, !swap);
+                        let diff_p = i64::from(half(rn, false)) * i64::from(m_lo)
+                            - i64::from(half(rn, true)) * i64::from(m_hi);
+                        if ra_idx == 15 {
+                            diff_p as i32 as u32
+                        } else {
+                            let total = diff_p + i64::from(st.regs[ra_idx] as i32);
+                            if total < i64::from(i32::MIN) || total > i64::from(i32::MAX) {
+                                st.q = true;
+                            }
+                            total as i32 as u32
+                        }
+                    }
+                    // SMMLA{R} (ra != 15) / SMMUL{R} (ra == 15)
+                    5 => {
+                        let mut acc = i64::from(rn as i32) * i64::from(rm as i32);
+                        if ra_idx != 15 {
+                            acc = acc.wrapping_add(i64::from(st.regs[ra_idx] as i32) << 32);
+                        }
+                        if (op2 & 1) != 0 {
+                            acc = acc.wrapping_add(0x8000_0000);
+                        }
+                        (acc >> 32) as u32
+                    }
+                    // SMMLS{R}
+                    6 => {
+                        let prod = i64::from(rn as i32) * i64::from(rm as i32);
+                        let mut acc = (i64::from(st.regs[ra_idx] as i32) << 32).wrapping_sub(prod);
+                        if (op2 & 1) != 0 {
+                            acc = acc.wrapping_add(0x8000_0000);
+                        }
+                        (acc >> 32) as u32
+                    }
+                    // USADA8 (ra != 15) / USAD8 (ra == 15)
+                    7 => {
+                        let mut sad = 0u32;
+                        for shift in [0, 8, 16, 24] {
+                            let a = ((rn >> shift) & 0xFF) as i32;
+                            let b = ((rm >> shift) & 0xFF) as i32;
+                            sad = sad.wrapping_add((a - b).unsigned_abs());
+                        }
+                        if ra_idx == 15 {
+                            sad
+                        } else {
+                            sad.wrapping_add(st.regs[ra_idx])
+                        }
+                    }
+                    _ => 0,
+                };
+                st.regs[rd_idx] = res;
             }
             OpKind::Umull => {
                 let prod =

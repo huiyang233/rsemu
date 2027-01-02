@@ -205,6 +205,10 @@ impl MmioPeripheral for Stm32UsartV1 {
                     && (self.cr1 & (CR1_UE | CR1_RE)) == (CR1_UE | CR1_RE)
                 {
                     self.rx_ready_after_ps = ctx.now_ps().saturating_add(self.frame_time_ps(ctx));
+                    if let Some(tok) = self.rx_event.take() {
+                        ctx.cancel_event(tok);
+                    }
+                    self.schedule_rx_ready_if_needed(ctx);
                 }
             }
             0x0C => {

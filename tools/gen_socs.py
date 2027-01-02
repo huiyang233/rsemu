@@ -244,12 +244,24 @@ def map_stm32_peripheral(
             name,
             f"{name}_UP",
             f"{name}_DAC",
+            f"{name}_DACUNDER",
             f"{name}_UP_TIM10",
             f"{name}_UP_TIM16",
+            f"{name}_BRK_TIM9",
+            f"{name}_TRG_COM_TIM11",
+            f"{name}_BRK_TIM12",
+            f"{name}_UP_TIM13",
+            f"{name}_TRG_COM_TIM14",
+            f"{name}_BRK_TIM15",
+            f"{name}_TRG_COM_TIM17",
             f"{name}_DAC1",
             f"{name}_DAC2",
+            f"TIM1_BRK_TIM{tim_num}",
             f"TIM1_UP_TIM{tim_num}",
+            f"TIM1_TRG_COM_TIM{tim_num}",
+            f"TIM8_BRK_TIM{tim_num}",
             f"TIM8_UP_TIM{tim_num}",
+            f"TIM8_TRG_COM_TIM{tim_num}",
         )
         entry = {
             "name": name,
@@ -295,6 +307,13 @@ def map_stm32_peripheral(
         if irq is not None:
             entry["irq"] = irq
         return entry
+    if name == "RTC":
+        return {
+            "name": "RTC",
+            "ip": "stm32.rtc",
+            "base": hex_u64(addr),
+            "size": "0x400",
+        }
     return None
 
 
@@ -723,22 +742,21 @@ def generate_esp32_riscv(reg: Path, rom_sys_dir: Path) -> int:
 
         text = json.dumps(manifest, indent=2) + "\n"
         (out_dir / f"{chip_id}.json").write_text(text, encoding="utf-8")
-        if chip_id == "esp32c3":
-            (SOC_DIR / "esp32c3.json").write_text(text, encoding="utf-8")
         count += 1
     return count
 
 
 def main() -> int:
+    stm32_only = "--stm32-only" in sys.argv[1:]
     reg = find_registry_dir()
     metapac_dir = find_crate_dir(reg, "stm32-metapac")
-    rom_sys_dir = find_crate_dir(reg, "esp-rom-sys")
 
     stm32_counts = generate_stm32_families(metapac_dir)
-    esp32_count = generate_esp32_riscv(reg, rom_sys_dir)
-
     print(f"Generated STM32 manifests: {stm32_counts} (total {sum(stm32_counts.values())})")
-    print(f"Generated ESP32 RISC-V manifests: {esp32_count}")
+    if not stm32_only:
+        rom_sys_dir = find_crate_dir(reg, "esp-rom-sys")
+        esp32_count = generate_esp32_riscv(reg, rom_sys_dir)
+        print(f"Generated ESP32 RISC-V manifests: {esp32_count}")
     return 0
 
 

@@ -222,6 +222,14 @@ impl Stm32DmaV1 {
                             .is_ok()
                     };
                     if !ok {
+                        self.isr |= (1u32 << (idx * 4)) | (1u32 << (idx * 4 + 3)); // GIF + TEIF
+                        self.channels[idx].ccr &= !1;
+                        self.channels[idx].waiting_drq = false;
+                        if (ch.ccr & (1 << 3)) != 0
+                            && let Some(irq) = self.irqs[idx]
+                        {
+                            ctx.raise_irq(irq);
+                        }
                         break;
                     }
                     if pinc {
@@ -270,7 +278,9 @@ impl Stm32DmaV1 {
 
     fn start_channel(&mut self, idx: usize, ctx: &mut SimContext<'_>) {
         self.cancel_channel_events(idx, ctx);
-        self.channels[idx].initial_cndtr = self.channels[idx].cndtr;
+        if self.channels[idx].cndtr == 0 && self.channels[idx].initial_cndtr > 0 {
+            self.channels[idx].cndtr = self.channels[idx].initial_cndtr;
+        }
         self.channels[idx].cur_cpar = self.channels[idx].cpar;
         self.channels[idx].cur_cmar = self.channels[idx].cmar;
         self.channels[idx].waiting_drq = false;
@@ -329,6 +339,9 @@ impl MmioPeripheral for Stm32DmaV1 {
                     let tcif_bit = 1u32 << (idx * 4 + 1);
                     if (clr & gif_bit) != 0 {
                         self.isr &= !(0xFu32 << (idx * 4));
+                    } else if (self.isr & (0xEu32 << (idx * 4))) == 0 {
+                        // Clear GIFx automatically once TCIFx/HTIFx/TEIFx are all cleared.
+                        self.isr &= !gif_bit;
                     }
                     if self.channels[idx].circ_tc_wait_ack
                         && (clr & (tcif_bit | gif_bit)) != 0
@@ -452,8 +465,9 @@ impl MmioPeripheral for Stm32DmaV1 {
                 }
             }
         }
-        // Higher PL first; on tie service P2M (RX) before M2P (TX), then lower channel index.
-        candidates.sort_by_key(|&(prio, dir_m2p, idx)| (std::cmp::Reverse(prio), dir_m2p, idx));
+        // Service P2M (RX) before M2P (TX) to avoid overwriting latched full-duplex RX data
+        // regardless of relative channel priority; within the same direction honor PL then index.
+        candidates.sort_by_key(|&(prio, dir_m2p, idx)| (dir_m2p, std::cmp::Reverse(prio), idx));
         for (_, _, idx) in candidates {
             if (self.channels[idx].ccr & 1) != 0 && self.channels[idx].waiting_drq {
                 self.service_peripheral_channel(idx, ctx);
@@ -654,6 +668,14 @@ impl Stm32DmaV2 {
                             .is_ok()
                     };
                     if !ok {
+                        self.set_stream_flag(idx, 3); // TEIF
+                        self.streams[idx].cr &= !1;
+                        self.streams[idx].waiting_drq = false;
+                        if (st.cr & (1 << 2)) != 0
+                            && let Some(irq) = self.irqs[idx]
+                        {
+                            ctx.raise_irq(irq);
+                        }
                         break;
                     }
                     if pinc {
@@ -702,7 +724,11 @@ impl Stm32DmaV2 {
 
     fn start_stream(&mut self, idx: usize, ctx: &mut SimContext<'_>) {
         self.cancel_stream_events(idx, ctx);
-        self.streams[idx].initial_ndtr = self.streams[idx].ndtr;
+        // RM0090 §10.5.6: in normal mode NDTR stays 0 after completion and reloads from the
+        // previously programmed value on stream re-enable (EN: 0 -> 1).
+        if self.streams[idx].ndtr == 0 && self.streams[idx].initial_ndtr > 0 {
+            self.streams[idx].ndtr = self.streams[idx].initial_ndtr;
+        }
         self.streams[idx].cur_par = self.streams[idx].par;
         self.streams[idx].cur_m0ar = self.streams[idx].m0ar;
         self.streams[idx].waiting_drq = false;
@@ -876,8 +902,9 @@ impl MmioPeripheral for Stm32DmaV2 {
                 }
             }
         }
-        // Higher PL first; on tie service P2M (RX) before M2P (TX), then lower stream index.
-        candidates.sort_by_key(|&(prio, dir_m2p, idx)| (std::cmp::Reverse(prio), dir_m2p, idx));
+        // Service P2M (RX) before M2P (TX) to avoid overwriting latched full-duplex RX data
+        // regardless of relative stream priority; within the same direction honor PL then index.
+        candidates.sort_by_key(|&(prio, dir_m2p, idx)| (dir_m2p, std::cmp::Reverse(prio), idx));
         for (_, _, idx) in candidates {
             if (self.streams[idx].cr & 1) != 0 && self.streams[idx].waiting_drq {
                 self.service_peripheral_stream(idx, ctx);

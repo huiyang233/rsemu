@@ -132,6 +132,28 @@ fn validates_entire_generated_soc_catalog() {
         // Verify every manifest assembles cleanly with zero IP/memory/ROM-stub errors.
         let _ = SocBuilder::build(&cfg, None, BoardDevices::default())
             .unwrap_or_else(|e| panic!("failed to build {}: {e}", path.display()));
+        if path.to_string_lossy().contains("stm32") {
+            for p in &cfg.peripherals {
+                if matches!(
+                    p.ip.as_str(),
+                    "stm32.tim"
+                        | "stm32.usart.v1"
+                        | "stm32.usart.v2"
+                        | "stm32.spi.v1"
+                        | "stm32.spi.v2"
+                        | "stm32.i2c.v1"
+                        | "stm32.i2c.v2"
+                ) {
+                    assert!(
+                        p.irq.is_some(),
+                        "{} peripheral {} ({}) is missing irq",
+                        path.display(),
+                        p.name,
+                        p.ip
+                    );
+                }
+            }
+        }
     }
 }
 

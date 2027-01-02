@@ -5,6 +5,7 @@
 //! register semantics.
 
 pub mod adc;
+pub mod dbgmcu;
 pub mod dma;
 pub mod exti;
 pub mod gpio_v1;
@@ -14,6 +15,7 @@ pub mod i2c_v2;
 pub mod nvic;
 pub mod pwr_flash;
 pub mod rcc;
+pub mod rtc;
 pub mod spi_v1;
 pub mod spi_v2;
 pub mod tim;
@@ -21,15 +23,19 @@ pub mod usart_v1;
 pub mod usart_v2;
 
 pub use adc::{AdcInputHandle, AdcVariant, Stm32Adc};
+pub use dbgmcu::Stm32Dbgmcu;
 pub use dma::{Stm32DmaV1, Stm32DmaV2};
 pub use exti::{ExtiHandle, Stm32Exti};
 pub use gpio_v1::Stm32GpioV1;
 pub use gpio_v2::Stm32GpioV2;
 pub use i2c_v1::Stm32I2cV1;
 pub use i2c_v2::Stm32I2cV2;
-pub use nvic::{ArmNvicController, ArmNvicState, DwtMmio, FpuMmio, NvicMmio, ScbMmio, SysTickMmio};
+pub use nvic::{
+    ArmNvicController, ArmNvicState, DwtMmio, FpuMmio, NvicMmio, ScbMmio, StirMmio, SysTickMmio,
+};
 pub use pwr_flash::{Stm32Flash, Stm32Pwr};
 pub use rcc::{RccVariant, Stm32Rcc};
+pub use rtc::Stm32Rtc;
 pub use spi_v1::Stm32SpiV1;
 pub use spi_v2::Stm32SpiV2;
 pub use tim::Stm32Timer;

@@ -124,7 +124,8 @@
       "ip": "stm32.tim",
       "base": "0x40001800",
       "size": "0x400",
-      "clock_domain": "pclk1_tim"
+      "clock_domain": "pclk1_tim",
+      "irq": 43
     },
     {
       "name": "TIM13",
@@ -139,7 +140,8 @@
       "ip": "stm32.tim",
       "base": "0x40002000",
       "size": "0x400",
-      "clock_domain": "pclk1_tim"
+      "clock_domain": "pclk1_tim",
+      "irq": 45
     },
     {
       "name": "SPI2",
@@ -235,7 +237,8 @@
       "ip": "stm32.tim",
       "base": "0x40010400",
       "size": "0x400",
-      "clock_domain": "pclk2_tim"
+      "clock_domain": "pclk2_tim",
+      "irq": 44
     },
     {
       "name": "USART1",
@@ -296,7 +299,8 @@
       "ip": "stm32.tim",
       "base": "0x40014000",
       "size": "0x400",
-      "clock_domain": "pclk2_tim"
+      "clock_domain": "pclk2_tim",
+      "irq": 24
     },
     {
       "name": "TIM10",
@@ -311,7 +315,8 @@
       "ip": "stm32.tim",
       "base": "0x40014800",
       "size": "0x400",
-      "clock_domain": "pclk2_tim"
+      "clock_domain": "pclk2_tim",
+      "irq": 26
     },
     {
       "name": "GPIOA",
@@ -444,6 +449,21 @@
         69,
         70
       ]
+    },
+    {
+      "name": "RTC",
+      "ip": "stm32.rtc",
+      "base": "0x40002800",
+      "size": "0x400"
+    },
+    {
+      "name": "DBGMCU",
+      "ip": "stm32.dbgmcu",
+      "base": "0xE0042000",
+      "size": "0x1000",
+      "params": {
+        "idcode": "0x10016413"
+      }
     }
   ],
   "svd_file": "stm32f4/stm32f407.svd"

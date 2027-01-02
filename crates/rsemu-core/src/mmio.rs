@@ -17,6 +17,12 @@ pub trait DmaMemory: Send {
 
     /// Writes a contiguous slice of bytes into writable system RAM starting at `addr`.
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), String>;
+
+    /// Writes bytes directly into a backing non-volatile (e.g., Flash) segment during
+    /// hardware-gated IAP programming or erase, bypassing the normal CPU read-only check.
+    fn write_flash_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        self.write_bytes(addr, data)
+    }
 }
 
 /// Readiness state of a peripheral data register for DMA request (DRQ) handshaking.
@@ -119,6 +125,7 @@ pub struct SimContext<'a> {
     mmio_bus: Option<&'a mut dyn MmioBusAccess>,
     core_ops: Option<&'a mut Vec<CoreControlOp>>,
     pending_drq: Option<&'a mut Vec<PeriphId>>,
+    pending_mem_fills: Option<&'a mut Vec<(u64, usize, u8)>>,
 }
 
 impl<'a> SimContext<'a> {
@@ -144,6 +151,24 @@ impl<'a> SimContext<'a> {
             mmio_bus: None,
             core_ops: None,
             pending_drq: None,
+            pending_mem_fills: None,
+        }
+    }
+
+    /// Attaches a queue for deferred non-volatile memory fills (e.g. Flash erase).
+    pub fn with_pending_mem_fills(
+        mut self,
+        pending_mem_fills: &'a mut Vec<(u64, usize, u8)>,
+    ) -> Self {
+        self.pending_mem_fills = Some(pending_mem_fills);
+        self
+    }
+
+    /// Requests filling `[addr, addr + len)` with `byte` on the backing memory space
+    /// (used by Flash controllers for sector/mass erase to `0xFF`).
+    pub fn request_mem_fill(&mut self, addr: u64, len: usize, byte: u8) {
+        if let Some(q) = self.pending_mem_fills.as_deref_mut() {
+            q.push((addr, len, byte));
         }
     }
 

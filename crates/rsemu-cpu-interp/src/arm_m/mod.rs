@@ -104,6 +104,7 @@ pub(crate) enum OpKind {
     Mul,
     Mla,
     Mls,
+    DspMul,
     Umull,
     Smull,
     Umlal,
@@ -181,6 +182,7 @@ pub struct InterpArmM {
     z: bool,
     c: bool,
     v: bool,
+    q: bool,
     ipsr: u32,
     msp: u32,
     psp: u32,
@@ -209,6 +211,7 @@ impl InterpArmM {
             z: false,
             c: false,
             v: false,
+            q: false,
             ipsr: 0,
             msp: 0,
             psp: 0,
@@ -389,6 +392,7 @@ impl InterpArmM {
         self.z = (xpsr & (1 << 30)) != 0;
         self.c = (xpsr & (1 << 29)) != 0;
         self.v = (xpsr & (1 << 28)) != 0;
+        self.q = (xpsr & (1 << 27)) != 0;
         self.ipsr = xpsr & 0x1FF;
 
         let frame_size = if is_extended {
@@ -434,6 +438,7 @@ impl InterpArmM {
             | (u32::from(self.z) << 30)
             | (u32::from(self.c) << 29)
             | (u32::from(self.v) << 28)
+            | (u32::from(self.q) << 27)
             | (1 << 24)
             | (self.ipsr & 0x1FF)
     }
@@ -537,6 +542,7 @@ impl CpuBackend for InterpArmM {
                 z: self.z,
                 c: self.c,
                 v: self.v,
+                q: self.q,
                 ipsr: self.ipsr,
                 msp: self.msp,
                 psp: self.psp,
@@ -566,6 +572,7 @@ impl CpuBackend for InterpArmM {
             self.z = st.z;
             self.c = st.c;
             self.v = st.v;
+            self.q = st.q;
             self.ipsr = st.ipsr;
             self.msp = st.msp;
             self.psp = st.psp;

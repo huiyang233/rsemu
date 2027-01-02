@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use rsemu_core::{
@@ -29,9 +30,10 @@ use rsemu_ip_esp32::{
 };
 use rsemu_ip_stm32::{
     AdcInputHandle, AdcVariant, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle, FpuMmio,
-    GpioInputHandle, NvicMmio, RccVariant, ScbMmio, Stm32Adc, Stm32DmaV1, Stm32DmaV2, Stm32Exti,
-    Stm32Flash, Stm32GpioV1, Stm32GpioV2, Stm32I2cV1, Stm32I2cV2, Stm32Pwr, Stm32Rcc, Stm32SpiV1,
-    Stm32SpiV2, Stm32Timer, Stm32UsartV1, Stm32UsartV2, SysTickMmio,
+    GpioInputHandle, NvicMmio, RccVariant, ScbMmio, StirMmio, Stm32Adc, Stm32Dbgmcu, Stm32DmaV1,
+    Stm32DmaV2, Stm32Exti, Stm32Flash, Stm32GpioV1, Stm32GpioV2, Stm32I2cV1, Stm32I2cV2, Stm32Pwr,
+    Stm32Rcc, Stm32Rtc, Stm32SpiV1, Stm32SpiV2, Stm32Timer, Stm32UsartV1, Stm32UsartV2,
+    SysTickMmio,
 };
 use rsemu_svd::parse_svd;
 
@@ -126,16 +128,27 @@ impl SocBuilder {
             clocks.set_hz(domain, hz);
         }
 
+        let mut flash_iap: Option<(u64, usize, Arc<AtomicBool>)> = None;
         for region in &config.memory_regions {
             let start = parse_u64_addr(&region.start)?;
             let size = parse_u64_addr(&region.size)? as usize;
-            space.add_segment(MemorySegment::new(
+            let mut seg = MemorySegment::new(
                 region.name.clone(),
                 start,
                 size,
                 region.writable,
                 region.executable,
-            ));
+            );
+            if config.arch == SocArchConfig::ArmM
+                && !region.writable
+                && region.executable
+                && start == 0x0800_0000
+            {
+                let gate = Arc::new(AtomicBool::new(false));
+                seg.program_gate = Some(gate.clone());
+                flash_iap = Some((start, size, gate));
+            }
+            space.add_segment(seg);
         }
         for alias in &config.aliases {
             space.add_alias(AliasRegion {
@@ -172,7 +185,7 @@ impl SocBuilder {
                     _ => 0x410F_C241,
                 };
                 let state = ArmNvicState::shared(cpuid);
-                space.register_peripheral(0xE000_1000, 0x100, Box::new(DwtMmio::new()));
+                space.register_peripheral(0xE000_1000, 0x1000, Box::new(DwtMmio::new()));
                 space.register_peripheral(
                     0xE000_E010,
                     0x10,
@@ -188,6 +201,7 @@ impl SocBuilder {
                     0x100,
                     Box::new(ScbMmio::new(state.clone())),
                 );
+                space.register_peripheral(0xE000_EF00, 0x4, Box::new(StirMmio::new(state.clone())));
                 space.register_peripheral(0xE000_EF30, 0x20, Box::new(FpuMmio::new(state.clone())));
                 Box::new(ArmNvicController::new(state))
             }
@@ -346,6 +360,7 @@ impl SocBuilder {
                 default_adc_variant,
                 default_esp32_pins,
                 default_exti.as_ref(),
+                flash_iap.as_ref(),
                 smp_boot.as_ref(),
                 &mut devices,
                 &mut handles,
@@ -630,11 +645,13 @@ fn infer_initial_sp(config: &SocConfig) -> Result<Option<u64>, String> {
     Ok(Some((start + size - 0x100) & !0xF))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_peripheral(
     p: &SocPeripheralConfig,
     default_adc_variant: AdcVariant,
     default_esp32_pins: usize,
     default_exti: Option<&ExtiHandle>,
+    flash_iap: Option<&(u64, usize, Arc<AtomicBool>)>,
     smp_boot: Option<&Arc<Mutex<Esp32SmpBootState>>>,
     devices: &mut BoardDevices,
     handles: &mut BoardHandles,
@@ -663,7 +680,18 @@ fn build_peripheral(
             &p.name,
             param_u64(p, "csr_offset", 0x04),
         ))),
-        "stm32.flash" => Ok(Box::new(Stm32Flash::new(&p.name))),
+        "stm32.flash" => {
+            let mut flash = Stm32Flash::new(&p.name);
+            if let Some((base, size, gate)) = flash_iap {
+                flash = flash.with_flash_gate(*base, *size, gate.clone());
+            }
+            Ok(Box::new(flash))
+        }
+        "stm32.rtc" => Ok(Box::new(Stm32Rtc::new(&p.name))),
+        "stm32.dbgmcu" => Ok(Box::new(Stm32Dbgmcu::new(
+            &p.name,
+            param_u64(p, "idcode", 0x1001_6413) as u32,
+        ))),
         "stm32.gpio.v1" => {
             let port = p
                 .params

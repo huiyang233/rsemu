@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bus::AccessWidth;
 use crate::intc::InterruptController;
@@ -24,6 +26,9 @@ pub struct MemorySegment {
     pub writable: bool,
     /// Whether CPU instruction fetches are permitted.
     pub executable: bool,
+    /// Optional hardware write-enable gate allowing IAP programming (NOR AND semantics)
+    /// into an otherwise read-only segment (e.g. on-chip Flash while `CR.PG=1`).
+    pub program_gate: Option<Arc<AtomicBool>>,
     /// Byte storage backing this segment.
     pub data: Vec<u8>,
 }
@@ -42,6 +47,7 @@ impl MemorySegment {
             base,
             writable,
             executable,
+            program_gate: None,
             data: vec![0u8; size],
         }
     }
@@ -382,6 +388,7 @@ pub struct AddressSpace {
     pending_core_ops: Vec<CoreControlOp>,
     dma_controllers: Vec<PeriphId>,
     pending_drq: Vec<PeriphId>,
+    pending_mem_fills: Vec<(u64, usize, u8)>,
 }
 
 impl Default for AddressSpace {
@@ -404,6 +411,28 @@ impl AddressSpace {
             pending_core_ops: Vec::new(),
             dma_controllers: Vec::new(),
             pending_drq: Vec::new(),
+            pending_mem_fills: Vec::new(),
+        }
+    }
+
+    fn drain_mem_fills(&mut self, env: &mut DispatchEnv<'_>) {
+        if self.pending_mem_fills.is_empty() {
+            return;
+        }
+        let fills = std::mem::take(&mut self.pending_mem_fills);
+        for (addr, len, byte) in fills {
+            let end = addr.saturating_add(len as u64);
+            if let Some(seg) = self
+                .segments
+                .iter_mut()
+                .find(|s| addr >= s.base() && end <= s.end())
+            {
+                let off = (addr - seg.base()) as usize;
+                seg.data[off..off + len].fill(byte);
+                if let Some(override_mem) = env.dma_override.as_deref_mut() {
+                    let _ = override_mem.write_flash_bytes(addr, &seg.data[off..off + len]);
+                }
+            }
         }
     }
 
@@ -673,7 +702,10 @@ impl AddressSpace {
         env: &mut DispatchEnv<'_>,
     ) -> Result<(), String> {
         let resolved = self.resolve_alias(addr);
-        if self.write_ram_rom(resolved, width, value)? {
+        if let Some((programmed, gated)) = self.write_ram_rom_or_gated(resolved, width, value)? {
+            if gated && let Some(override_mem) = env.dma_override.as_deref_mut() {
+                let _ = override_mem.write_flash_bytes(resolved, &programmed[..width.byte_len()]);
+            }
             return Ok(());
         }
 
@@ -736,11 +768,13 @@ impl AddressSpace {
                 )
                 .with_mmio_bus(&mut mmio_router)
                 .with_core_ops(&mut self.pending_core_ops)
-                .with_pending_drq(&mut self.pending_drq);
+                .with_pending_drq(&mut self.pending_drq)
+                .with_pending_mem_fills(&mut self.pending_mem_fills);
                 periph.write(offset, width, value & width.mask(), &mut ctx);
             }
             self.peripherals[idx].periph = Some(periph);
             self.pending_drq.extend(nested_drq);
+            self.drain_mem_fills(env);
             self.drain_dma_notifications(env);
             if let Some(trace) = &mut self.mmio_trace {
                 trace.record_write(resolved, value & width.mask());
@@ -1009,29 +1043,46 @@ impl AddressSpace {
         Some(val)
     }
 
-    fn write_ram_rom(&mut self, addr: u64, width: AccessWidth, value: u32) -> Result<bool, String> {
+    fn write_ram_rom_or_gated(
+        &mut self,
+        addr: u64,
+        width: AccessWidth,
+        value: u32,
+    ) -> Result<Option<([u8; 4], bool)>, String> {
         let len = width.byte_len();
         let Some(end) = addr.checked_add(len as u64) else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(seg) = self
             .segments
             .iter_mut()
             .find(|s| addr >= s.base() && end <= s.end())
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        if !seg.writable {
+        let gated = !seg.writable
+            && seg
+                .program_gate
+                .as_ref()
+                .is_some_and(|g| g.load(Ordering::Relaxed));
+        if !seg.writable && !gated {
             return Err(format!(
                 "write to read-only segment '{}' at 0x{addr:08x}",
                 seg.name
             ));
         }
         let off = (addr - seg.base()) as usize;
-        for i in 0..len {
-            seg.data[off + i] = ((value >> (i * 8)) & 0xFF) as u8;
+        let mut out = [0u8; 4];
+        for (i, slot) in out.iter_mut().enumerate().take(len) {
+            let b = ((value >> (i * 8)) & 0xFF) as u8;
+            if gated {
+                seg.data[off + i] &= b;
+            } else {
+                seg.data[off + i] = b;
+            }
+            *slot = seg.data[off + i];
         }
-        Ok(true)
+        Ok(Some((out, gated)))
     }
 }
 

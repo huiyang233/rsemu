@@ -307,6 +307,21 @@
       "ip": "stm32.flash",
       "base": "0x40022000",
       "size": "0x400"
+    },
+    {
+      "name": "RTC",
+      "ip": "stm32.rtc",
+      "base": "0x40002800",
+      "size": "0x400"
+    },
+    {
+      "name": "DBGMCU",
+      "ip": "stm32.dbgmcu",
+      "base": "0xE0042000",
+      "size": "0x1000",
+      "params": {
+        "idcode": "0x10006418"
+      }
     }
   ],
   "svd_file": "stm32f1/stm32f107.svd"

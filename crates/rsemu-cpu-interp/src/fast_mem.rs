@@ -559,4 +559,37 @@ impl DmaMemory for FastMem {
             .map_err(|_| format!("interp DMA write address out of 32-bit range: 0x{addr:x}"))?;
         self.write_mem(addr32, data)
     }
+
+    fn write_flash_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        let mut cur = u32::try_from(addr)
+            .map_err(|_| format!("interp Flash write address out of 32-bit range: 0x{addr:x}"))?;
+        let mut pos = 0usize;
+        let mut touched_code = false;
+        while pos < data.len() {
+            let entry = self
+                .lookup(cur)
+                .ok_or_else(|| format!("interp Flash write unmapped @0x{cur:08x}"))?;
+            let in_page = (cur & PAGE_MASK) as usize;
+            let chunk = (data.len() - pos).min(PAGE_SIZE as usize - in_page);
+            let off = entry.seg_off as usize + in_page;
+            let seg = self
+                .segments
+                .get_mut(usize::from(entry.seg_idx))
+                .ok_or_else(|| format!("interp Flash write bad segment @0x{cur:08x}"))?;
+            let slice = seg
+                .data
+                .get_mut(off..off + chunk)
+                .ok_or_else(|| format!("interp Flash write out of bounds @0x{cur:08x}"))?;
+            slice.copy_from_slice(&data[pos..pos + chunk]);
+            if entry.is_executable() {
+                touched_code = true;
+            }
+            cur = cur.wrapping_add(chunk as u32);
+            pos += chunk;
+        }
+        if touched_code {
+            self.code_write_epoch = self.code_write_epoch.wrapping_add(1);
+        }
+        Ok(())
+    }
 }

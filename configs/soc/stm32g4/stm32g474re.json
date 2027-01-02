@@ -239,7 +239,8 @@
       "ip": "stm32.tim",
       "base": "0x40014000",
       "size": "0x400",
-      "clock_domain": "pclk2"
+      "clock_domain": "pclk2",
+      "irq": 24
     },
     {
       "name": "TIM16",
@@ -254,7 +255,8 @@
       "ip": "stm32.tim",
       "base": "0x40014800",
       "size": "0x400",
-      "clock_domain": "pclk2"
+      "clock_domain": "pclk2",
+      "irq": 26
     },
     {
       "name": "TIM20",
@@ -415,6 +417,21 @@
       "size": "0x100",
       "clock_domain": "pclk1",
       "irq": 62
+    },
+    {
+      "name": "RTC",
+      "ip": "stm32.rtc",
+      "base": "0x40002800",
+      "size": "0x400"
+    },
+    {
+      "name": "DBGMCU",
+      "ip": "stm32.dbgmcu",
+      "base": "0xE0042000",
+      "size": "0x1000",
+      "params": {
+        "idcode": "0x10006469"
+      }
     }
   ],
   "svd_file": "stm32g4/stm32g474.svd"

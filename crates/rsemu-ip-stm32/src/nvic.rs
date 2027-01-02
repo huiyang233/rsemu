@@ -496,13 +496,15 @@ impl MmioPeripheral for NvicMmio {
     }
 }
 
-/// `DWT` (Data Watchpoint and Trace) MMIO view (`0xE000_1000`, size `0x100`).
+/// `DWT` (Data Watchpoint and Trace) MMIO view (`0xE000_1000`, size `0x1000`).
 ///
-/// Reference: ARMv7-M DDI0403E Section C1.8. Returns exact CPU cycle count at `CYCCNT` (`0x04`).
+/// Reference: ARMv7-M DDI0403E Section C1.8 and CoreSight lock registers (`LAR`/`LSR`).
+/// Returns exact CPU cycle count at `CYCCNT` (`0x04`).
 pub struct DwtMmio {
     ctrl: u32,
     cyccnt_offset: u32,
     anchor_ps: SimTimePs,
+    locked: bool,
 }
 
 impl Default for DwtMmio {
@@ -518,6 +520,7 @@ impl DwtMmio {
             ctrl: 0,
             cyccnt_offset: 0,
             anchor_ps: 0,
+            locked: false,
         }
     }
 
@@ -542,6 +545,13 @@ impl MmioPeripheral for DwtMmio {
         let word = match reg {
             0x00 => self.ctrl,
             0x04 => self.current_cyccnt(ctx),
+            // CoreSight Lock Status Register (LSR): bit 0 = lock present, bit 1 = locked.
+            0xFB4 => 0x1 | (u32::from(self.locked) << 1),
+            // CoreSight CIDR0..3 default identifiers for DWT.
+            0xFF0 => 0x0D,
+            0xFF4 => 0xE0,
+            0xFF8 => 0x05,
+            0xFFC => 0xB1,
             _ => 0,
         };
         extract_read(word, offset, width)
@@ -560,6 +570,11 @@ impl MmioPeripheral for DwtMmio {
                 self.cyccnt_offset = merge_write(self.cyccnt_offset, offset, width, value);
                 self.anchor_ps = ctx.now_ps();
             }
+            // CoreSight Lock Access Register (LAR): writing 0xC5AC_CE55 unlocks DWT.
+            0xFB0 => {
+                let key = merge_write(0, offset, width, value);
+                self.locked = key != 0xC5AC_CE55;
+            }
             _ => {}
         }
     }
@@ -568,6 +583,51 @@ impl MmioPeripheral for DwtMmio {
         self.ctrl = 0;
         self.cyccnt_offset = 0;
         self.anchor_ps = 0;
+        self.locked = false;
+    }
+}
+
+/// `NVIC->STIR` (Software Triggered Interrupt Register) MMIO view (`0xE000_EF00`, size `0x4`).
+///
+/// Reference: ARMv7-M Architecture Reference Manual (DDI0403E) §B3.4.13.
+/// Writing `intid` (`bits[8:0]`) pends external interrupt `intid` in `NVIC->ISPR`.
+pub struct StirMmio {
+    state: Arc<Mutex<ArmNvicState>>,
+}
+
+impl StirMmio {
+    /// Creates an STIR MMIO view backed by `state`.
+    pub fn new(state: Arc<Mutex<ArmNvicState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl MmioPeripheral for StirMmio {
+    fn name(&self) -> &str {
+        "NVIC_STIR"
+    }
+
+    fn read(&mut self, _offset: u64, _width: AccessWidth, _ctx: &mut SimContext<'_>) -> u32 {
+        0 // WO register
+    }
+
+    fn write(&mut self, offset: u64, width: AccessWidth, value: u32, ctx: &mut SimContext<'_>) {
+        if (offset & !3) != 0 {
+            return;
+        }
+        let intid = (merge_write(0, offset, width, value) & 0x1FF) as usize;
+        if intid >= MAX_IRQS {
+            return;
+        }
+        let Ok(mut s) = self.state.lock() else {
+            return;
+        };
+        let word = intid / 32;
+        let bit = 1u32 << (intid % 32);
+        s.ispr[word] |= bit;
+        if (s.iser[word] & bit) != 0 {
+            ctx.request_cpu_stop();
+        }
     }
 }
 
