@@ -1,0 +1,64 @@
+{
+  "name": "betaflight-f405-fc",
+  "soc": "stm32f405rg",
+  "firmware": "firmware-tests/prebuilt/oss/stm32f405rg/betaflight_4.5.0_stm32f405.bin",
+  "peripherals": [
+    {
+      "id": 1,
+      "kind": "led",
+      "name": "STATUS_LED",
+      "pin": "PA1",
+      "active_high": false,
+      "pull_up": false,
+      "baud": 0,
+      "xor_mask": 0,
+      "color": "green",
+      "width": 0,
+      "height": 0,
+      "size_kb": 0,
+      "freq_mhz": 0,
+      "net_id": 0
+    },
+    {
+      "id": 2,
+      "kind": "spi_flash",
+      "name": "BLACKBOX",
+      "bus": "SPI2",
+      "pin": "PB12",
+      "secondary_pin": "PA5",
+      "active_high": false,
+      "pull_up": false,
+      "baud": 0,
+      "xor_mask": 0,
+      "color": "",
+      "width": 0,
+      "height": 0,
+      "size_kb": 16384,
+      "freq_mhz": 0,
+      "net_id": 0
+    },
+    {
+      "id": 3,
+      "kind": "uart_console",
+      "name": "USART1",
+      "bus": "USART1",
+      "pin": "PA9",
+      "secondary_pin": "PA10",
+      "active_high": true,
+      "pull_up": false,
+      "baud": 115200,
+      "xor_mask": 0,
+      "color": "",
+      "width": 0,
+      "height": 0,
+      "size_kb": 0,
+      "freq_mhz": 0,
+      "net_id": 0
+    }
+  ],
+  "probes": [
+    "PA1",
+    "PB12",
+    "PA9"
+  ]
+}

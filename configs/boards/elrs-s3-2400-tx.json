@@ -1,0 +1,66 @@
+{
+  "name": "elrs-s3-2400-tx",
+  "soc": "esp32s3",
+  "firmware": "firmware-tests/prebuilt/oss/esp32s3/expresslrs_4.1.0_s3_2400_tx.elf",
+  "peripherals": [
+    {
+      "id": 1,
+      "kind": "sx1280",
+      "name": "ELRS_TX_RF",
+      "bus": "SPI2",
+      "pin": "GPIO10",
+      "secondary_pin": "GPIO4",
+      "tertiary_pin": "GPIO5",
+      "active_high": false,
+      "pull_up": false,
+      "baud": 0,
+      "xor_mask": 0,
+      "color": "",
+      "width": 0,
+      "height": 0,
+      "size_kb": 0,
+      "freq_mhz": 2440,
+      "net_id": 0
+    },
+    {
+      "id": 2,
+      "kind": "led",
+      "name": "TX_LED",
+      "pin": "GPIO8",
+      "active_high": true,
+      "pull_up": false,
+      "baud": 0,
+      "xor_mask": 0,
+      "color": "green",
+      "width": 0,
+      "height": 0,
+      "size_kb": 0,
+      "freq_mhz": 0,
+      "net_id": 0
+    },
+    {
+      "id": 3,
+      "kind": "uart_console",
+      "name": "UART0",
+      "bus": "UART0",
+      "pin": "GPIO21",
+      "secondary_pin": "GPIO20",
+      "active_high": true,
+      "pull_up": false,
+      "baud": 115200,
+      "xor_mask": 0,
+      "color": "",
+      "width": 0,
+      "height": 0,
+      "size_kb": 0,
+      "freq_mhz": 0,
+      "net_id": 0
+    }
+  ],
+  "probes": [
+    "GPIO10",
+    "GPIO4",
+    "GPIO8",
+    "GPIO21"
+  ]
+}

@@ -1,0 +1,74 @@
+{
+  "name": "drone-edgetx-elrs-betaflight",
+  "sync_quantum_us": 200,
+  "max_sim_ms": 100,
+  "nodes": [
+    {
+      "id": "edgetx",
+      "board": "configs/boards/edgetx-boxer.json",
+      "soc": "stm32f407vg",
+      "elf": "firmware-tests/prebuilt/oss/stm32f407vg/edgetx_2.12.6_boxer.bin",
+      "load_addr": "0x08000000"
+    },
+    {
+      "id": "elrs_tx",
+      "board": "configs/boards/elrs-s3-2400-tx.json",
+      "soc": "esp32s3",
+      "elf": "firmware-tests/prebuilt/oss/esp32s3/expresslrs_4.1.0_s3_2400_tx.elf"
+    },
+    {
+      "id": "elrs_rx",
+      "board": "configs/boards/elrs-c3-2400-rx.json",
+      "soc": "esp32c3",
+      "elf": "firmware-tests/prebuilt/oss/esp32c3/expresslrs_4.1.0_c3_2400_rx.elf"
+    },
+    {
+      "id": "fc",
+      "board": "configs/boards/betaflight-f405-fc.json",
+      "soc": "stm32f405rg",
+      "elf": "firmware-tests/prebuilt/oss/stm32f405rg/betaflight_4.5.0_stm32f405.bin",
+      "load_addr": "0x08000000"
+    }
+  ],
+  "links": [
+    {
+      "type": "uart",
+      "a": { "node": "edgetx", "uart": "USART2" },
+      "b": { "node": "elrs_tx", "uart": "UART1" },
+      "baud": 400000,
+      "loss_rate": 0.0
+    },
+    {
+      "type": "rf",
+      "loss_rate": 0.0,
+      "enable_collision": true,
+      "rx_sensitivity_dbm": -105,
+      "enable_capture": true,
+      "endpoints": [
+        {
+          "node": "elrs_tx",
+          "kind": "sx1280",
+          "spi": "SPI2",
+          "csn": { "port": "GPIO", "pin": 10 },
+          "irq": { "port": "GPIO", "pin": 4 },
+          "position_m": [0.0, 0.0, 1.5]
+        },
+        {
+          "node": "elrs_rx",
+          "kind": "sx1280",
+          "spi": "SPI2",
+          "csn": { "port": "GPIO", "pin": 10 },
+          "irq": { "port": "GPIO", "pin": 4 },
+          "position_m": [50.0, 0.0, 20.0]
+        }
+      ]
+    },
+    {
+      "type": "uart",
+      "a": { "node": "elrs_rx", "uart": "UART1" },
+      "b": { "node": "fc", "uart": "USART2" },
+      "baud": 420000,
+      "loss_rate": 0.0
+    }
+  ]
+}
