@@ -297,6 +297,7 @@ impl MmioPeripheral for Esp32C3Gpio {
             r if r == off.status => {
                 let lo = merge_write(self.status as u32, offset, width, value);
                 self.status = ((self.status & !0xFFFF_FFFF) | u64::from(lo)) & self.pin_mask;
+                self.update_status_irq(ctx);
             }
             r if r == off.status_w1ts => {
                 self.status = (self.status | u64::from(w)) & self.pin_mask;
@@ -313,6 +314,7 @@ impl MmioPeripheral for Esp32C3Gpio {
             r if r == off.status1 => {
                 let hi = merge_write((self.status >> 32) as u32, offset, width, value);
                 self.status = ((self.status & 0xFFFF_FFFF) | (u64::from(hi) << 32)) & self.pin_mask;
+                self.update_status_irq(ctx);
             }
             r if r == off.status1_w1ts => {
                 self.status = (self.status | (u64::from(w) << 32)) & self.pin_mask;

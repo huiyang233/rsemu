@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use rsemu_core::{
     AddressSpace, AliasRegion, AnalogSource, BitBandRegion, ClockTree, CoreSpec, CpuBackend,
-    GpioListener, I2cSlave, InterruptController, MemorySegment, MmioPeripheral, SimMachine,
-    SpiSlave, UartDevice, WifiMedium,
+    FirmwareImage, GpioListener, I2cSlave, InterruptController, MemorySegment, MmioPeripheral,
+    SimMachine, SpiSlave, UartDevice, WifiMedium,
 };
 use rsemu_cpu_interp::{
     ArmMProfile as InterpArmMProfile, InterpArmM, InterpRiscv32, InterpXtensa,
@@ -24,9 +24,9 @@ use rsemu_ip_esp32::{
     Esp32ClicMmio, Esp32ClicState, Esp32Extmem, Esp32GpioInputHandle, Esp32GpioLayout,
     Esp32I2cAnaMst, Esp32IntMtxMmio, Esp32IntPri, Esp32LpTimer, Esp32LpWdt, Esp32Mspi,
     Esp32P4HpSysClkrst, Esp32Pcr, Esp32PcrLayout, Esp32PhyStub, Esp32PlicController,
-    Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, Esp32Rng, Esp32SmpBootState, Esp32WifiMac,
-    Esp32XtensaIntController, Esp32XtensaIntMatrixMmio, Esp32XtensaIntMatrixState, ExtmemVariant,
-    encode_rom_stub, encode_xtensa_j, encode_xtensa_rom_stub,
+    Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, Esp32Rng, Esp32Sens, Esp32SmpBootState,
+    Esp32WifiMac, Esp32XtensaIntController, Esp32XtensaIntMatrixMmio, Esp32XtensaIntMatrixState,
+    ExtmemVariant, encode_rom_stub, encode_xtensa_j, encode_xtensa_rom_stub, rom_xtensa_md5,
 };
 use rsemu_ip_stm32::{
     AdcInputHandle, AdcVariant, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle, FpuMmio,
@@ -88,6 +88,64 @@ impl SocBuilder {
             if space.read_mem_bytes(addr, &mut cur).is_err() || cur == [0, 0, 0, 0] {
                 space.load_bytes(addr, &val.to_le_bytes())?;
             }
+        }
+        Ok(())
+    }
+
+    /// Synthesizes a 24-byte `esp_image_header_t` (+ 8-byte first segment header) at
+    /// `seg.load_address - 0x20` for any ESP32 DROM/IROM segment aligned to `0x10000 + 0x20`
+    /// when those 32 bytes are currently all zero.
+    pub fn apply_esp32_image_header(
+        config: &SocConfig,
+        image: &FirmwareImage,
+        space: &mut AddressSpace,
+    ) -> Result<(), String> {
+        if config.arch == SocArchConfig::ArmM {
+            return Ok(());
+        }
+        let chip_id: u16 = match config.id.as_str() {
+            "esp32c3" => 0x0005,
+            "esp32s3" => 0x0009,
+            "esp32c6" => 0x000D,
+            "esp32h2" => 0x0010,
+            _ => return Ok(()),
+        };
+        let entry = image.entry_point().unwrap_or(0) as u32;
+        let seg_count = image.segments().len().clamp(1, 16) as u8;
+        for seg in image.segments() {
+            if (seg.load_address & 0xFFFF) != 0x0020 {
+                continue;
+            }
+            let in_flash = config.memory_regions.iter().any(|r| {
+                !r.writable
+                    && matches!(r.name.as_str(), "DROM" | "IROM" | "ROM")
+                    && parse_u64_addr(&r.start)
+                        .ok()
+                        .zip(parse_u64_addr(&r.size).ok())
+                        .is_some_and(|(s, sz)| {
+                            seg.load_address >= s + 0x20 && seg.load_address < s + sz
+                        })
+            });
+            if !in_flash {
+                continue;
+            }
+            let hdr_addr = seg.load_address - 0x20;
+            let mut cur = [0u8; 32];
+            if space.read_mem_bytes(hdr_addr, &mut cur).is_ok() && cur != [0u8; 32] {
+                continue;
+            }
+            let mut hdr = [0u8; 32];
+            hdr[0] = 0xE9; // ESP_IMAGE_HEADER_MAGIC
+            hdr[1] = seg_count;
+            hdr[2] = 0x02; // DIO
+            hdr[3] = 0x20; // 40MHz / 4MB
+            hdr[4..8].copy_from_slice(&entry.to_le_bytes());
+            hdr[8] = 0xEE; // wp_pin disabled
+            hdr[12..14].copy_from_slice(&chip_id.to_le_bytes());
+            hdr[18..20].copy_from_slice(&0x00C7u16.to_le_bytes()); // max_chip_rev_full = v1.99
+            hdr[24..28].copy_from_slice(&(seg.load_address as u32).to_le_bytes());
+            hdr[28..32].copy_from_slice(&(seg.bytes.len() as u32).to_le_bytes());
+            space.load_bytes(hdr_addr, &hdr)?;
         }
         Ok(())
     }
@@ -408,9 +466,28 @@ impl SocBuilder {
                         None
                     }
                 });
+            let mut md5_blob_loaded = false;
             for stub in &config.rom_stubs {
                 let addr = parse_u64_addr(&stub.addr)?;
                 if config.arch == SocArchConfig::Xtensa {
+                    if let Some(target) = match stub.kind.as_str() {
+                        "md5_init" => Some(rom_xtensa_md5::XTENSA_MD5_INIT_ADDR),
+                        "md5_update" => Some(rom_xtensa_md5::XTENSA_MD5_UPDATE_ADDR),
+                        "md5_final" => Some(rom_xtensa_md5::XTENSA_MD5_FINAL_ADDR),
+                        _ => None,
+                    } {
+                        if !md5_blob_loaded {
+                            space.load_bytes(
+                                rom_xtensa_md5::XTENSA_MD5_BASE,
+                                &rom_xtensa_md5::XTENSA_MD5_BLOB,
+                            )?;
+                            md5_blob_loaded = true;
+                        }
+                        let off = (target as i64 - addr as i64) as i32;
+                        let jmp = encode_xtensa_j(off)?;
+                        space.load_bytes(addr, &jmp)?;
+                        continue;
+                    }
                     let code = encode_xtensa_rom_stub(&stub.kind)?;
                     if code.len() > 12
                         && let Some(pool) = xtensa_pool_addr.as_mut()
@@ -938,6 +1015,7 @@ fn build_peripheral(
             }
             Ok(Box::new(mspi))
         }
+        "esp32.sens" => Ok(Box::new(Esp32Sens::new(&p.name))),
         "esp32.intpri" => {
             let mut irqs = [22u32, 23, 24, 25];
             for (dst, &src) in irqs.iter_mut().zip(p.irqs.iter()) {

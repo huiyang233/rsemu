@@ -15,6 +15,8 @@ pub mod plic;
 pub mod rng;
 pub mod rom;
 pub mod rom_xtensa;
+pub mod rom_xtensa_md5;
+pub mod sens;
 pub mod spi;
 pub mod syscon;
 pub mod systimer;
@@ -43,6 +45,7 @@ pub use plic::{
 pub use rng::Esp32Rng;
 pub use rom::encode_rom_stub;
 pub use rom_xtensa::{encode_xtensa_j, encode_xtensa_rom_stub};
+pub use sens::Esp32Sens;
 pub use spi::Esp32C3Spi;
 pub use syscon::{Esp32C3RtcCntl, Esp32C3System, Esp32SmpBootState};
 pub use systimer::Esp32C3Systimer;

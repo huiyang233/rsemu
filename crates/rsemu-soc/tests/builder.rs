@@ -6,18 +6,21 @@ use rsemu_soc::schema::parse_u64_addr;
 use rsemu_soc::{BoardDevices, CpuEngine, SocBuilder, SocConfig};
 
 fn load_soc(filename: &str) -> SocConfig {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/soc");
+    for sub in ["", "esp32", "stm32f1", "stm32f4", "stm32g4"] {
+        let cand = if sub.is_empty() {
+            base.join(filename)
+        } else {
+            base.join(sub).join(filename)
+        };
+        if cand.exists() {
+            return SocBuilder::load_config(&cand).unwrap();
+        }
+    }
+    let fallback = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("configs/soc")
         .join(filename);
-    // Tests live in crates/rsemu-soc/tests/, so repo root is ../../
-    let path = if path.exists() {
-        path
-    } else {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../configs/soc")
-            .join(filename)
-    };
-    SocBuilder::load_config(&path).unwrap()
+    SocBuilder::load_config(&fallback).unwrap()
 }
 
 #[test]
@@ -132,6 +135,21 @@ fn validates_entire_generated_soc_catalog() {
         // Verify every manifest assembles cleanly with zero IP/memory/ROM-stub errors.
         let _ = SocBuilder::build(&cfg, None, BoardDevices::default())
             .unwrap_or_else(|e| panic!("failed to build {}: {e}", path.display()));
+        if path.to_string_lossy().contains("esp32") {
+            let mut seen = std::collections::HashSet::new();
+            for stub in &cfg.rom_stubs {
+                let addr = parse_u64_addr(&stub.addr).unwrap_or_else(|e| {
+                    panic!("{}: bad stub addr {}: {e}", path.display(), stub.addr)
+                });
+                assert!(
+                    seen.insert(addr),
+                    "{} has duplicate rom_stubs entry at {:#x} (kind='{}')",
+                    path.display(),
+                    addr,
+                    stub.kind
+                );
+            }
+        }
         if path.to_string_lossy().contains("stm32") {
             for p in &cfg.peripherals {
                 if matches!(

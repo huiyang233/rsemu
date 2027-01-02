@@ -385,12 +385,23 @@ impl ExecEngine {
         if self.csrs.mtvec == 0 {
             return false;
         }
-        let base = if (self.csrs.mtvec & 0x3) == 0x3 {
+        let is_clic = (self.csrs.mtvec & 0x3) == 0x3;
+        let base = if is_clic {
             self.csrs.mtvec & !0x3F
         } else {
             self.csrs.mtvec & !0x3
         };
-        self.enter_trap(cause, epc, tval, base);
+        let encoded_cause = if is_clic {
+            // RISC-V CLIC spec: save prev_mil (bits 23:16), prev_mpie (bit 27), mpp (bits 29:28)
+            // in mcause so mret restores mintstatus.mil accurately after synchronous traps.
+            let prev_mil = (self.csrs.mintstatus >> 24) & 0xFF;
+            let prev_mpie = u32::from((self.csrs.mstatus & MSTATUS_MPIE) != 0);
+            let mpp = (self.csrs.mstatus & MSTATUS_MPP_MASK) >> 11;
+            (cause & 0x0FFF) | (prev_mil << 16) | (prev_mpie << 27) | (mpp << 28)
+        } else {
+            cause
+        };
+        self.enter_trap(encoded_cause, epc, tval, base);
         true
     }
 

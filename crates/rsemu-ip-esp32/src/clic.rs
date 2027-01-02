@@ -127,8 +127,15 @@ impl InterruptController for Esp32ClicController {
         if let Ok(mut s) = self.state.lock() {
             s.src_pending[idx] = false;
             let line = s.src_to_line[idx] as usize;
-            if line < NUM_CLIC_LINES && !s.effective_pending(line) {
-                s.int_ip[line] = 0;
+            if line < NUM_CLIC_LINES {
+                let any_src_pending = s
+                    .src_pending
+                    .iter()
+                    .enumerate()
+                    .any(|(src, &pend)| pend && s.src_to_line[src] as usize == line);
+                if !any_src_pending {
+                    s.int_ip[line] = 0;
+                }
             }
         }
     }

@@ -81,7 +81,7 @@ pub fn filter_catalog<'a>(catalog: &'a [SocEntry], query: &str) -> Vec<&'a SocEn
 pub fn resolve_soc_path(repo_root: &Path, soc: &str) -> Result<PathBuf, String> {
     let root = repo_root.join("configs/soc");
     let filename = format!("{soc}.json");
-    for sub in ["", "stm32f1", "stm32f4", "stm32g4", "esp32"] {
+    for sub in ["esp32", "stm32f1", "stm32f4", "stm32g4", ""] {
         let candidate = if sub.is_empty() {
             root.join(&filename)
         } else {

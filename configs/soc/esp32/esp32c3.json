@@ -385,6 +385,22 @@
     {
       "addr": "0x400005d0",
       "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000077c",
+      "kind": "ashldi3"
+    },
+    {
+      "addr": "0x40000780",
+      "kind": "ashrdi3"
+    },
+    {
+      "addr": "0x40000784",
+      "kind": "bswapdi2"
+    },
+    {
+      "addr": "0x40000830",
+      "kind": "lshrdi3"
     }
   ],
   "peripherals": [
@@ -566,26 +582,6 @@
     {
       "addr": "0x3fcdffd8",
       "value": "0x00000000"
-    },
-    {
-      "addr": "0x3c020000",
-      "value": "0x200202e9"
-    },
-    {
-      "addr": "0x3c020004",
-      "value": "0x40380000"
-    },
-    {
-      "addr": "0x3c020008",
-      "value": "0x000000ee"
-    },
-    {
-      "addr": "0x3c02000c",
-      "value": "0x00000005"
-    },
-    {
-      "addr": "0x3c020010",
-      "value": "0x00c70000"
     },
     {
       "addr": "0x3ff1fffc",

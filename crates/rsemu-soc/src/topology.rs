@@ -302,11 +302,11 @@ impl TopologyBuilder {
         }
         let stem = soc.strip_suffix(".json").unwrap_or(soc);
         let candidates = [
-            PathBuf::from(format!("configs/soc/{stem}.json")),
+            PathBuf::from(format!("configs/soc/esp32/{stem}.json")),
             PathBuf::from(format!("configs/soc/stm32f1/{stem}.json")),
             PathBuf::from(format!("configs/soc/stm32f4/{stem}.json")),
             PathBuf::from(format!("configs/soc/stm32g4/{stem}.json")),
-            PathBuf::from(format!("configs/soc/esp32/{stem}.json")),
+            PathBuf::from(format!("configs/soc/{stem}.json")),
         ];
         for cand in candidates {
             if cand.exists() {
@@ -738,6 +738,7 @@ impl TopologyBuilder {
                     .load_bytes(seg.load_address, &seg.bytes)?;
             }
             SocBuilder::apply_initial_words(&soc_cfg, machine.address_space_mut())?;
+            SocBuilder::apply_esp32_image_header(&soc_cfg, &image, machine.address_space_mut())?;
             if (soc_cfg.arch == SocArchConfig::Riscv32 || soc_cfg.arch == SocArchConfig::Xtensa)
                 && spec.load_addr.is_none()
                 && let Some(ep) = image.entry_point()

@@ -708,6 +708,7 @@ fn main() -> Result<(), String> {
             .load_bytes(seg.load_address, &seg.bytes)?;
     }
     SocBuilder::apply_initial_words(&config, machine.address_space_mut())?;
+    SocBuilder::apply_esp32_image_header(&config, &image, machine.address_space_mut())?;
     if (config.arch == SocArchConfig::Riscv32 || config.arch == SocArchConfig::Xtensa)
         && args.load_addr.is_none()
         && let Some(ep) = image.entry_point()

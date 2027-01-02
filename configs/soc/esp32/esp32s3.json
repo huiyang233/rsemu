@@ -321,10 +321,6 @@
       "kind": "ret_zero"
     },
     {
-      "addr": "0x40001a40",
-      "kind": "ret_zero"
-    },
-    {
       "addr": "0x40001a4c",
       "kind": "ret_zero"
     },
@@ -341,15 +337,7 @@
       "kind": "ret_zero"
     },
     {
-      "addr": "0x40001b54",
-      "kind": "ret_zero"
-    },
-    {
       "addr": "0x40001be4",
-      "kind": "ret_zero"
-    },
-    {
-      "addr": "0x40001c38",
       "kind": "ret_zero"
     },
     {
@@ -555,6 +543,70 @@
     {
       "addr": "0x400021d8",
       "kind": "bswapsi2"
+    },
+    {
+      "addr": "0x400021cc",
+      "kind": "bswapdi2"
+    },
+    {
+      "addr": "0x400021b4",
+      "kind": "ashldi3"
+    },
+    {
+      "addr": "0x400021c0",
+      "kind": "ashrdi3"
+    },
+    {
+      "addr": "0x400023d0",
+      "kind": "lshrdi3"
+    },
+    {
+      "addr": "0x4000225c",
+      "kind": "divdi3"
+    },
+    {
+      "addr": "0x40002280",
+      "kind": "divsi3"
+    },
+    {
+      "addr": "0x400023f4",
+      "kind": "moddi3"
+    },
+    {
+      "addr": "0x40002400",
+      "kind": "modsi3"
+    },
+    {
+      "addr": "0x4000255c",
+      "kind": "udivsi3"
+    },
+    {
+      "addr": "0x40002580",
+      "kind": "umodsi3"
+    },
+    {
+      "addr": "0x40001374",
+      "kind": "strcat"
+    },
+    {
+      "addr": "0x400014c4",
+      "kind": "itoa"
+    },
+    {
+      "addr": "0x40005b68",
+      "kind": "empty_str"
+    },
+    {
+      "addr": "0x40001c5c",
+      "kind": "md5_init"
+    },
+    {
+      "addr": "0x40001c68",
+      "kind": "md5_update"
+    },
+    {
+      "addr": "0x40001c74",
+      "kind": "md5_final"
     }
   ],
   "peripherals": [
@@ -706,6 +758,12 @@
       "ip": "esp32.mspi",
       "base": "0x60002000",
       "size": "0x1000"
+    },
+    {
+      "name": "SENS",
+      "ip": "esp32.sens",
+      "base": "0x60008800",
+      "size": "0x400"
     }
   ],
   "initial_words": [
@@ -740,26 +798,6 @@
     {
       "addr": "0x3fceffc8",
       "value": "0x00000000"
-    },
-    {
-      "addr": "0x3c020000",
-      "value": "0x200202e9"
-    },
-    {
-      "addr": "0x3c020004",
-      "value": "0x40375518"
-    },
-    {
-      "addr": "0x3c020008",
-      "value": "0x000000ee"
-    },
-    {
-      "addr": "0x3c02000c",
-      "value": "0x00000009"
-    },
-    {
-      "addr": "0x3c020010",
-      "value": "0x00c70000"
     },
     {
       "addr": "0x3ff1fffc",

@@ -113,17 +113,43 @@ impl Esp32C3System {
         self
     }
 
+    fn sysclk_conf_offset(&self) -> u64 {
+        if self.smp_boot.is_some() {
+            0x0060
+        } else {
+            0x0058
+        }
+    }
+
+    fn cpu_per_conf_offset(&self) -> u64 {
+        if self.smp_boot.is_some() {
+            0x0010
+        } else {
+            0x0008
+        }
+    }
+
     fn update_clocks(&self, ctx: &mut SimContext<'_>) {
-        let sysclk_conf = self.regs.get(&0x0058).copied().unwrap_or(0);
-        let cpu_per_conf = self.regs.get(&0x0008).copied().unwrap_or(0);
+        let sysclk_conf = self
+            .regs
+            .get(&self.sysclk_conf_offset())
+            .copied()
+            .unwrap_or(0);
+        let cpu_per_conf = self
+            .regs
+            .get(&self.cpu_per_conf_offset())
+            .copied()
+            .unwrap_or(0);
         let soc_clk_sel = (sysclk_conf >> 10) & 0x3;
         let cpu_hz = match soc_clk_sel {
             1 => {
-                // PLL clock: cpuperiod_sel=0 -> 80MHz, 1 -> 160MHz (C3/S3) or 120MHz (C2)
-                if (cpu_per_conf & 0x3) == 1 {
-                    self.pll_max_hz
-                } else {
-                    80_000_000
+                // PLL clock: cpuperiod_sel=0 -> 80MHz, 1 -> 160MHz (C3/S3) or 120MHz (C2),
+                // 2 -> 240MHz on ESP32-S3.
+                match cpu_per_conf & 0x3 {
+                    2 if self.smp_boot.is_some() => self.pll_max_hz,
+                    1 if self.smp_boot.is_some() => 160_000_000,
+                    1 => self.pll_max_hz,
+                    _ => 80_000_000,
                 }
             }
             2 => 17_500_000, // RC_FAST_CLK
@@ -173,8 +199,7 @@ impl MmioPeripheral for Esp32C3System {
                 }
                 s.evaluate(ctx);
             }
-        } else if reg == 0x0058 || (reg == 0x0008 && self.smp_boot.is_none()) {
-            // On ESP32-S3 (smp_boot present), offset 0x0008 is CPU_PERI_CLK_EN_REG, not CPU_PER_CONF.
+        } else if reg == self.sysclk_conf_offset() || reg == self.cpu_per_conf_offset() {
             self.update_clocks(ctx);
         } else {
             // ESP32-C3: CPU_INTR_FROM_CPU_0..3 at 0x0028..=0x0034;
@@ -200,13 +225,16 @@ impl MmioPeripheral for Esp32C3System {
 
     fn reset(&mut self) {
         self.regs.clear();
-        self.regs.insert(0x0058, 0); // XTAL 40MHz default
-        self.regs.insert(0x0010, 0xFFFF_FFFF); // peripheral clocks enabled stub
+        self.regs.insert(self.sysclk_conf_offset(), 0); // XTAL 40MHz default
         if let Some(smp) = &self.smp_boot {
+            // ESP32-S3: PERIP_CLK_EN0 is at 0x0018; do not clobber CPU_PER_CONF at 0x0010.
+            self.regs.insert(0x0018, 0xFFFF_FFFF);
             self.regs.insert(0x0000, 1 << 2); // RESETING=1
             if let Ok(mut s) = smp.lock() {
                 s.reset();
             }
+        } else {
+            self.regs.insert(0x0010, 0xFFFF_FFFF); // peripheral clocks enabled stub
         }
     }
 }
