@@ -31,7 +31,7 @@ pub use mmio::{
 pub use multi_sim::{DEFAULT_SYNC_QUANTUM_PS, MultiMachine, MultiStepReport, SimNode};
 pub use pacer::{PacingMode, RealTimePacer};
 pub use scheduler::{EventScheduler, EventToken, PeriphId, ScheduledEvent};
-pub use sim::{CoreSpec, QuantumReport, SimMachine};
+pub use sim::{CoreSpec, QuantumReport, RunStats, SimMachine};
 pub use target::{InterruptSpec, PeripheralSpec, RegisterSpec};
 pub use time::{
     ClockTree, SimTimePs, VirtualClock, cycles_to_ps, hz_to_period_ps, ms_to_ps, ns_to_ps,
