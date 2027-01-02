@@ -72,9 +72,7 @@
 
 ---
 
-## 5. 工程基建、性能基准与 UI（CI / WASM / `rsemu-ui`）
+## 5. UI 界面（`rsemu-ui`）
 
 - `[x]` `rsemu-ui` 单板仿真、环境配置（多 AP / NAT / 端口转发）与网络调试页
-- `[ ]` GitHub Actions 抗噪声性能基准与防退化门禁（`perf_bench` 确定性分配/事件统计 + `iai-callgrind` 指令数对比，详见本地规划 `docs/perf-benchmark-ci-plan.md`）
-- `[ ]` GitHub Actions 常规 CI（`fmt` / `clippy` / `cargo test` / `wasm32-unknown-unknown` / 零工具链固件回归）
 - `[ ]` `rsemu-ui` 多板卡拓扑加载、并行运行与联合控制台/抓包视图（后续阶段）

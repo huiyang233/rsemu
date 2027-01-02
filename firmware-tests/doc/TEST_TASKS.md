@@ -36,9 +36,6 @@
 | | 连续转换 + DMA（`_ext.elf` 阻塞：DMA 未等 EOC） | `[ ]` | `[ ]` | `[ ]` | `[ ]` |
 | **PWR / Flash** | Sleep/Stop 低功耗 + EXTI 唤醒（F407/F411 阻塞：WFI 误唤醒） | `[ ]` | `[ ]` | `[ ]` | `[ ]` |
 | | Flash 擦写状态机 | `[ ]` | `[ ]` | `[ ]` | `[ ]` |
-| **板级外设** | SSD1306 (I2C) | `[x]` | `[x]` | `[x]` | `[x]` |
-| | ST7789 (SPI) | `[x]` | `[x]` | `[ ]` | `[x]` |
-| | LED / 按键交互 | `[ ]` | `[ ]` | `[ ]` | `[ ]` |
 
 ---
 
@@ -67,17 +64,20 @@
 | | eFuse 校准字段 | `[ ]` | `[ ]` | `[ ]` | `[ ]` | `[ ]` |
 | **Wi-Fi / 网络** | STA / SoftAP / WPA2 / HTTP (`wifi_xtensa` 9/9 通过) | `[x]` | `[ ]` | `—` | `[ ]` | `[ ]` |
 | **ESP-IDF** | Flash Cache + FreeRTOS 启动（`#34`/`#45`） | `[x]` | `[x]` | `[x]` | `[x]` | `[ ]` |
-| **板级外设** | SSD1306 (I2C)（`s3` 在 `ext_periph`） | `[x]` | `[x]` | `[x]` | `[ ]` | `[ ]` |
-| | ST7789 (SPI)（`c3`/`c6`/`h2`/`s3` 已在 `ext_periph`） | `[ ]` | `[ ]` | `[ ]` | `[ ]` | `[ ]` |
 
 ---
 
-## 3. 通用引擎与兼容性清单
+## 3. 通用引擎、板级外设与 CI 门禁清单
+
+> 板级外设（SSD1306 / ST7789 / LED / 按键等）与具体 MCU 芯片解耦，各芯片只要片上 SPI/I2C/GPIO 通过即可通用支持，无需按每颗芯片重复列项，此处仅按外设维度做一次通用端到端验证。
 
 - `[x]` `interp` 纯 Rust 解释器后端（`hal-esp32p4` 与 `idf-esp32c3/c6/h2/s3` 已提升为 `active` 并通过）
 - ~~`unicorn` 双引擎一致性对拍~~（已弃用，计划移除，不再维护；默认以 `interp` 纯 Rust 解释器为唯一优先后端）
-- `[ ]` `wasm32-unknown-unknown` 编译验证（`cargo check --target wasm32-unknown-unknown -p rsemu-soc --no-default-features`）
-- `[ ]` GitHub Actions 抗噪声性能基准与防退化门禁（详见 [docs/perf-benchmark-ci-plan.md](../../docs/perf-benchmark-ci-plan.md)）
+- `[x]` 板级外设通用验证：`SSD1306` (I2C) 与 `ST7789` (SPI)（已在 STM32 / ESP32 代表芯片上通过）
+- `[ ]` 板级外设通用验证：LED / 按键交互（任选 1 颗代表芯片验证即可）
+- `[x]` `wasm32-unknown-unknown` 编译验证（`cargo check --target wasm32-unknown-unknown -p rsemu-soc --no-default-features`）
+- `[ ]` GitHub Actions 抗噪声性能基准与防退化门禁（详见 `docs/perf-benchmark-ci-plan.md`）
+- `[ ]` GitHub Actions 常规 CI（`fmt` / `clippy` / `cargo test` / `wasm32` / 零工具链固件回归）
 
 ---
 
