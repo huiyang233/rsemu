@@ -304,12 +304,7 @@ fn exec_vfp_core_xfer(
     ))
 }
 
-fn exec_vfp_dp(
-    st: &mut ExecState<'_, '_>,
-    hw1: u16,
-    hw2: u16,
-    is_dp: bool,
-) -> Result<(), String> {
+fn exec_vfp_dp(st: &mut ExecState<'_, '_>, hw1: u16, hw2: u16, is_dp: bool) -> Result<(), String> {
     let op1_hi = (hw1 >> 7) & 1;
     let d = (hw1 >> 6) & 1;
     let op1_lo = (hw1 >> 4) & 0x3;
@@ -332,19 +327,19 @@ fn exec_vfp_dp(
             let b = read_f64(st, m_idx)?;
             let acc = read_f64(st, d_idx)?;
             let res = match (op1, op3) {
-                (0, 0) => acc + a * b,        // VMLA
-                (0, 1) => acc - a * b,        // VMLS
-                (1, 0) => a * b - acc,        // VNMLS
-                (1, 1) => -(acc + a * b),     // VNMLA
-                (2, 0) => a * b,              // VMUL
-                (2, 1) => -(a * b),           // VNMUL
-                (3, 0) => a + b,              // VADD
-                (3, 1) => a - b,              // VSUB
-                (4, 0) => a / b,              // VDIV
-                (5, 0) => a.mul_add(b, -acc), // VFNMS
+                (0, 0) => acc + a * b,           // VMLA
+                (0, 1) => acc - a * b,           // VMLS
+                (1, 0) => a * b - acc,           // VNMLS
+                (1, 1) => -(acc + a * b),        // VNMLA
+                (2, 0) => a * b,                 // VMUL
+                (2, 1) => -(a * b),              // VNMUL
+                (3, 0) => a + b,                 // VADD
+                (3, 1) => a - b,                 // VSUB
+                (4, 0) => a / b,                 // VDIV
+                (5, 0) => a.mul_add(b, -acc),    // VFNMS
                 (5, 1) => (-a).mul_add(b, -acc), // VFNMA
-                (6, 0) => a.mul_add(b, acc),  // VFMA
-                (6, 1) => (-a).mul_add(b, acc), // VFMS
+                (6, 0) => a.mul_add(b, acc),     // VFMA
+                (6, 1) => (-a).mul_add(b, acc),  // VFMS
                 _ => {
                     return Err(format!("unsupported VFP f64 op: {hw1:04x} {hw2:04x}"));
                 }
@@ -496,11 +491,7 @@ fn exec_vfp_dp(
                 let v = if is_unsigned {
                     f64::from(if sx { raw } else { raw & 0xFFFF })
                 } else {
-                    f64::from(if sx {
-                        raw as i32
-                    } else {
-                        (raw as i16) as i32
-                    })
+                    f64::from(if sx { raw as i32 } else { (raw as i16) as i32 })
                 };
                 return write_f64(st, d_idx, v / scale);
             } else {
@@ -508,11 +499,7 @@ fn exec_vfp_dp(
                 let v = if is_unsigned {
                     f64::from(if sx { raw } else { raw & 0xFFFF })
                 } else {
-                    f64::from(if sx {
-                        raw as i32
-                    } else {
-                        (raw as i16) as i32
-                    })
+                    f64::from(if sx { raw as i32 } else { (raw as i16) as i32 })
                 };
                 write_f32(st, d_idx, (v / scale) as f32);
                 return Ok(());

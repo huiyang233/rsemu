@@ -944,7 +944,10 @@ pub(crate) fn exec_block(
                 if (op.flags & 0x1) != 0 && st.profile.has_basepri() {
                     st.faultmask = u32::from(disable);
                 }
-                if !disable && ((op.flags & 0x2) != 0 || ((op.flags & 0x1) != 0 && st.profile.has_basepri())) {
+                if !disable
+                    && ((op.flags & 0x2) != 0
+                        || ((op.flags & 0x1) != 0 && st.profile.has_basepri()))
+                {
                     st.stop_requested = true;
                     st.regs[15] = block_start_pc.wrapping_add(u32::from(op.next_off));
                     return Ok(BlockExit::Continue);

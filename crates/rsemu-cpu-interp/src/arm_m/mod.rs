@@ -683,7 +683,9 @@ impl CpuBackend for InterpArmM {
                     return Err(format!("exception FP stack push failed @0x{addr:08x}"));
                 }
             }
-            if !self.mem.write_u32_ram(frame_sp.wrapping_add(96), self.fpscr)
+            if !self
+                .mem
+                .write_u32_ram(frame_sp.wrapping_add(96), self.fpscr)
                 || !self.mem.write_u32_ram(frame_sp.wrapping_add(100), 0)
             {
                 return Err(format!(
@@ -793,7 +795,11 @@ mod tests {
         }
     }
 
-    fn setup_arm_m4(code: &[u16], extra_words: &[(u32, u32)], with_stop_mmio: bool) -> (InterpArmM, AddressSpace) {
+    fn setup_arm_m4(
+        code: &[u16],
+        extra_words: &[(u32, u32)],
+        with_stop_mmio: bool,
+    ) -> (InterpArmM, AddressSpace) {
         let mut space = AddressSpace::new();
         let mut flash = MemorySegment::new("flash", 0x0800_0000, 0x1000, false, true);
         // Vector table: initial SP = 0x2000_1000, reset PC = 0x0800_0101
@@ -873,7 +879,7 @@ mod tests {
             0xEAC3, 0x4225, // pkhtb r2, r3, r5, asr #16
             0xEAC3, 0x0425, // pkhtb r4, r3, r5, asr #32 (negative r5)
             0xEAC3, 0x0627, // pkhtb r6, r3, r7, asr #32 (positive r7)
-            0xBE00,         // bkpt #0
+            0xBE00, // bkpt #0
         ];
         let (mut cpu, mut space) = setup_arm_m4(&code, &[], false);
         cpu.regs[3] = 0x1122_3344;
@@ -893,12 +899,12 @@ mod tests {
     fn issue_25_msr_and_cpsie_unmask_stops_block() {
         let code = [
             0xF380, 0x8811, // msr basepri, r0
-            0xBF00,         // nop
+            0xBF00, // nop
             0xF381, 0x8810, // msr primask, r1
-            0xBF00,         // nop
-            0xB662,         // cpsie i
-            0xBF00,         // nop
-            0xBE00,         // bkpt #0
+            0xBF00, // nop
+            0xB662, // cpsie i
+            0xBF00, // nop
+            0xBE00, // bkpt #0
         ];
         let (mut cpu, mut space) = setup_arm_m4(&code, &[], false);
         cpu.basepri = 0x40;
@@ -939,10 +945,10 @@ mod tests {
     fn issue_26_mid_block_mmio_store_and_barriers() {
         // Test mid-block store inside an IT block exits right after the store (not after movs r3).
         let code = [
-            0xBF08,         // 0x100: it eq
-            0x6001,         // 0x102: streq r1, [r0, #0] (triggers stop_requested)
-            0x2399,         // 0x104: movs r3, #0x99 (must NOT run in same block)
-            0xBE00,         // 0x106: bkpt #0
+            0xBF08, // 0x100: it eq
+            0x6001, // 0x102: streq r1, [r0, #0] (triggers stop_requested)
+            0x2399, // 0x104: movs r3, #0x99 (must NOT run in same block)
+            0xBE00, // 0x106: bkpt #0
         ];
         let (mut cpu, mut space) = setup_arm_m4(&code, &[], true);
         cpu.regs[0] = 0x4000_0000;
@@ -958,7 +964,7 @@ mod tests {
         let barrier_code = [
             0xF3BF, 0x8F4F, // 0x100: dsb sy
             0xF3BF, 0x8F6F, // 0x104: isb sy
-            0x2242,         // 0x108: movs r2, #0x42
+            0x2242, // 0x108: movs r2, #0x42
         ];
         let (mut bcpu, bspace) = setup_arm_m4(&barrier_code, &[], false);
         let slot1 = bcpu.ensure_block(0x0800_0100).unwrap();
@@ -982,8 +988,8 @@ mod tests {
             0xEE11, 0x2A90, // 0x120: vmov r2, s3
             0xEEB4, 0x0A60, // 0x124: vcmp.f32 s0, s1 (2.5 > 1.5 -> NZCV = 0010)
             0xEEF1, 0xFA10, // 0x128: vmrs APSR_nzcv, FPSCR
-            0xBE00,         // 0x12C: bkpt #0
-            0x0000,         // 0x12E: pad
+            0xBE00, // 0x12C: bkpt #0
+            0x0000, // 0x12E: pad
         ];
         let extra = [(0x0800_0130, 2.5f32.to_bits())];
         let (mut cpu, mut space) = setup_arm_m4(&code, &extra, false);
@@ -1020,7 +1026,7 @@ mod tests {
             0xEEB7, 0x1AC0, // vcvt.f64.f32 d1, s0
             0xEEF7, 0x4BC1, // vcvt.f32.f64 s9, d1
             0xEEB4, 0x0A40, // vcmp.f32 s0, s0 (== -> 0110)
-            0xBE00,         // bkpt #0
+            0xBE00, // bkpt #0
         ];
         let (mut cpu2, mut space2) = setup_arm_m4(&code2, &[], false);
         cpu2.s[16] = 0x1122_3344;
@@ -1034,8 +1040,14 @@ mod tests {
         assert_eq!(cpu2.regs[13], orig_sp);
         let mut pushed = [0u8; 8];
         cpu2.read_mem(u64::from(orig_sp - 8), &mut pushed).unwrap();
-        assert_eq!(u32::from_le_bytes(pushed[0..4].try_into().unwrap()), 0x1122_3344);
-        assert_eq!(u32::from_le_bytes(pushed[4..8].try_into().unwrap()), 0x5566_7788);
+        assert_eq!(
+            u32::from_le_bytes(pushed[0..4].try_into().unwrap()),
+            0x1122_3344
+        );
+        assert_eq!(
+            u32::from_le_bytes(pushed[4..8].try_into().unwrap()),
+            0x5566_7788
+        );
         assert_eq!(cpu2.s[16], 0x1122_3344);
         assert_eq!(cpu2.s[17], 0x5566_7788);
         assert_eq!(cpu2.regs[4], 0x00C0_0000);
@@ -1132,7 +1144,10 @@ mod tests {
         let psp_word_below = cpu.mem.read_u32_ram(cpu.psp - 4).unwrap_or(0);
         cpu.regs[13] = orig_msp - 16;
         assert!(cpu.mem.write_u32_ram(orig_msp - 16, 0xCAFE_BABE));
-        assert_eq!(cpu.mem.read_u32_ram(cpu.psp - 4).unwrap_or(0), psp_word_below);
+        assert_eq!(
+            cpu.mem.read_u32_ram(cpu.psp - 4).unwrap_or(0),
+            psp_word_below
+        );
         // Simulate handler popping back before EXC_RETURN.
         cpu.regs[13] = orig_msp;
         cpu.regs[15] = 0xFFFF_FFED;

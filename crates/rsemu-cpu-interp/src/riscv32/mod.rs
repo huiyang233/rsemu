@@ -73,9 +73,10 @@ impl CpuBackend for InterpRiscv32 {
 
     fn can_accept_exception(&self, priority: u8) -> bool {
         if self.engine.active_irqs.is_empty() && (self.engine.csrs.mstatus & MSTATUS_MIE) != 0 {
-            self.engine
-                .offered_clic_level
-                .store(255u8.saturating_sub(priority), std::sync::atomic::Ordering::Relaxed);
+            self.engine.offered_clic_level.store(
+                255u8.saturating_sub(priority),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             true
         } else {
             false
@@ -259,7 +260,9 @@ mod tests {
         cpu.reset(&space, BASE).unwrap();
         // mtvec mode = 3 (CLIC), mtvt = BASE + 0x200.
         cpu.engine.csrs.write(0x305, (BASE as u32 + 0x100) | 0x3, 0);
-        cpu.engine.csrs.write(0x307, BASE as u32 + mtvt_off as u32, 0);
+        cpu.engine
+            .csrs
+            .write(0x307, BASE as u32 + mtvt_off as u32, 0);
         cpu.engine.csrs.mstatus = exec::MSTATUS_MPP_MACHINE | MSTATUS_MIE;
         let mut clocks = ClockTree::new();
         clocks.set_hz("cpu", 80_000_000);

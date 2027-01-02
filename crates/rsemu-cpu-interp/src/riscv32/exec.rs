@@ -178,11 +178,7 @@ impl CsrState {
             0x304 => self.mie = val,
             // WARL: direct (0), vectored (1), and CLIC (3) modes are valid; reserved 2 maps to 0.
             0x305 => {
-                self.mtvec = if (val & 0x3) == 0x2 {
-                    val & !0x2
-                } else {
-                    val
-                };
+                self.mtvec = if (val & 0x3) == 0x2 { val & !0x2 } else { val };
             }
             0x306 => self.mcounteren = val,
             0x307 => self.mtvt = val & !0x3F,
@@ -413,11 +409,7 @@ impl ExecEngine {
                 let mut buf = [0u8; 4];
                 if self.mem.read_mem(slot_addr, &mut buf).is_ok() {
                     let handler = u32::from_le_bytes(buf) & !0x1;
-                    if handler != 0 {
-                        handler
-                    } else {
-                        mtvec & !0x3F
-                    }
+                    if handler != 0 { handler } else { mtvec & !0x3F }
                 } else {
                     mtvec & !0x3F
                 }

@@ -249,17 +249,21 @@ mod tests {
     use super::*;
     use rsemu_core::{ClockTree, EventScheduler, NullInterruptController, PeriphId};
 
-    fn with_ctx(
-        now_ps: SimTimePs,
-        apb_hz: u64,
-        f: impl FnOnce(&mut SimContext<'_>),
-    ) {
+    fn with_ctx(now_ps: SimTimePs, apb_hz: u64, f: impl FnOnce(&mut SimContext<'_>)) {
         let mut clocks = ClockTree::new();
         clocks.set_hz("apb", apb_hz);
         let mut sched = EventScheduler::new();
         let mut intc = NullInterruptController;
         let mut stop = false;
-        let mut ctx = SimContext::new(now_ps, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+        let mut ctx = SimContext::new(
+            now_ps,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
         f(&mut ctx);
     }
 

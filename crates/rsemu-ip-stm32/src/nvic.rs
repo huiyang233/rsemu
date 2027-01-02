@@ -738,8 +738,15 @@ mod tests {
         let mut sched = EventScheduler::new();
         let mut intc = ArmNvicController::new(Arc::clone(&state));
         let mut stop = false;
-        let mut ctx =
-            SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
 
         assert_eq!(scb.read(0x88, AccessWidth::Word, &mut ctx), 0);
         scb.write(0x88, AccessWidth::Word, 0x00F0_0000, &mut ctx);

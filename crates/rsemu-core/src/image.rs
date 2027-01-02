@@ -397,26 +397,41 @@ mod tests {
         elf.extend_from_slice(&rodata);
         elf.resize(shoff as usize, 0);
 
-        let write_shdr = |buf: &mut Vec<u8>, sh_type: u32, flags: u32, addr: u32, off: u32, sz: u32| {
-            push_u32(buf, 0); // sh_name
-            push_u32(buf, sh_type);
-            push_u32(buf, flags);
-            push_u32(buf, addr);
-            push_u32(buf, off);
-            push_u32(buf, sz);
-            push_u32(buf, 0); // sh_link
-            push_u32(buf, 0); // sh_info
-            push_u32(buf, 4); // sh_addralign
-            push_u32(buf, 0); // sh_entsize
-        };
+        let write_shdr =
+            |buf: &mut Vec<u8>, sh_type: u32, flags: u32, addr: u32, off: u32, sz: u32| {
+                push_u32(buf, 0); // sh_name
+                push_u32(buf, sh_type);
+                push_u32(buf, flags);
+                push_u32(buf, addr);
+                push_u32(buf, off);
+                push_u32(buf, sz);
+                push_u32(buf, 0); // sh_link
+                push_u32(buf, 0); // sh_info
+                push_u32(buf, 4); // sh_addralign
+                push_u32(buf, 0); // sh_entsize
+            };
         // 0: SHT_NULL
         write_shdr(&mut elf, 0, 0, 0, 0, 0);
         // 1: .flash.text (PROGBITS)
-        write_shdr(&mut elf, 1, 0x6, text_addr, text_off, flash_text.len() as u32);
+        write_shdr(
+            &mut elf,
+            1,
+            0x6,
+            text_addr,
+            text_off,
+            flash_text.len() as u32,
+        );
         // 2: .flash_rodata_dummy (NOBITS overlapping .flash.text)
         write_shdr(&mut elf, 8, 0x2, text_addr, rodata_off, dummy_size);
         // 3: .flash.rodata (PROGBITS)
-        write_shdr(&mut elf, 1, 0x2, rodata_addr, rodata_off, rodata.len() as u32);
+        write_shdr(
+            &mut elf,
+            1,
+            0x2,
+            rodata_addr,
+            rodata_off,
+            rodata.len() as u32,
+        );
         // 4: .dram0.bss (non-overlapping NOBITS)
         write_shdr(&mut elf, 8, 0x3, bss_addr, 0, 0x10);
 
@@ -424,24 +439,44 @@ mod tests {
         assert_eq!(img.entry_point(), Some(u64::from(text_addr)));
 
         let mut space = AddressSpace::new();
-        space.add_segment(MemorySegment::new("ram", u64::from(bss_addr), 0x100, true, true));
-        space.add_segment(MemorySegment::new("flash", 0x4200_0000, 0x40000, false, true));
+        space.add_segment(MemorySegment::new(
+            "ram",
+            u64::from(bss_addr),
+            0x100,
+            true,
+            true,
+        ));
+        space.add_segment(MemorySegment::new(
+            "flash",
+            0x4200_0000,
+            0x40000,
+            false,
+            true,
+        ));
         // Pre-fill RAM with non-zero bytes so we verify .bss zero-initialization.
-        space.load_bytes(u64::from(bss_addr), &[0xAAu8; 0x10]).unwrap();
+        space
+            .load_bytes(u64::from(bss_addr), &[0xAAu8; 0x10])
+            .unwrap();
         for seg in img.segments() {
             space.load_bytes(seg.load_address, &seg.bytes).unwrap();
         }
 
         let mut got_text = [0u8; 8];
-        space.read_mem_bytes(u64::from(text_addr), &mut got_text).unwrap();
+        space
+            .read_mem_bytes(u64::from(text_addr), &mut got_text)
+            .unwrap();
         assert_eq!(got_text, flash_text);
 
         let mut got_rodata = [0u8; 4];
-        space.read_mem_bytes(u64::from(rodata_addr), &mut got_rodata).unwrap();
+        space
+            .read_mem_bytes(u64::from(rodata_addr), &mut got_rodata)
+            .unwrap();
         assert_eq!(got_rodata, rodata);
 
         let mut got_bss = [0xAAu8; 0x10];
-        space.read_mem_bytes(u64::from(bss_addr), &mut got_bss).unwrap();
+        space
+            .read_mem_bytes(u64::from(bss_addr), &mut got_bss)
+            .unwrap();
         assert_eq!(got_bss, [0u8; 0x10]);
     }
 }
