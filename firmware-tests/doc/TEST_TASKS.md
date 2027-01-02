@@ -96,6 +96,8 @@
 | **Wi-Fi LAN** | 开启 WPA2-PSK 加密的双机 `wifi_lan` TCP/UDP 通信 | `esp32c3` ↔ `esp32c3` | `[ ]` |
 | **Wi-Fi 直连** | 经 `wifi_air` 实现 MCU SoftAP ↔ MCU STA 直连通信 / ESP-NOW 广播 | `esp32c3` ↔ `esp32c3` | `[ ]` |
 | **SPI 射频 (nRF24)** | 双机真实 SPI 驱动操作 `nrf24l01` 经 `RfMedium` 双向收发 + `IRQ` 中断触发 | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
+| **SPI 射频 (nRF24 ESB)** | Enhanced ShockBurst 硬件自动 ACK（含 `W_ACK_PAYLOAD`）、断连自动重传 `ARC`/`OBSERVE_TX` 与 `MAX_RT` 中断 | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
+| **RF 物理层进阶** | `RfMedium` 同频碰撞丢包、邻频隔离、3D 距离 FSPL RSSI / `RPD` 阈值超距丢包与抓包 JSON 导出 | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
 | **SPI 射频 (SX1262)** | 双机 Sub-GHz LoRa（915MHz）经 `RfMedium` 双向收发 + `DIO1` 中断 | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
 | **SPI 射频 (SX1280)** | 双机 2.4GHz FLRC/LoRa（ELRS 风格）经 `RfMedium` 高频双向收发 + `DIO1` | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
 | **串口透传电台** | 经 `transparent_uart`（SiK / MAVLink 或 CRSF 帧）双机无线透传与 NetID 隔离 | `stm32f407vg` ↔ `esp32c3` | `[ ]` |

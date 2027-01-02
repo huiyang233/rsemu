@@ -60,8 +60,8 @@
 - `[x]` `Sx1262`（Sub-GHz LoRa/FSK SPI 收发器、`DIO1` IRQ）
 - `[x]` `Sx1280`（2.4 GHz LoRa/FLRC SPI 收发器、ELRS 2.4GHz 核心、`DIO1` IRQ）
 - `[x]` `TransparentRadio`（SiK / 3DR / EBYTE / ELRS 串口透传电台，按频率与 NetID 过滤）
-- `[ ]` `Nrf24l01` 增强：Enhanced ShockBurst 硬件自动 ACK 帧与自动重传计数（`EN_AA` / `SETUP_RETR` / `MAX_RT`）
-- `[ ]` `RfMedium` 进阶物理层：同频碰撞检测、距离衰减 RSSI 计算、可选无线抓包导出
+- `[x]` `Nrf24l01` 增强：Enhanced ShockBurst 硬件自动 ACK 帧（含 `W_ACK_PAYLOAD`）、自动重传与 `OBSERVE_TX` / `MAX_RT` 计数（`EN_AA` / `SETUP_RETR` / `MAX_RT`）
+- `[x]` `RfMedium` 进阶物理层：同频碰撞检测（`enable_collision`）、3D 距离衰减 FSPL RSSI 与灵敏度阈值（`rx_sensitivity_dbm`）、无线抓包记录与 JSON 导出（`enable_capture`）
 - `[ ]` 按需扩展其他飞控/物联网无线芯片（如 `SX1278`、`CC2500`、`A7105`），直接复用 `RfMedium`
 
 ### 4.3 声明式装配与 CLI（`rsemu-soc`）
