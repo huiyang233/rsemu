@@ -77,3 +77,5 @@
 - `[x]` `interp` 纯 Rust 解释器后端（`hal-esp32p4` 与 `idf-esp32c3/c6/h2/s3` 已提升为 `active` 并通过）
 - ~~`unicorn` 双引擎一致性对拍~~（已弃用，计划移除，不再维护；默认以 `interp` 纯 Rust 解释器为唯一优先后端）
 - `[ ]` `wasm32-unknown-unknown` 编译验证（`cargo check --target wasm32-unknown-unknown -p rsemu-soc --no-default-features`）
+- `[ ]` GitHub Actions 抗噪声性能基准与防退化门禁（详见 [docs/perf-benchmark-ci-plan.md](../../docs/perf-benchmark-ci-plan.md)）
+- `[ ]` 多设备/多芯片联动测试框架（详见 [docs/multi-device-linkage-roadmap.md](../../docs/multi-device-linkage-roadmap.md)：UART 互联、双芯片 Wi-Fi/TCP/UDP、通用 `RfMedium` + nRF24/SX1280）
