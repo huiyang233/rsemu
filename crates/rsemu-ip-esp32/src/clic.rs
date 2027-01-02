@@ -162,9 +162,15 @@ impl InterruptController for Esp32ClicController {
 }
 
 /// `INTERRUPT_CORE0` mapping matrix MMIO view backed by `Esp32ClicState`.
+///
+/// Register layout (base `0x6001_0000`, size `0x1000`):
+/// - `0x000..status_base`: `CORE_0_INTR_MAP[n]` (low 6 bits select CLIC line `0..=47`).
+/// - `status_base..status_base + 16`: `CORE_0_INTR_STATUS[k]` (32 pending source bits per word;
+///   e.g. `0x150` on ESP32-C5, `0x108` on ESP32-C61, `0x200` on ESP32-P4, `0x2A8` on ESP32-S31).
 pub struct Esp32ClicIntMtxMmio {
     name: String,
     state: Arc<Mutex<Esp32ClicState>>,
+    status_base: u64,
 }
 
 impl Esp32ClicIntMtxMmio {
@@ -172,7 +178,14 @@ impl Esp32ClicIntMtxMmio {
         Self {
             name: name.into(),
             state,
+            status_base: 0x150,
         }
+    }
+
+    /// Configures the byte offset of `CORE_0_INTR_STATUS[0]` (e.g., `0x150` on C5, `0x108` on C61).
+    pub fn with_status_base(mut self, status_base: u64) -> Self {
+        self.status_base = status_base & !3;
+        self
     }
 }
 
@@ -185,8 +198,25 @@ impl MmioPeripheral for Esp32ClicIntMtxMmio {
         let Ok(s) = self.state.lock() else {
             return 0;
         };
-        let idx = ((offset & !3) / 4) as usize;
-        let word = s.src_to_line.get(idx).copied().unwrap_or(0);
+        let reg = offset & !3;
+        let num_status_words = (NUM_SOURCES.div_ceil(32)) as u64;
+        let status_end = self.status_base + num_status_words * 4;
+        let word = if reg < self.status_base {
+            let idx = (reg / 4) as usize;
+            s.src_to_line.get(idx).copied().unwrap_or(0)
+        } else if reg < status_end {
+            let word_idx = ((reg - self.status_base) / 4) as usize;
+            let base_src = word_idx * 32;
+            let mut bits = 0u32;
+            for bit in 0..32 {
+                if s.src_pending.get(base_src + bit).copied().unwrap_or(false) {
+                    bits |= 1u32 << bit;
+                }
+            }
+            bits
+        } else {
+            0
+        };
         extract_read(word, offset, width)
     }
 
@@ -194,7 +224,11 @@ impl MmioPeripheral for Esp32ClicIntMtxMmio {
         let Ok(mut s) = self.state.lock() else {
             return;
         };
-        let idx = ((offset & !3) / 4) as usize;
+        let reg = offset & !3;
+        if reg >= self.status_base {
+            return;
+        }
+        let idx = (reg / 4) as usize;
         if idx < NUM_SOURCES {
             let next = merge_write(s.src_to_line[idx], offset, width, value) & 0x3F;
             s.src_to_line[idx] = next;

@@ -172,19 +172,88 @@ impl InterruptController for Esp32C3IntController {
     }
 }
 
-/// MMIO view of the ESP32-C3 Interrupt Matrix.
+/// Register offset layout for ESP32-C2 / ESP32-C3 Interrupt Matrix (`INTERRUPT_CORE0`).
+///
+/// Reference:
+/// - `C3`: ESP32-C3 TRM Chapter 8 (`62` sources, `INTR_STATUS_0` @ `0x0F8`, `CPU_INT_ENABLE` @ `0x104`).
+/// - `C2`: `esp32c2-0.30.0/src/interrupt_core0.rs` (`42` sources, `INTR_STATUS_0` @ `0x0AC`,
+///   `CPU_INT_ENABLE` @ `0x0B8`, `CPU_INT_PRI[0..31]` @ `0x0C8..0x148`, `CPU_INT_THRESH` @ `0x148`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Esp32C3IntMatrixLayout {
+    #[default]
+    C3,
+    C2,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IntMatrixOffsets {
+    map_end: u64,
+    status0: u64,
+    status1: u64,
+    enable: u64,
+    int_type: u64,
+    clear: u64,
+    eip_status: u64,
+    pri_base: u64,
+    pri_end: u64,
+    pri_first_idx: usize,
+    thresh: u64,
+}
+
+impl Esp32C3IntMatrixLayout {
+    const fn offsets(self) -> IntMatrixOffsets {
+        match self {
+            Self::C3 => IntMatrixOffsets {
+                map_end: 0x0F4,
+                status0: 0x0F8,
+                status1: 0x0FC,
+                enable: 0x104,
+                int_type: 0x108,
+                clear: 0x10C,
+                eip_status: 0x110,
+                pri_base: 0x118,
+                pri_end: 0x190,
+                pri_first_idx: 1,
+                thresh: 0x194,
+            },
+            Self::C2 => IntMatrixOffsets {
+                map_end: 0x0A4,
+                status0: 0x0AC,
+                status1: 0x0B0,
+                enable: 0x0B8,
+                int_type: 0x0BC,
+                clear: 0x0C0,
+                eip_status: 0x0C4,
+                pri_base: 0x0C8,
+                pri_end: 0x144,
+                pri_first_idx: 0,
+                thresh: 0x148,
+            },
+        }
+    }
+}
+
+/// MMIO view of the ESP32-C2/C3 Interrupt Matrix.
 pub struct Esp32C3IntMatrixMmio {
     name: String,
     state: Arc<Mutex<Esp32C3IntMatrixState>>,
+    layout: Esp32C3IntMatrixLayout,
 }
 
 impl Esp32C3IntMatrixMmio {
-    /// Creates an MMIO view backed by `state`.
+    /// Creates an MMIO view backed by `state` using the default ESP32-C3 layout.
     pub fn new(name: impl Into<String>, state: Arc<Mutex<Esp32C3IntMatrixState>>) -> Self {
         Self {
             name: name.into(),
             state,
+            layout: Esp32C3IntMatrixLayout::C3,
         }
+    }
+
+    /// Selects the register offset layout (`C3` or `C2`).
+    pub fn with_layout(mut self, layout: Esp32C3IntMatrixLayout) -> Self {
+        self.layout = layout;
+        self
     }
 }
 
@@ -197,22 +266,23 @@ impl MmioPeripheral for Esp32C3IntMatrixMmio {
         let Ok(s) = self.state.lock() else {
             return 0;
         };
+        let off = self.layout.offsets();
         let reg = offset & !3;
         let word = match reg {
-            0x000..=0x0F4 => {
-                let idx = (reg / 4) as usize;
+            r if r <= off.map_end => {
+                let idx = (r / 4) as usize;
                 s.source_map.get(idx).copied().map(u32::from).unwrap_or(0)
             }
-            0x0F8 => s.source_status as u32,
-            0x0FC => (s.source_status >> 32) as u32,
-            0x104 => s.cpu_int_enable,
-            0x108 => s.cpu_int_type,
-            0x110 => s.cpu_int_pending & s.cpu_int_enable,
-            0x118..=0x190 => {
-                let idx = ((reg - 0x118) / 4) as usize + 1;
+            r if r == off.status0 => s.source_status as u32,
+            r if r == off.status1 => (s.source_status >> 32) as u32,
+            r if r == off.enable => s.cpu_int_enable,
+            r if r == off.int_type => s.cpu_int_type,
+            r if r == off.eip_status => s.cpu_int_pending & s.cpu_int_enable,
+            r if (off.pri_base..=off.pri_end).contains(&r) => {
+                let idx = ((r - off.pri_base) / 4) as usize + off.pri_first_idx;
                 s.cpu_int_pri.get(idx).copied().map(u32::from).unwrap_or(0)
             }
-            0x194 => u32::from(s.cpu_int_thresh),
+            r if r == off.thresh => u32::from(s.cpu_int_thresh),
             _ => 0,
         };
         extract_read(word, offset, width)
@@ -220,29 +290,30 @@ impl MmioPeripheral for Esp32C3IntMatrixMmio {
 
     fn write(&mut self, offset: u64, width: AccessWidth, value: u32, ctx: &mut SimContext<'_>) {
         let mut wake = false;
+        let off = self.layout.offsets();
         if let Ok(mut s) = self.state.lock() {
             let reg = offset & !3;
             let w = merge_write(0, offset, width, value);
             match reg {
-                0x000..=0x0F4 => {
-                    let idx = (reg / 4) as usize;
+                r if r <= off.map_end => {
+                    let idx = (r / 4) as usize;
                     if let Some(slot) = s.source_map.get_mut(idx) {
                         *slot = (w & 0x1F) as u8;
                     }
                 }
-                0x104 => {
+                r if r == off.enable => {
                     s.cpu_int_enable = w;
                     wake = (s.cpu_int_enable & s.cpu_int_pending) != 0;
                 }
-                0x108 => s.cpu_int_type = w,
-                0x10C => s.cpu_int_pending &= !w,
-                0x118..=0x190 => {
-                    let idx = ((reg - 0x118) / 4) as usize + 1;
+                r if r == off.int_type => s.cpu_int_type = w,
+                r if r == off.clear => s.cpu_int_pending &= !w,
+                r if (off.pri_base..=off.pri_end).contains(&r) => {
+                    let idx = ((r - off.pri_base) / 4) as usize + off.pri_first_idx;
                     if let Some(slot) = s.cpu_int_pri.get_mut(idx) {
                         *slot = (w & 0xF) as u8;
                     }
                 }
-                0x194 => s.cpu_int_thresh = (w & 0xF) as u8,
+                r if r == off.thresh => s.cpu_int_thresh = (w & 0xF) as u8,
                 _ => {}
             }
         }

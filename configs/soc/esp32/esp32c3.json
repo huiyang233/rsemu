@@ -190,13 +190,15 @@
       "ip": "esp32c3.uart",
       "base": "0x60000000",
       "size": "0x400",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 21
     },
     {
       "name": "GPIO",
       "ip": "esp32c3.gpio",
       "base": "0x60004000",
-      "size": "0x800"
+      "size": "0x800",
+      "irq": 16
     },
     {
       "name": "RTC_CNTL",

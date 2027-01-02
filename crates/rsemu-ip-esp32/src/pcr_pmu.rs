@@ -12,22 +12,38 @@ use crate::{extract_read, merge_write};
 
 const WDT_WKEY: u32 = 0x50D8_3AA1;
 
+/// `PCR.SYSCLK_CONF.SOC_CLK_SEL` encoding variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Esp32PcrLayout {
+    /// ESP32-C6 / ESP32-H2: `0=XTAL`, `1=SPLL`, `2=FOSC`.
+    #[default]
+    V1,
+    /// ESP32-C5 / ESP32-C61: `0=XTAL`, `1=RC_FAST`, `2=PLL_F160M`, `3=PLL_F240M`.
+    V2,
+}
+
 /// Power, Clock & Reset (`PCR`) peripheral for C5/C6/C61/H2/P4.
 pub struct Esp32Pcr {
     name: String,
     sysclk_offset: u64,
+    cpu_freq_offset: Option<u64>,
+    bus_clk_update_offset: u64,
+    layout: Esp32PcrLayout,
     xtal_mhz: u32,
     spll_mhz: u32,
     regs: HashMap<u64, u32>,
 }
 
 impl Esp32Pcr {
-    /// Creates a new `PCR` block with `sysclk_offset` (e.g., `0x110` on C6, `0x10C` on H2).
+    /// Creates a new `PCR` block with `sysclk_offset` (e.g., `0x110` on C5/C6, `0xE8` on C61, `0x10C` on H2).
     pub fn new(name: impl Into<String>, sysclk_offset: u64, xtal_mhz: u32) -> Self {
         let spll_mhz = if xtal_mhz == 32 { 96 } else { 160 };
         let mut pcr = Self {
             name: name.into(),
             sysclk_offset,
+            cpu_freq_offset: None,
+            bus_clk_update_offset: 0x148,
+            layout: Esp32PcrLayout::V1,
             xtal_mhz,
             spll_mhz,
             regs: HashMap::new(),
@@ -42,17 +58,53 @@ impl Esp32Pcr {
         self
     }
 
-    fn update_clocks(&self, word: u32, ctx: &mut SimContext<'_>) {
-        let sel = (word >> 16) & 0x3;
+    /// Selects the `SYSCLK_CONF.SOC_CLK_SEL` encoding (`V1` for C6/H2, `V2` for C5/C61).
+    pub fn with_layout(mut self, layout: Esp32PcrLayout) -> Self {
+        self.layout = layout;
+        self
+    }
+
+    /// Configures the `CPU_FREQ_CONF` register offset carrying `CPU_DIV_NUM` (bits 7:0).
+    pub fn with_cpu_freq_offset(mut self, offset: u64) -> Self {
+        self.cpu_freq_offset = Some(offset & !3);
+        self
+    }
+
+    /// Configures the `BUS_CLK_UPDATE` register offset (WTC bit 0).
+    pub fn with_bus_clk_update_offset(mut self, offset: u64) -> Self {
+        self.bus_clk_update_offset = offset & !3;
+        self
+    }
+
+    fn update_clocks(&self, ctx: &mut SimContext<'_>) {
+        let sysclk = self.regs.get(&self.sysclk_offset).copied().unwrap_or(0);
+        let sel = (sysclk >> 16) & 0x3;
         let xtal_hz = u64::from(self.xtal_mhz.max(1)) * 1_000_000;
-        let cpu_hz = match sel {
-            0 => xtal_hz,                                 // XTAL
-            1 => u64::from(self.spll_mhz.max(1)) * 1_000_000, // SPLL
-            2 => 17_500_000u64,                           // FOSC
-            _ => xtal_hz,
+        let (root_hz, is_low_speed) = match self.layout {
+            Esp32PcrLayout::V1 => match sel {
+                0 => (xtal_hz, true),                                       // XTAL
+                1 => (u64::from(self.spll_mhz.max(1)) * 1_000_000, false), // SPLL
+                2 => (17_500_000u64, true),                                // FOSC
+                _ => (xtal_hz, true),
+            },
+            Esp32PcrLayout::V2 => match sel {
+                0 => (xtal_hz, true),         // XTAL
+                1 => (17_500_000u64, true),   // RC_FAST
+                2 => (160_000_000u64, false), // PLL_F160M
+                _ => (240_000_000u64, false), // PLL_F240M
+            },
         };
-        let ls_div = u64::from(word & 0xFF).saturating_add(1);
-        let eff_cpu = if sel == 0 { cpu_hz / ls_div } else { cpu_hz };
+        let eff_cpu = if is_low_speed {
+            let ls_div = u64::from(sysclk & 0xFF).saturating_add(1);
+            root_hz / ls_div
+        } else {
+            let cpu_div = self
+                .cpu_freq_offset
+                .and_then(|off| self.regs.get(&off).copied())
+                .map(|r| u64::from(r & 0xFF).saturating_add(1))
+                .unwrap_or(1);
+            root_hz / cpu_div
+        };
         ctx.set_clock_hz("cpu", eff_cpu.max(1));
         ctx.set_clock_hz("xtal", xtal_hz);
     }
@@ -73,13 +125,16 @@ impl MmioPeripheral for Esp32Pcr {
         let reg = offset & !3;
         let cur = self.regs.get(&reg).copied().unwrap_or(0);
         let mut next = merge_write(cur, offset, width, value);
-        if reg == 0x148 {
+        if reg == self.bus_clk_update_offset {
             // PCR_BUS_CLK_UPDATE_REG bit 0 is WTC (auto-clears immediately).
             next &= !1;
         }
         self.regs.insert(reg, next);
-        if reg == self.sysclk_offset {
-            self.update_clocks(next, ctx);
+        if reg == self.sysclk_offset
+            || reg == self.bus_clk_update_offset
+            || self.cpu_freq_offset == Some(reg)
+        {
+            self.update_clocks(ctx);
         }
     }
 
@@ -380,5 +435,32 @@ mod tests {
             pcr_custom.write(0x110, AccessWidth::Word, 1 << 16, &mut ctx);
             assert_eq!(ctx.clock_hz("cpu"), 240_000_000);
         }
+    }
+
+    #[test]
+    fn pcr_v2_soc_clk_sel_and_cpu_divider() {
+        let mut pcr_c5 = Esp32Pcr::new("PCR", 0x110, 40)
+            .with_layout(Esp32PcrLayout::V2)
+            .with_cpu_freq_offset(0x118)
+            .with_bus_clk_update_offset(0x144);
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut ctx = SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+
+        // sel=1 -> RC_FAST (17.5 MHz)
+        pcr_c5.write(0x110, AccessWidth::Word, 1 << 16, &mut ctx);
+        assert_eq!(ctx.clock_hz("cpu"), 17_500_000);
+        // sel=2 -> PLL_F160M, cpu_div_num=1 -> 80 MHz
+        pcr_c5.write(0x110, AccessWidth::Word, 2 << 16, &mut ctx);
+        pcr_c5.write(0x118, AccessWidth::Word, 1, &mut ctx);
+        pcr_c5.write(0x144, AccessWidth::Word, 1, &mut ctx);
+        assert_eq!(pcr_c5.read(0x144, AccessWidth::Word, &mut ctx), 0);
+        assert_eq!(ctx.clock_hz("cpu"), 80_000_000);
+        // sel=3 -> PLL_F240M, cpu_div_num=0 -> 240 MHz
+        pcr_c5.write(0x118, AccessWidth::Word, 0, &mut ctx);
+        pcr_c5.write(0x110, AccessWidth::Word, 3 << 16, &mut ctx);
+        assert_eq!(ctx.clock_hz("cpu"), 240_000_000);
     }
 }

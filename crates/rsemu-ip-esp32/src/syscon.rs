@@ -72,6 +72,8 @@ pub struct Esp32C3System {
     name: String,
     regs: HashMap<u64, u32>,
     sw_irqs: [Option<u32>; 4],
+    pll_max_hz: u64,
+    pll_apb_hz: u64,
     smp_boot: Option<Arc<Mutex<Esp32SmpBootState>>>,
 }
 
@@ -87,10 +89,20 @@ impl Esp32C3System {
             name: name.into(),
             regs: HashMap::new(),
             sw_irqs,
+            pll_max_hz: 160_000_000,
+            pll_apb_hz: 80_000_000,
             smp_boot: None,
         };
         s.reset();
         s
+    }
+
+    /// Overrides the PLL-derived maximum CPU clock (`cpuperiod_sel=1`) and APB clock
+    /// (e.g., `120_000_000` / `40_000_000` on ESP32-C2; defaults are `160_000_000` / `80_000_000`).
+    pub fn with_pll_clocks(mut self, pll_max_hz: u64, pll_apb_hz: u64) -> Self {
+        self.pll_max_hz = pll_max_hz.max(1);
+        self.pll_apb_hz = pll_apb_hz.max(1);
+        self
     }
 
     /// Wires ESP32-S3 Core 1 boot/reset/stall control state.
@@ -107,9 +119,9 @@ impl Esp32C3System {
         let soc_clk_sel = (sysclk_conf >> 10) & 0x3;
         let cpu_hz = match soc_clk_sel {
             1 => {
-                // PLL clock: cpuperiod_sel=0 -> 80MHz, 1 -> 160MHz
+                // PLL clock: cpuperiod_sel=0 -> 80MHz, 1 -> 160MHz (C3/S3) or 120MHz (C2)
                 if (cpu_per_conf & 0x3) == 1 {
-                    160_000_000
+                    self.pll_max_hz
                 } else {
                     80_000_000
                 }
@@ -121,7 +133,7 @@ impl Esp32C3System {
             }
         };
         ctx.set_clock_hz("cpu", cpu_hz);
-        ctx.set_clock_hz("apb", if soc_clk_sel == 1 { 80_000_000 } else { cpu_hz });
+        ctx.set_clock_hz("apb", if soc_clk_sel == 1 { self.pll_apb_hz } else { cpu_hz });
     }
 }
 
@@ -363,5 +375,21 @@ mod tests {
         assert!(!smp.lock().unwrap().core1_started);
         assert!(smp.lock().unwrap().reseting);
         assert_eq!(smp.lock().unwrap().boot_addr, 0);
+    }
+
+    #[test]
+    fn c2_pll_clock_override() {
+        let mut sys = Esp32C3System::new("SYSTEM").with_pll_clocks(120_000_000, 40_000_000);
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut ops = Vec::new();
+        with_ctx(&mut clocks, &mut sched, &mut intc, &mut stop, &mut ops, |ctx| {
+            sys.write(0x0008, AccessWidth::Word, 1, ctx); // cpuperiod_sel=1
+            sys.write(0x0058, AccessWidth::Word, 1 << 10, ctx); // soc_clk_sel=PLL
+        });
+        assert_eq!(clocks.hz("cpu"), 120_000_000);
+        assert_eq!(clocks.hz("apb"), 40_000_000);
     }
 }

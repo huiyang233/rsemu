@@ -71,8 +71,15 @@ impl CpuBackend for InterpRiscv32 {
         self.engine.run_budget(max_insns, ctx)
     }
 
-    fn can_accept_exception(&self, _priority: u8) -> bool {
-        self.engine.active_irqs.is_empty() && (self.engine.csrs.mstatus & MSTATUS_MIE) != 0
+    fn can_accept_exception(&self, priority: u8) -> bool {
+        if self.engine.active_irqs.is_empty() && (self.engine.csrs.mstatus & MSTATUS_MIE) != 0 {
+            self.engine
+                .offered_clic_level
+                .store(255u8.saturating_sub(priority), std::sync::atomic::Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
     }
 
     fn deliver_exception(
@@ -205,5 +212,72 @@ mod tests {
         assert_eq!(m.read_reg(10).unwrap(), 0x123);
         assert_eq!(m.read_reg(12).unwrap(), 0x123);
         assert_eq!(m.read_reg(11).unwrap(), 42);
+    }
+
+    #[test]
+    fn rv32_clic_mtvt_and_mintstatus() {
+        struct ClicTestIntc(Option<PendingException>);
+        impl InterruptController for ClicTestIntc {
+            fn raise_irq(&mut self, _irq: u32) {}
+            fn lower_irq(&mut self, _irq: u32) {}
+            fn next_pending(&self) -> Option<PendingException> {
+                self.0
+            }
+            fn acknowledge(&mut self, _exc_num: u32) {
+                self.0 = None;
+            }
+            fn complete(&mut self, _exc_num: u32) {}
+            fn has_wake_event(&self) -> bool {
+                self.0.is_some()
+            }
+            fn reset(&mut self) {
+                self.0 = None;
+            }
+        }
+
+        let mut iram = MemorySegment::new("iram", BASE, 0x2000, true, true);
+        let handler_addr = (BASE as u32) + 0x400;
+        let mtvt_off = 0x200usize;
+        // MTVT[16] holds raw handler function pointer.
+        iram.data[mtvt_off + 16 * 4..mtvt_off + 17 * 4]
+            .copy_from_slice(&handler_addr.to_le_bytes());
+        let prog: &[(usize, u32)] = &[
+            (0x00, WFI),
+            // After mret, read mintstatus (0xFB1) into a1 (expect restored 0).
+            (0x04, 0xFB10_25F3), // csrr a1, 0xfb1
+            (0x08, WFI),
+            // Handler reads mintstatus (0xFB1) into a0 (expect 0x1F << 24) and returns.
+            (0x400, 0xFB10_2573), // csrr a0, 0xfb1
+            (0x404, 0x3020_0073), // mret
+        ];
+        for &(off, w) in prog {
+            iram.data[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut space = AddressSpace::new();
+        space.add_segment(iram);
+        let mut cpu = InterpRiscv32::new(Riscv32Profile::Rv32Imac).unwrap();
+        cpu.reset(&space, BASE).unwrap();
+        // mtvec mode = 3 (CLIC), mtvt = BASE + 0x200.
+        cpu.engine.csrs.write(0x305, (BASE as u32 + 0x100) | 0x3, 0);
+        cpu.engine.csrs.write(0x307, BASE as u32 + mtvt_off as u32, 0);
+        cpu.engine.csrs.mstatus = exec::MSTATUS_MPP_MACHINE | MSTATUS_MIE;
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("cpu", 80_000_000);
+        // CLIC line 16 with int_ctl = 0x1F => PendingException priority = 255 - 0x1F = 224.
+        let mut m = SimMachine::new(
+            Box::new(cpu),
+            space,
+            Box::new(ClicTestIntc(Some(PendingException {
+                number: 16,
+                priority: 224,
+            }))),
+            clocks,
+            "cpu",
+            BASE,
+        );
+        let _ = m.step_quantum(32).unwrap();
+        let _ = m.step_quantum(32).unwrap();
+        assert_eq!(m.read_reg(10).unwrap(), 0x1F00_0000);
+        assert_eq!(m.read_reg(11).unwrap(), 0);
     }
 }

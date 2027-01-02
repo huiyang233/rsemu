@@ -17,12 +17,13 @@ use rsemu_cpu_interp::{
 #[cfg(feature = "unicorn")]
 use rsemu_cpu_unicorn::{ArmMProfile, Riscv32Profile, UnicornArmM, UnicornRiscv32};
 use rsemu_ip_esp32::{
-    Esp32C3Efuse, Esp32C3Gpio, Esp32C3I2c, Esp32C3IntController, Esp32C3IntMatrixMmio,
-    Esp32C3IntMatrixState, Esp32C3RtcCntl, Esp32C3Spi, Esp32C3System, Esp32C3Systimer, Esp32C3Timg,
-    Esp32C3Uart, Esp32ClicController, Esp32ClicIntMtxMmio, Esp32ClicMmio, Esp32ClicState,
-    Esp32Extmem, Esp32GpioInputHandle, Esp32I2cAnaMst, Esp32IntMtxMmio, Esp32LpTimer, Esp32LpWdt,
-    Esp32Pcr, Esp32PhyStub, Esp32PlicController, Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu,
-    Esp32Rng, Esp32SmpBootState, Esp32WifiMac, Esp32XtensaIntController, Esp32XtensaIntMatrixMmio,
+    Esp32C3Efuse, Esp32C3Gpio, Esp32C3I2c, Esp32C3IntController, Esp32C3IntMatrixLayout,
+    Esp32C3IntMatrixMmio, Esp32C3IntMatrixState, Esp32C3RtcCntl, Esp32C3Spi, Esp32C3System,
+    Esp32C3Systimer, Esp32C3Timg, Esp32C3Uart, Esp32ClicController, Esp32ClicIntMtxMmio,
+    Esp32ClicMmio, Esp32ClicState, Esp32Extmem, Esp32GpioInputHandle, Esp32GpioLayout,
+    Esp32I2cAnaMst, Esp32IntMtxMmio, Esp32LpTimer, Esp32LpWdt, Esp32Pcr, Esp32PcrLayout,
+    Esp32PhyStub, Esp32PlicController, Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, Esp32Rng,
+    Esp32SmpBootState, Esp32WifiMac, Esp32XtensaIntController, Esp32XtensaIntMatrixMmio,
     Esp32XtensaIntMatrixState, ExtmemVariant, encode_rom_stub, encode_xtensa_j,
     encode_xtensa_rom_stub,
 };
@@ -177,16 +178,23 @@ impl SocBuilder {
                 space.register_peripheral(0xE000_EF30, 0x20, Box::new(FpuMmio::new(state.clone())));
                 Box::new(ArmNvicController::new(state))
             }
-            IntcConfig::Esp32c3IntMatrix => {
+            IntcConfig::Esp32c2IntMatrix | IntcConfig::Esp32c3IntMatrix => {
                 let base = match &config.intc_base {
                     Some(raw) => parse_u64_addr(raw)?,
                     None => 0x600C_2000,
+                };
+                let layout = if config.intc == IntcConfig::Esp32c2IntMatrix {
+                    Esp32C3IntMatrixLayout::C2
+                } else {
+                    Esp32C3IntMatrixLayout::C3
                 };
                 let state = Esp32C3IntMatrixState::shared();
                 space.register_peripheral(
                     base,
                     0x1000,
-                    Box::new(Esp32C3IntMatrixMmio::new("INT_MATRIX", state.clone())),
+                    Box::new(
+                        Esp32C3IntMatrixMmio::new("INT_MATRIX", state.clone()).with_layout(layout),
+                    ),
                 );
                 Box::new(Esp32C3IntController::new(state))
             }
@@ -226,11 +234,20 @@ impl SocBuilder {
                     Some(raw) => parse_u64_addr(raw)?,
                     None => 0x2080_0000,
                 };
+                let status_base = match config.id.as_str() {
+                    "esp32c61" => 0x108,
+                    "esp32p4" => 0x200,
+                    "esp32s31" => 0x2A8,
+                    _ => 0x150,
+                };
                 let state = Esp32ClicState::shared();
                 space.register_peripheral(
                     mtx_base,
                     0x1000,
-                    Box::new(Esp32ClicIntMtxMmio::new("INT_MATRIX", state.clone())),
+                    Box::new(
+                        Esp32ClicIntMtxMmio::new("INT_MATRIX", state.clone())
+                            .with_status_base(status_base),
+                    ),
                 );
                 space.register_peripheral(
                     clic_base,
@@ -766,6 +783,12 @@ fn build_peripheral(
                 }
                 Esp32C3System::with_sw_irqs(&p.name, sw_irqs)
             };
+            if p.params.contains_key("pll_max_hz") || p.params.contains_key("pll_apb_hz") {
+                sys = sys.with_pll_clocks(
+                    param_u64(p, "pll_max_hz", 160_000_000),
+                    param_u64(p, "pll_apb_hz", 80_000_000),
+                );
+            }
             if let Some(boot) = smp_boot {
                 sys = sys.with_smp_boot(boot.clone());
             }
@@ -814,6 +837,22 @@ fn build_peripheral(
             {
                 pcr = pcr.with_spll_mhz(mhz as u32);
             }
+            if matches!(
+                p.params.get("layout").map(|s| s.as_str()),
+                Some("v2") | Some("V2")
+            ) {
+                pcr = pcr.with_layout(Esp32PcrLayout::V2);
+            }
+            if let Some(raw) = p.params.get("cpu_freq_offset")
+                && let Ok(off) = parse_u64_addr(raw)
+            {
+                pcr = pcr.with_cpu_freq_offset(off);
+            }
+            if let Some(raw) = p.params.get("bus_clk_update_offset")
+                && let Ok(off) = parse_u64_addr(raw)
+            {
+                pcr = pcr.with_bus_clk_update_offset(off);
+            }
             Ok(Box::new(pcr))
         }
         "esp32.pmu" => Ok(Box::new(Esp32Pmu::new(&p.name))),
@@ -861,7 +900,11 @@ fn build_peripheral(
         ))),
         "esp32c3.gpio" => {
             let num_pins = param_u64(p, "num_pins", default_esp32_pins as u64) as usize;
-            let mut gpio = Esp32C3Gpio::with_num_pins(&p.name, p.irq, num_pins);
+            let layout = match p.params.get("layout").map(|s| s.as_str()) {
+                Some("v2") | Some("V2") => Esp32GpioLayout::V2,
+                _ => Esp32GpioLayout::V1,
+            };
+            let mut gpio = Esp32C3Gpio::with_num_pins(&p.name, p.irq, num_pins).with_layout(layout);
             if let Some(listeners) = devices.gpio_listeners.remove(&p.name) {
                 for (pin, listener) in listeners {
                     gpio.add_listener(pin, listener);

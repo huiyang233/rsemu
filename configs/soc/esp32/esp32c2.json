@@ -3,7 +3,7 @@
   "name": "ESP32-C2",
   "arch": "riscv32",
   "cpu_profile": "rv32imc",
-  "intc": "esp32c3_int_matrix",
+  "intc": "esp32c2_int_matrix",
   "entry_addr": "0x40380000",
   "cpu_clock_domain": "cpu",
   "default_clocks": {
@@ -135,13 +135,15 @@
       "ip": "esp32c3.uart",
       "base": "0x60000000",
       "size": "0x400",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 17
     },
     {
       "name": "GPIO",
       "ip": "esp32c3.gpio",
       "base": "0x60004000",
-      "size": "0x800"
+      "size": "0x800",
+      "irq": 13
     },
     {
       "name": "RTC_CNTL",
@@ -155,6 +157,8 @@
       "base": "0x60008800",
       "size": "0x800",
       "params": {
+        "word_0x040": "0x00123456",
+        "word_0x044": "0x00000200",
         "word_0x048": "0x00010000"
       }
     },
@@ -163,21 +167,24 @@
       "ip": "esp32c3.uart",
       "base": "0x60010000",
       "size": "0x400",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 18
     },
     {
       "name": "I2C0",
       "ip": "esp32c3.i2c",
       "base": "0x60013000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 22
     },
     {
       "name": "TIMG0",
       "ip": "esp32c3.timg",
       "base": "0x6001F000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 23
     },
     {
       "name": "SYSTIMER",
@@ -185,9 +192,9 @@
       "base": "0x60023000",
       "size": "0x1000",
       "irqs": [
-        null,
-        null,
-        null
+        26,
+        27,
+        28
       ]
     },
     {
@@ -195,19 +202,36 @@
       "ip": "esp32c3.spi",
       "base": "0x60024000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 16
+    },
+    {
+      "name": "RNG",
+      "ip": "esp32.rng",
+      "base": "0x60026000",
+      "size": "0x1000",
+      "params": {
+        "data_offset": "0x0B0"
+      }
     },
     {
       "name": "I2C_ANA_MST",
       "ip": "esp32.i2c_ana_mst",
       "base": "0x6004E840",
-      "size": "0x100"
+      "size": "0x100",
+      "params": {
+        "cal_done_offset": "0x00"
+      }
     },
     {
       "name": "SYSTEM",
       "ip": "esp32c3.system",
       "base": "0x600C0000",
-      "size": "0x1000"
+      "size": "0x1000",
+      "params": {
+        "pll_max_hz": "120000000",
+        "pll_apb_hz": "40000000"
+      }
     }
   ],
   "intc_base": "0x600C2000",

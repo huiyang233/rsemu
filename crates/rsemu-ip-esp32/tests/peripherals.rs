@@ -939,6 +939,106 @@ fn esp32_rom_wifi_and_c_helper_stubs() {
 }
 
 #[test]
+fn gpio_v2_offsets_and_pcpu_int_status() {
+    use rsemu_ip_esp32::{
+        Esp32C3Gpio, Esp32ClicController, Esp32ClicIntMtxMmio, Esp32ClicState, Esp32GpioLayout,
+    };
+
+    let mut gpio = Esp32C3Gpio::with_num_pins("GPIO", Some(31), 29).with_layout(Esp32GpioLayout::V2);
+    let h = gpio.input_handle();
+    let state = Esp32ClicState::shared();
+    let mut intc = Esp32ClicController::new(state.clone());
+    let mut mtx = Esp32ClicIntMtxMmio::new("INT_MATRIX", state).with_status_base(0x150);
+    let mut clocks = ClockTree::new();
+    let mut sched = EventScheduler::new();
+    let mut stop = false;
+
+    h.set_pin(3, true);
+    {
+        let mut ctx = SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+        // V2 IN0 is at 0x64 (not 0x3C), ENABLE is at 0x34/0x38/0x3C.
+        assert_eq!(gpio.read(0x64, AccessWidth::Word, &mut ctx) & (1 << 3), 1 << 3);
+        assert_eq!(gpio.read(0x3C, AccessWidth::Word, &mut ctx), 0);
+        // Configure GPIO3 rising-edge IRQ at V2 PIN3 offset 0xD4 + 3*4 = 0xE0.
+        gpio.write(0xD4 + 3 * 4, AccessWidth::Word, (1 << 13) | (1 << 7), &mut ctx);
+    }
+    h.set_pin(3, false);
+    {
+        let mut ctx = SimContext::new(10, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+        gpio.poll_external(&mut ctx);
+    }
+    h.set_pin(3, true);
+    {
+        let mut ctx = SimContext::new(20, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+        gpio.poll_external(&mut ctx);
+        assert_eq!(gpio.read(0x74, AccessWidth::Word, &mut ctx) & (1 << 3), 1 << 3); // STATUS
+        assert_eq!(gpio.read(0xA4, AccessWidth::Word, &mut ctx) & (1 << 3), 1 << 3); // PCPU_INT
+        // CLIC INT_MTX CORE_0_INTR_STATUS[0] at 0x150 mirrors source 31.
+        assert_eq!(mtx.read(0x150, AccessWidth::Word, &mut ctx) & (1 << 31), 1 << 31);
+        gpio.write(0x7C, AccessWidth::Word, 1 << 3, &mut ctx); // STATUS_W1TC
+        assert_eq!(gpio.read(0x74, AccessWidth::Word, &mut ctx), 0);
+        assert_eq!(gpio.read(0xA4, AccessWidth::Word, &mut ctx), 0);
+    }
+}
+
+#[test]
+fn c2_int_matrix_offsets_and_clic_status_base() {
+    use rsemu_ip_esp32::{
+        Esp32C3IntMatrixLayout, Esp32ClicController, Esp32ClicIntMtxMmio, Esp32ClicState,
+    };
+
+    let state = Esp32C3IntMatrixState::shared();
+    let mut intc = Esp32C3IntController::new(state.clone());
+    let mut mmio = Esp32C3IntMatrixMmio::new("INT_MATRIX", state).with_layout(Esp32C3IntMatrixLayout::C2);
+    let mut clocks = ClockTree::new();
+    let mut sched = EventScheduler::new();
+    let mut stop = false;
+    {
+        let mut ctx = SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+        // ESP32-C2 maps source 23 (TG0_T0_LEVEL) -> line 17, enable @ 0x0B8, pri(17) @ 0x0C8+17*4, thresh @ 0x148.
+        mmio.write(23 * 4, AccessWidth::Word, 17, &mut ctx);
+        mmio.write(0x0B8, AccessWidth::Word, 1 << 17, &mut ctx);
+        mmio.write(0x0C8 + 17 * 4, AccessWidth::Word, 3, &mut ctx);
+        mmio.write(0x148, AccessWidth::Word, 1, &mut ctx);
+        assert_eq!(mmio.read(0x0B8, AccessWidth::Word, &mut ctx), 1 << 17);
+        assert_eq!(mmio.read(0x0C8 + 17 * 4, AccessWidth::Word, &mut ctx), 3);
+    }
+    intc.raise_irq(23);
+    assert_eq!(intc.next_pending().map(|p| p.number), Some(17));
+    {
+        let mut ctx = SimContext::new(10, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+        assert_eq!(mmio.read(0x0AC, AccessWidth::Word, &mut ctx), 1 << 23); // INTR_STATUS_0
+        assert_eq!(mmio.read(0x0C4, AccessWidth::Word, &mut ctx), 1 << 17); // CPU_INT_EIP_STATUS
+    }
+
+    // Verify CLIC status_base=0x108 (ESP32-C61) exposes source 46 in word 1.
+    let cstate = Esp32ClicState::shared();
+    let mut cintc = Esp32ClicController::new(cstate.clone());
+    let mut cmtx = Esp32ClicIntMtxMmio::new("INT_MATRIX", cstate).with_status_base(0x108);
+    cintc.raise_irq(46);
+    let mut ctx = SimContext::new(20, &mut clocks, &mut sched, &mut cintc, PeriphId(0), &mut stop, None);
+    assert_eq!(cmtx.read(0x10C, AccessWidth::Word, &mut ctx), 1 << (46 - 32));
+}
+
+#[test]
+fn systimer_comp0_load_arms_at_0x50() {
+    use rsemu_ip_esp32::Esp32C3Systimer;
+
+    let mut st = Esp32C3Systimer::new("SYSTIMER", [Some(37), None, None]);
+    let mut clocks = ClockTree::new();
+    let mut sched = EventScheduler::new();
+    let mut intc = NullInterruptController;
+    let mut stop = false;
+    {
+        let mut ctx = SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+        st.write(0x34, AccessWidth::Word, (1 << 30) | 16_000, &mut ctx); // TARGET0_CONF: 1ms periodic
+        st.write(0x50, AccessWidth::Word, 1, &mut ctx); // COMP0_LOAD @ 0x50
+        st.write(0x00, AccessWidth::Word, (1 << 31) | (1 << 24), &mut ctx); // TARGET0_WORK_EN
+    }
+    assert_eq!(sched.next_fire_time(), Some(1_000_000_000));
+}
+
+#[test]
 fn esp32_extmem_c3_s3_and_l1cache_semantics() {
     let mut clocks = ClockTree::new();
     let mut sched = EventScheduler::new();

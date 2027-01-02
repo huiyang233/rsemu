@@ -1,6 +1,7 @@
 //! Execution engine, basic-block cache, CSR bank, and trap logic for `InterpRiscv32`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use rsemu_core::{AccessWidth, RunContext, StepOutcome, StopReason};
 
@@ -43,6 +44,8 @@ pub(crate) struct CsrState {
     pub has_f: bool,
     pub mie: u32,
     pub mtvec: u32,
+    pub mtvt: u32,
+    pub mintstatus: u32,
     pub mscratch: u32,
     pub mepc: u32,
     pub mcause: u32,
@@ -68,6 +71,8 @@ impl CsrState {
             has_f: profile.has_f(),
             mie: 0,
             mtvec: 0,
+            mtvt: 0,
+            mintstatus: 0,
             mscratch: 0,
             mepc: 0,
             mcause: 0,
@@ -116,6 +121,7 @@ impl CsrState {
             0x304 => self.mie,
             0x305 => self.mtvec,
             0x306 => self.mcounteren,
+            0x307 => self.mtvt,
             0x30A => self.menvcfg,
             0x31A => self.menvcfgh,
             0x320 => self.mcountinhibit,
@@ -133,6 +139,7 @@ impl CsrState {
             0xB02 | 0xC02 => live_retired.wrapping_add_signed(self.instret_offset) as u32,
             0xB82 | 0xC82 => (live_retired.wrapping_add_signed(self.instret_offset) >> 32) as u32,
             0xF11..=0xF15 => 0, // mvendorid, marchid, mimpid, mhartid, mconfigptr
+            0xFB1 => self.mintstatus, // CLIC mintstatus (mil in bits 31:24)
             _ if is_aux_csr(addr) => self.aux.get(&addr).copied().unwrap_or(0),
             _ => {
                 tracing::debug!(
@@ -167,10 +174,18 @@ impl CsrState {
                 };
                 self.mstatus = (val & writable) | MSTATUS_MPP_MACHINE;
             }
-            0x301 | 0xF11..=0xF15 => {} // read-only
+            0x301 | 0xF11..=0xF15 | 0xFB1 => {} // read-only
             0x304 => self.mie = val,
-            0x305 => self.mtvec = val & !0x2,
+            // WARL: direct (0), vectored (1), and CLIC (3) modes are valid; reserved 2 maps to 0.
+            0x305 => {
+                self.mtvec = if (val & 0x3) == 0x2 {
+                    val & !0x2
+                } else {
+                    val
+                };
+            }
             0x306 => self.mcounteren = val,
+            0x307 => self.mtvt = val & !0x3F,
             0x30A => self.menvcfg = val,
             0x31A => self.menvcfgh = val,
             0x320 => self.mcountinhibit = val,
@@ -239,6 +254,7 @@ pub(crate) struct ExecEngine {
     pub csrs: CsrState,
     pub mem: FastMem,
     pub active_irqs: Vec<u32>,
+    pub offered_clic_level: AtomicU8,
     pub reservation: Option<u32>,
     pub retired: u64,
     arena: Vec<RvOp>,
@@ -260,6 +276,7 @@ impl ExecEngine {
             csrs: CsrState::new(profile),
             mem,
             active_irqs: Vec::new(),
+            offered_clic_level: AtomicU8::new(0),
             reservation: None,
             retired: 0,
             arena: Vec::with_capacity(4096),
@@ -276,6 +293,7 @@ impl ExecEngine {
         self.pc = entry_addr;
         self.csrs.reset(self.profile);
         self.active_irqs.clear();
+        self.offered_clic_level.store(0, Ordering::Relaxed);
         self.reservation = None;
         self.retired = 0;
         self.invalidate_blocks();
@@ -371,7 +389,12 @@ impl ExecEngine {
         if self.csrs.mtvec == 0 {
             return false;
         }
-        self.enter_trap(cause, epc, tval, self.csrs.mtvec & !0x3);
+        let base = if (self.csrs.mtvec & 0x3) == 0x3 {
+            self.csrs.mtvec & !0x3F
+        } else {
+            self.csrs.mtvec & !0x3
+        };
+        self.enter_trap(cause, epc, tval, base);
         true
     }
 
@@ -381,13 +404,38 @@ impl ExecEngine {
         if mtvec == 0 {
             return false;
         }
-        let base = mtvec & !0x3;
-        let target = if (mtvec & 0x3) == 1 {
-            base.wrapping_add(exc_num.saturating_mul(4))
-        } else {
-            base
+        let is_clic = (mtvec & 0x3) == 0x3;
+        let target = match mtvec & 0x3 {
+            0x1 => (mtvec & !0x3).wrapping_add(exc_num.saturating_mul(4)),
+            0x3 if self.csrs.mtvt != 0 => {
+                // RISC-V CLIC hardware-vectored table stores 32-bit handler pointers at mtvt + 4 * id.
+                let slot_addr = self.csrs.mtvt.wrapping_add(exc_num.saturating_mul(4));
+                let mut buf = [0u8; 4];
+                if self.mem.read_mem(slot_addr, &mut buf).is_ok() {
+                    let handler = u32::from_le_bytes(buf) & !0x1;
+                    if handler != 0 {
+                        handler
+                    } else {
+                        mtvec & !0x3F
+                    }
+                } else {
+                    mtvec & !0x3F
+                }
+            }
+            0x3 => mtvec & !0x3F,
+            _ => mtvec & !0x3,
         };
-        self.enter_trap((1u32 << 31) | exc_num, self.pc, self.csrs.mtval, target);
+        let mcause = if is_clic {
+            // RISC-V CLIC spec: save prev mil/mpie/mpp in mcause and update mintstatus.mil.
+            let prev_mil = (self.csrs.mintstatus >> 24) & 0xFF;
+            let prev_mpie = u32::from((self.csrs.mstatus & MSTATUS_MIE) != 0);
+            let new_mil = self.offered_clic_level.load(Ordering::Relaxed);
+            self.csrs.mintstatus = u32::from(new_mil) << 24;
+            (1u32 << 31) | (3u32 << 28) | (prev_mpie << 27) | (prev_mil << 16) | (exc_num & 0x0FFF)
+        } else {
+            (1u32 << 31) | exc_num
+        };
+        self.enter_trap(mcause, self.pc, self.csrs.mtval, target);
         self.active_irqs.push(exc_num);
         true
     }
@@ -1243,6 +1291,10 @@ impl ExecEngine {
                             next |= MSTATUS_MIE;
                         }
                         self.csrs.mstatus = next | MSTATUS_MPIE | MSTATUS_MPP_MACHINE;
+                        if (self.csrs.mtvec & 0x3) == 0x3 {
+                            // RISC-V CLIC spec: restore mintstatus.mil from mcause.mpil (bits 23:16).
+                            self.csrs.mintstatus = ((self.csrs.mcause >> 16) & 0xFF) << 24;
+                        }
                         pc = self.csrs.mepc;
                         self.reservation = None;
                         if !self.active_irqs.is_empty()

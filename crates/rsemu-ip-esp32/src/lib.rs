@@ -25,10 +25,12 @@ pub mod xtensa_int_matrix;
 pub use clic::{Esp32ClicController, Esp32ClicIntMtxMmio, Esp32ClicMmio, Esp32ClicState};
 pub use efuse::Esp32C3Efuse;
 pub use extmem::{Esp32Extmem, ExtmemVariant};
-pub use gpio::{Esp32C3Gpio, Esp32GpioInputHandle};
+pub use gpio::{Esp32C3Gpio, Esp32GpioInputHandle, Esp32GpioLayout};
 pub use i2c::Esp32C3I2c;
-pub use int_matrix::{Esp32C3IntController, Esp32C3IntMatrixMmio, Esp32C3IntMatrixState};
-pub use pcr_pmu::{Esp32I2cAnaMst, Esp32LpTimer, Esp32LpWdt, Esp32Pcr, Esp32Pmu};
+pub use int_matrix::{
+    Esp32C3IntController, Esp32C3IntMatrixLayout, Esp32C3IntMatrixMmio, Esp32C3IntMatrixState,
+};
+pub use pcr_pmu::{Esp32I2cAnaMst, Esp32LpTimer, Esp32LpWdt, Esp32Pcr, Esp32PcrLayout, Esp32Pmu};
 pub use phy_stub::Esp32PhyStub;
 pub use plic::{Esp32IntMtxMmio, Esp32PlicController, Esp32PlicMxMmio, Esp32PlicState};
 pub use rng::Esp32Rng;

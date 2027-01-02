@@ -18,6 +18,7 @@ pub enum SocArchConfig {
 #[serde(rename_all = "snake_case")]
 pub enum IntcConfig {
     ArmNvic,
+    Esp32c2IntMatrix,
     Esp32c3IntMatrix,
     Esp32Plic,
     Esp32Clic,
