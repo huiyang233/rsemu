@@ -8,7 +8,7 @@ use rsemu_core::{
 
 use rsemu_ip_esp32::{
     Esp32C3Gpio, Esp32C3I2c, Esp32C3IntController, Esp32C3IntMatrixMmio, Esp32C3IntMatrixState,
-    Esp32C3Spi, Esp32C3Systimer, Esp32C3Timg, Esp32C3Uart,
+    Esp32C3Spi, Esp32C3Systimer, Esp32C3Timg, Esp32C3Uart, Esp32Extmem, ExtmemVariant,
 };
 
 struct BufUart {
@@ -930,6 +930,106 @@ fn esp32_rom_wifi_and_c_helper_stubs() {
         ("ffssi2", 44usize),
     ];
     for (name, len) in expected {
+        let code = rsemu_ip_esp32::encode_rom_stub(name).unwrap();
+        assert_eq!(code.len(), len, "unexpected size for ROM stub '{name}'");
+        assert_eq!(code.len() % 4, 0);
+        let last = u32::from_le_bytes(code[code.len() - 4..].try_into().unwrap());
+        assert_eq!(last, 0x0000_8067, "stub '{name}' should end with ret");
+    }
+}
+
+#[test]
+fn esp32_extmem_c3_s3_and_l1cache_semantics() {
+    let mut clocks = ClockTree::new();
+    let mut sched = EventScheduler::new();
+    let mut intc = NullInterruptController;
+    let mut stop = false;
+    let mut ctx = SimContext::new(
+        0,
+        &mut clocks,
+        &mut sched,
+        &mut intc,
+        PeriphId(0),
+        &mut stop,
+        None,
+    );
+
+    // Variant parsing
+    assert_eq!(ExtmemVariant::from_param("c3").unwrap(), ExtmemVariant::C3);
+    assert_eq!(ExtmemVariant::from_param("s3").unwrap(), ExtmemVariant::S3);
+    assert_eq!(
+        ExtmemVariant::from_param("l1cache").unwrap(),
+        ExtmemVariant::L1Cache
+    );
+    assert_eq!(
+        ExtmemVariant::from_param("esp32h2").unwrap(),
+        ExtmemVariant::L1Cache
+    );
+    assert!(ExtmemVariant::from_param("unknown").is_err());
+
+    // ESP32-C3: CACHE_STATE idle, ICACHE_CTRL RW, SYNC/LOCK auto-complete, REG_DATE RO
+    let mut c3 = Esp32Extmem::new("EXTMEM", ExtmemVariant::C3);
+    assert_eq!(c3.variant(), ExtmemVariant::C3);
+    assert_eq!(c3.read(0x000, AccessWidth::Word, &mut ctx), 0);
+    assert_eq!(c3.read(0x004, AccessWidth::Word, &mut ctx), 3);
+    assert_eq!(c3.read(0x0B0, AccessWidth::Word, &mut ctx), 1);
+    assert_eq!(c3.read(0x3FC, AccessWidth::Word, &mut ctx), 0x0200_7160);
+    // RO CACHE_STATE ignores writes
+    c3.write(0x0B0, AccessWidth::Word, 0, &mut ctx);
+    assert_eq!(c3.read(0x0B0, AccessWidth::Word, &mut ctx), 1);
+    // Sub-word access on ICACHE_CTRL & VADDR
+    c3.write(0x000, AccessWidth::Byte, 1, &mut ctx);
+    assert_eq!(c3.read(0x000, AccessWidth::Word, &mut ctx), 1);
+    assert_eq!(c3.read(0x000, AccessWidth::Byte, &mut ctx), 1);
+    c3.write(0x054, AccessWidth::Word, 0x4200_1000, &mut ctx);
+    assert_eq!(c3.read(0x054, AccessWidth::Word, &mut ctx), 0x4200_1000);
+    // Trigger SYNC/LOCK/PRELOAD -> trigger bits clear, DONE bit stays 1
+    c3.write(0x028, AccessWidth::Word, 1, &mut ctx);
+    assert_eq!(c3.read(0x028, AccessWidth::Word, &mut ctx), 1 << 1);
+    c3.write(0x01C, AccessWidth::Word, 0x3, &mut ctx);
+    assert_eq!(c3.read(0x01C, AccessWidth::Word, &mut ctx), 1 << 2);
+    c3.write(0x034, AccessWidth::Word, 0x1, &mut ctx);
+    assert_eq!(c3.read(0x034, AccessWidth::Word, &mut ctx), 1 << 1);
+    // Reset restores defaults
+    c3.reset();
+    assert_eq!(c3.read(0x000, AccessWidth::Word, &mut ctx), 0);
+    assert_eq!(c3.read(0x054, AccessWidth::Word, &mut ctx), 0x4200_0000);
+
+    // ESP32-S3: CACHE_STATE @ 0x130 reports ICACHE_STATE[11:0]=1 & DCACHE_STATE[23:12]=1
+    let mut s3 = Esp32Extmem::new("EXTMEM", ExtmemVariant::S3);
+    assert_eq!(s3.read(0x130, AccessWidth::Word, &mut ctx), 0x0000_1001);
+    s3.write(0x130, AccessWidth::Word, 0, &mut ctx);
+    assert_eq!(s3.read(0x130, AccessWidth::Word, &mut ctx), 0x0000_1001);
+    // DCACHE_SYNC_CTRL (0x044) & ICACHE_SYNC_CTRL (0x0DC)
+    s3.write(0x044, AccessWidth::Word, 0x7, &mut ctx);
+    assert_eq!(s3.read(0x044, AccessWidth::Word, &mut ctx), 1 << 3);
+    s3.write(0x0DC, AccessWidth::Word, 0x1, &mut ctx);
+    assert_eq!(s3.read(0x0DC, AccessWidth::Word, &mut ctx), 1 << 1);
+    assert_eq!(s3.read(0x3FC, AccessWidth::Word, &mut ctx), 0x0210_1040);
+
+    // ESP32-C6 / H2: L1Cache reset defaults & SYNC/LOCK/PRELOAD auto-completion
+    let mut l1 = Esp32Extmem::new("EXTMEM", ExtmemVariant::L1Cache);
+    assert_eq!(l1.read(0x018, AccessWidth::Word, &mut ctx), 0x20);
+    assert_eq!(l1.read(0x01C, AccessWidth::Word, &mut ctx), 0x4);
+    assert_eq!(l1.read(0x09C, AccessWidth::Word, &mut ctx), 0x3F);
+    l1.write(0x088, AccessWidth::Word, 0x3, &mut ctx);
+    assert_eq!(l1.read(0x088, AccessWidth::Word, &mut ctx), 1 << 2);
+    l1.write(0x098, AccessWidth::Word, 0xF, &mut ctx);
+    assert_eq!(l1.read(0x098, AccessWidth::Word, &mut ctx), 1 << 4);
+    l1.write(0x0D8, AccessWidth::Word, 0x1, &mut ctx);
+    assert_eq!(l1.read(0x0D8, AccessWidth::Word, &mut ctx), 1 << 1);
+    // Write-only INT_CLR reads back 0
+    l1.write(0x228, AccessWidth::Word, 0xFF, &mut ctx);
+    assert_eq!(l1.read(0x228, AccessWidth::Word, &mut ctx), 0);
+}
+
+#[test]
+fn esp32_rom_cache_stubs() {
+    for (name, len) in [
+        ("ret_32", 8usize),
+        ("cache_enable_icache_c3", 28usize),
+        ("cache_disable_icache_c3", 24usize),
+    ] {
         let code = rsemu_ip_esp32::encode_rom_stub(name).unwrap();
         assert_eq!(code.len(), len, "unexpected size for ROM stub '{name}'");
         assert_eq!(code.len() % 4, 0);

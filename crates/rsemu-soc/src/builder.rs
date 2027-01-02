@@ -20,10 +20,11 @@ use rsemu_ip_esp32::{
     Esp32C3Efuse, Esp32C3Gpio, Esp32C3I2c, Esp32C3IntController, Esp32C3IntMatrixMmio,
     Esp32C3IntMatrixState, Esp32C3RtcCntl, Esp32C3Spi, Esp32C3System, Esp32C3Systimer, Esp32C3Timg,
     Esp32C3Uart, Esp32ClicController, Esp32ClicIntMtxMmio, Esp32ClicMmio, Esp32ClicState,
-    Esp32GpioInputHandle, Esp32I2cAnaMst, Esp32IntMtxMmio, Esp32LpTimer, Esp32LpWdt, Esp32Pcr,
-    Esp32PhyStub, Esp32PlicController, Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, Esp32Rng,
-    Esp32SmpBootState, Esp32WifiMac, Esp32XtensaIntController, Esp32XtensaIntMatrixMmio,
-    Esp32XtensaIntMatrixState, encode_rom_stub, encode_xtensa_j, encode_xtensa_rom_stub,
+    Esp32Extmem, Esp32GpioInputHandle, Esp32I2cAnaMst, Esp32IntMtxMmio, Esp32LpTimer, Esp32LpWdt,
+    Esp32Pcr, Esp32PhyStub, Esp32PlicController, Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu,
+    Esp32Rng, Esp32SmpBootState, Esp32WifiMac, Esp32XtensaIntController, Esp32XtensaIntMatrixMmio,
+    Esp32XtensaIntMatrixState, ExtmemVariant, encode_rom_stub, encode_xtensa_j,
+    encode_xtensa_rom_stub,
 };
 use rsemu_ip_stm32::{
     AdcInputHandle, AdcVariant, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle, FpuMmio,
@@ -828,6 +829,13 @@ fn build_peripheral(
                 mst = mst.with_cal_done_offset(off);
             }
             Ok(Box::new(mst))
+        }
+        "esp32.extmem" => {
+            let variant = match p.params.get("variant") {
+                Some(raw) => ExtmemVariant::from_param(raw)?,
+                None => ExtmemVariant::C3,
+            };
+            Ok(Box::new(Esp32Extmem::new(&p.name, variant)))
         }
         "esp32c3.efuse" => {
             let mut words = HashMap::new();

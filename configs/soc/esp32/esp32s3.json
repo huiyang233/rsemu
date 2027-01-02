@@ -504,6 +504,15 @@
         81,
         82
       ]
+    },
+    {
+      "name": "EXTMEM",
+      "ip": "esp32.extmem",
+      "base": "0x600C4000",
+      "size": "0x400",
+      "params": {
+        "variant": "s3"
+      }
     }
   ]
 }

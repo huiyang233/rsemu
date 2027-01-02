@@ -21,6 +21,38 @@ pub fn encode_rom_stub(kind: &str) -> Result<Vec<u8>, String> {
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect()),
+        // addi a0, zero, 32; ret (8 bytes; default cache line size in bytes)
+        "ret_32" => Ok([0x0200_0513u32, 0x0000_8067u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()),
+        // ESP32-C3 Cache_Enable_ICache / Cache_Resume_ICache:
+        // sets EXTMEM_ICACHE_CTRL.ICACHE_ENABLE (0x600C_4000 |= 1), clears ICACHE_CTRL1 (0x600C_4004 = 0), returns 0.
+        "cache_enable_icache_c3" => Ok([
+            0x600C_42B7u32, // lui  t0, 0x600c4
+            0x0002_A303u32, // lw   t1, 0(t0)
+            0x0013_6313u32, // ori  t1, t1, 1
+            0x0062_A023u32, // sw   t1, 0(t0)
+            0x0002_A223u32, // sw   zero, 4(t0)
+            0x0000_0513u32, // addi a0, zero, 0
+            0x0000_8067u32, // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()),
+        // ESP32-C3 Cache_Disable_ICache / Cache_Suspend_ICache:
+        // clears EXTMEM_ICACHE_CTRL.ICACHE_ENABLE (0x600C_4000 &= ~1), returns 0.
+        "cache_disable_icache_c3" => Ok([
+            0x600C_42B7u32, // lui  t0, 0x600c4
+            0x0002_A303u32, // lw   t1, 0(t0)
+            0xFFE3_7313u32, // andi t1, t1, -2
+            0x0062_A023u32, // sw   t1, 0(t0)
+            0x0000_0513u32, // addi a0, zero, 0
+            0x0000_8067u32, // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()),
         // beq a0, zero, +12; addi a0, a0, -1; bne a0, zero, -4; ret (16 bytes)
         "delay_us" => Ok([
             0x0005_0663u32,

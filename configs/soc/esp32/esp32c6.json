@@ -104,6 +104,66 @@
     {
       "addr": "0x40000018",
       "kind": "reset_reason"
+    },
+    {
+      "addr": "0x40000028",
+      "kind": "ets_printf"
+    },
+    {
+      "addr": "0x40000078",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000628",
+      "kind": "ret_32"
+    },
+    {
+      "addr": "0x4000062c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000634",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000648",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000064c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000690",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000694",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000698",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000069c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006a0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006a4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006a8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006b4",
+      "kind": "ret_zero"
     }
   ],
   "peripherals": [
@@ -223,6 +283,15 @@
       "size": "0x400",
       "params": {
         "data_offset": "0x08"
+      }
+    },
+    {
+      "name": "EXTMEM",
+      "ip": "esp32.extmem",
+      "base": "0x600C8000",
+      "size": "0x400",
+      "params": {
+        "variant": "l1cache"
       }
     }
   ],

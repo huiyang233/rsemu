@@ -4,6 +4,7 @@
 
 pub mod clic;
 pub mod efuse;
+pub mod extmem;
 pub mod gpio;
 pub mod i2c;
 pub mod int_matrix;
@@ -23,6 +24,7 @@ pub mod xtensa_int_matrix;
 
 pub use clic::{Esp32ClicController, Esp32ClicIntMtxMmio, Esp32ClicMmio, Esp32ClicState};
 pub use efuse::Esp32C3Efuse;
+pub use extmem::{Esp32Extmem, ExtmemVariant};
 pub use gpio::{Esp32C3Gpio, Esp32GpioInputHandle};
 pub use i2c::Esp32C3I2c;
 pub use int_matrix::{Esp32C3IntController, Esp32C3IntMatrixMmio, Esp32C3IntMatrixState};

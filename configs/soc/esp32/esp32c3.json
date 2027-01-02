@@ -134,6 +134,54 @@
     {
       "addr": "0x40000018",
       "kind": "reset_reason"
+    },
+    {
+      "addr": "0x40000040",
+      "kind": "ets_printf"
+    },
+    {
+      "addr": "0x40000084",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400004b0",
+      "kind": "ret_32"
+    },
+    {
+      "addr": "0x400004c8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400004d4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000051c",
+      "kind": "cache_disable_icache_c3"
+    },
+    {
+      "addr": "0x40000520",
+      "kind": "cache_enable_icache_c3"
+    },
+    {
+      "addr": "0x40000524",
+      "kind": "cache_disable_icache_c3"
+    },
+    {
+      "addr": "0x40000528",
+      "kind": "cache_enable_icache_c3"
+    },
+    {
+      "addr": "0x4000052c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000530",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000548",
+      "kind": "ret_zero"
     }
   ],
   "peripherals": [
@@ -260,6 +308,15 @@
         52,
         53
       ]
+    },
+    {
+      "name": "EXTMEM",
+      "ip": "esp32.extmem",
+      "base": "0x600C4000",
+      "size": "0x400",
+      "params": {
+        "variant": "c3"
+      }
     }
   ],
   "intc_base": "0x600C2000",
