@@ -14,6 +14,8 @@ pub mod display;
 pub mod i2c;
 pub mod input;
 pub mod led;
+pub mod links;
+pub mod rf;
 pub mod shared;
 pub mod spi;
 pub mod ssd1306;
@@ -23,6 +25,14 @@ pub use display::{St7789, St7789Core};
 pub use i2c::{I2cBusMux, I2cEeprom, Tmp102};
 pub use input::{Button, Potentiometer, PotentiometerHandle};
 pub use led::{Led, LedHandle};
+pub use links::{
+    GpioWire, GpioWireHandle, GpioWireStats, UartCrossLink, UartLinkConfig, UartLinkEndpoint,
+    UartLinkStats,
+};
+pub use rf::{
+    Nrf24Config, Nrf24Handle, Nrf24l01, RfMedium, RfMediumConfig, RfMediumStats, RfModulation,
+    RfPacket,
+};
 pub use shared::SharedDevice;
 pub use spi::{LoopbackSpi, LoopbackSpiHandle, SpiBusMux, SpiFlash};
 pub use ssd1306::{Ssd1306Core, Ssd1306I2c};
