@@ -147,7 +147,9 @@ def rebuild_sources(selected_cases: list[dict], idf_path: str, idf_tools_path: s
     seen: set[str] = set()
     source_dirs: list[str] = []
     for c in selected_cases:
-        sd = c["source_dir"]
+        sd = c.get("source_dir")
+        if not sd:
+            continue
         if sd not in seen:
             seen.add(sd)
             source_dirs.append(sd)
@@ -232,6 +234,8 @@ def sync_prebuilt(manifests: dict[Path, dict], selected_cases: list[tuple[Path, 
     strip_cache: dict[str, Path | None] = {}
     dirty_paths: set[Path] = set()
     for manifest_path, c in selected_cases:
+        if not c.get("build_output"):
+            continue
         src_bin = FW_ROOT / c["build_output"]
         dst_bin = FW_ROOT / c["prebuilt"]
         if not src_bin.exists():
@@ -395,10 +399,11 @@ def main() -> int:
         uart = get_field(raw, "uart_tx_utf8")
         pc = get_field(raw, "pc")
         expect = c["expect"]
-        mb_addr = expect["mailbox_addr"].lower()
-        mem = get_field(raw, f"mem_{mb_addr}")
+        mb_addr = (expect.get("mailbox_addr") or "").lower()
+        mem = get_field(raw, f"mem_{mb_addr}") if mb_addr else ""
         ssd_ready = get_field(raw, "ssd1306_frame_ready")
         st_ready = get_field(raw, "st7789_frame_ready")
+        spi_tx_len = get_field(raw, "spi_tx_len")
 
         ok = True
         reasons: list[str] = []
@@ -413,12 +418,12 @@ def main() -> int:
             ok = False
             reasons.append("uart_no_pass")
 
-        mb_prefix = expect.get("mailbox_prefix", "").lower()
-        if mb_prefix == "feca":
+        mb_prefix = (expect.get("mailbox_prefix") or "").lower()
+        if mb_addr and mb_prefix == "feca":
             if len(mem) < 8 or mem[4:8].lower() != "feca":
                 ok = False
                 reasons.append(f"mem='{mem[:8]}'")
-        elif mb_prefix:
+        elif mb_addr and mb_prefix:
             if not mem.lower().startswith(mb_prefix):
                 ok = False
                 reasons.append(f"mem='{mem[:8]}'")
@@ -429,6 +434,15 @@ def main() -> int:
         if expect.get("st7789") and st_ready != "true":
             ok = False
             reasons.append(f"st7789={st_ready}")
+        min_spi = expect.get("min_spi_tx_len")
+        if min_spi is not None:
+            try:
+                actual_spi = int(spi_tx_len or "0")
+            except ValueError:
+                actual_spi = 0
+            if actual_spi < int(min_spi):
+                ok = False
+                reasons.append(f"spi_tx_len={actual_spi}<{min_spi}")
 
         if ok:
             pass_count += 1

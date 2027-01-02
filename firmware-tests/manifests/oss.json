@@ -1,0 +1,321 @@
+{
+  "version": 1,
+  "suite": "oss",
+  "cases": [
+    {
+      "id": "oss/micropython-stm32f4disc",
+      "suite": "oss",
+      "soc": "stm32f407vg",
+      "stack": "micropython",
+      "version": "v1.30.0",
+      "origin_url": "https://micropython.org/resources/firmware/STM32F4DISC-20261231-v1.30.0.hex",
+      "prebuilt": "prebuilt/oss/stm32f407vg/micropython_stm32f4disc_v1.30.0.bin",
+      "source_dir": null,
+      "build_output": null,
+      "strip_arch": null,
+      "sha256": "0b741d5436d11a4f2069401b08e5bacdeccc9f1490c6a144815c3bb81587e540",
+      "args": [
+        "--load-addr",
+        "0x08000000",
+        "--uart",
+        "USART2",
+        "--uart-rx",
+        "\r\nprint(1+2)\r\n",
+        "--run-ms",
+        "2500"
+      ],
+      "expect": {
+        "uart": "MicroPython",
+        "uart_contains_pass": false,
+        "mailbox_addr": "",
+        "mailbox_prefix": "",
+        "ssd1306": false,
+        "st7789": false
+      },
+      "status": "blocked",
+      "issue": "#59,#61"
+    },
+    {
+      "id": "oss/micropython-pybv11",
+      "suite": "oss",
+      "soc": "stm32f405rg",
+      "stack": "micropython",
+      "version": "v1.30.0",
+      "origin_url": "https://micropython.org/resources/firmware/PYBV11-20261231-v1.30.0.hex",
+      "prebuilt": "prebuilt/oss/stm32f405rg/micropython_pybv11_v1.30.0.bin",
+      "source_dir": null,
+      "build_output": null,
+      "strip_arch": null,
+      "sha256": "c4c27bf9a90f6b122effc0b450009f77c76dd0cc41437d957435c7488f395b3d",
+      "args": [
+        "--load-addr",
+        "0x08000000",
+        "--uart",
+        "USART1",
+        "--run-ms",
+        "2500"
+      ],
+      "expect": {
+        "uart": "MicroPython",
+        "uart_contains_pass": false,
+        "mailbox_addr": "",
+        "mailbox_prefix": "",
+        "ssd1306": false,
+        "st7789": false
+      },
+      "status": "blocked",
+      "issue": "#59,#61"
+    },
+    {
+      "id": "oss/micropython-esp32c3",
+      "suite": "oss",
+      "soc": "esp32c3",
+      "stack": "micropython",
+      "version": "v1.30.0",
+      "origin_url": "https://micropython.org/resources/firmware/ESP32_GENERIC_C3-20261231-v1.30.0.bin",
+      "prebuilt": "prebuilt/oss/esp32c3/micropython_esp32c3_v1.30.0.elf",
+      "source_dir": null,
+      "build_output": null,
+      "strip_arch": null,
+      "sha256": "f908d7a52d99f70edff0c14ad8dc60469dab3cbc225e8c64e9039a276ad0c01e",
+      "args": [
+        "--uart",
+        "UART0",
+        "--uart-rx",
+        "\r\nprint(1+2)\r\n",
+        "--run-ms",
+        "500"
+      ],
+      "expect": {
+        "uart": ">>>",
+        "uart_contains_pass": false,
+        "mailbox_addr": "",
+        "mailbox_prefix": "",
+        "ssd1306": false,
+        "st7789": false
+      },
+      "status": "blocked",
+      "issue": "#68"
+    },
+    {
+      "id": "oss/betaflight-stm32f405",
+      "suite": "oss",
+      "soc": "stm32f405rg",
+      "stack": "betaflight",
+      "version": "4.5.0",
+      "origin_url": "https://github.com/betaflight/betaflight/releases/download/4.5.0/betaflight_4.5.0_STM32F405.hex",
+      "prebuilt": "prebuilt/oss/stm32f405rg/betaflight_4.5.0_stm32f405.bin",
+      "source_dir": null,
+      "build_output": null,
+      "strip_arch": null,
+      "sha256": "bdd1a3edb6ef9f4eea41e3d0cf977c5a89d39c8da633f89eb3ce0c4901f9b5ba",
+      "args": [
+        "--load-addr",
+        "0x08000000",
+        "--uart",
+        "USART1",
+        "--uart-rx",
+        "#\r\nversion\r\n",
+        "--run-ms",
+        "500"
+      ],
+      "expect": {
+        "uart": "Betaflight",
+        "uart_contains_pass": false,
+        "mailbox_addr": "",
+        "mailbox_prefix": "",
+        "ssd1306": false,
+        "st7789": false
+      },
+      "status": "blocked",
+      "issue": "#58,#60,#62,#63"
+    },
+    {
+      "id": "oss/betaflight-stm32f411",
+      "suite": "oss",
+      "soc": "stm32f411ce",
+      "stack": "betaflight",
+      "version": "4.5.0",
+      "origin_url": "https://github.com/betaflight/betaflight/releases/download/4.5.0/betaflight_4.5.0_STM32F411.hex",
+      "prebuilt": "prebuilt/oss/stm32f411ce/betaflight_4.5.0_stm32f411.bin",
+      "source_dir": null,
+      "build_output": null,
+      "strip_arch": null,
+      "sha256": "96e584a5c4a88142d400f506acab8617d42aa7d10b65e0c2c17bb79d86fdb265",
+      "args": [
+        "--load-addr",
+        "0x08000000",
+        "--uart",
+        "USART1",
+        "--uart-rx",
+        "#\r\nversion\r\n",
+        "--run-ms",
+        "500"
+      ],
+      "expect": {
+        "uart": "Betaflight",
+        "uart_contains_pass": false,
+        "mailbox_addr": "",
+        "mailbox_prefix": "",
+        "ssd1306": false,
+        "st7789": false
+      },
+      "status": "blocked",
+      "issue": "#58,#60,#62,#63"
+    },
+    {
+      "id": "oss/betaflight-crazybeef4sx1280",
+      "suite": "oss",
+      "soc": "stm32f411ce",
+      "stack": "betaflight",
+      "version": "4.5.0",
+      "origin_url": "https://github.com/betaflight/betaflight/releases/download/4.5.0/betaflight_4.5.0_STM32F411_CRAZYBEEF4SX1280.hex",
+      "prebuilt": "prebuilt/oss/stm32f411ce/betaflight_4.5.0_crazybeef4sx1280.bin",
+      "source_dir": null,
+      "build_output": null,
+      "strip_arch": null,
+      "sha256": "ee114aeb71d32b510dc74199f833ea599058495c8de0f4ddef2b0938ebea9234",
+      "args": [
+        "--load-addr",
+        "0x08000000",
+        "--uart",
+        "USART1",
+        "--uart-rx",
+        "#\r\nversion\r\n",
+        "--run-ms",
+        "500"
+      ],
+      "expect": {
+        "uart": "Betaflight",
+        "uart_contains_pass": false,
+        "mailbox_addr": "",
+        "mailbox_prefix": "",
+        "ssd1306": false,
+        "st7789": false
+      },
+      "status": "blocked",
+      "issue": "#58,#60,#62,#63"
+    },
+    {
+      "id": "oss/expresslrs-esp32c3-rx",
+      "suite": "oss",
+      "soc": "esp32c3",
+      "stack": "expresslrs",
+      "version": "4.1.0",
+      "origin_url": "https://artifactory.expresslrs.org/ExpressLRS/a9d4a9cb5b5687c4c9d7e9e7fbdf44ad93651da6/firmware.zip",
+      "prebuilt": "prebuilt/oss/esp32c3/expresslrs_4.1.0_c3_2400_rx.elf",
+      "source_dir": null,
+      "build_output": null,
+      "strip_arch": null,
+      "sha256": "d7532bc37bdaa3906397d5bc7be146d300d4f9e13e192cd912d1f5bb38825c37",
+      "args": [
+        "--uart",
+        "UART0",
+        "--run-ms",
+        "500"
+      ],
+      "expect": {
+        "uart": "ExpressLRS",
+        "uart_contains_pass": false,
+        "mailbox_addr": "",
+        "mailbox_prefix": "",
+        "ssd1306": false,
+        "st7789": false
+      },
+      "status": "blocked",
+      "issue": "#68"
+    },
+    {
+      "id": "oss/expresslrs-esp32s3-tx",
+      "suite": "oss",
+      "soc": "esp32s3",
+      "stack": "expresslrs",
+      "version": "4.1.0",
+      "origin_url": "https://artifactory.expresslrs.org/ExpressLRS/a9d4a9cb5b5687c4c9d7e9e7fbdf44ad93651da6/firmware.zip",
+      "prebuilt": "prebuilt/oss/esp32s3/expresslrs_4.1.0_s3_2400_tx.elf",
+      "source_dir": null,
+      "build_output": null,
+      "strip_arch": null,
+      "sha256": "a5925de5b9ac339558aeea3f71566d3b45996bc2431d7d17d072490e42ba24e8",
+      "args": [
+        "--uart",
+        "UART0",
+        "--run-ms",
+        "500"
+      ],
+      "expect": {
+        "uart": "ExpressLRS",
+        "uart_contains_pass": false,
+        "mailbox_addr": "",
+        "mailbox_prefix": "",
+        "ssd1306": false,
+        "st7789": false
+      },
+      "status": "blocked",
+      "issue": "#68,#69"
+    },
+    {
+      "id": "oss/edgetx-boxer",
+      "suite": "oss",
+      "soc": "stm32f407vg",
+      "stack": "edgetx",
+      "version": "v2.12.6",
+      "origin_url": "https://github.com/EdgeTX/edgetx/releases/download/v2.12.6/edgetx-firmware-v2.12.6.zip",
+      "prebuilt": "prebuilt/oss/stm32f407vg/edgetx_2.12.6_boxer.bin",
+      "source_dir": null,
+      "build_output": null,
+      "strip_arch": null,
+      "sha256": "efe681c0517504e5c69b904eb05ad185c62be1c4e1ce93ef02e3b579d81053ac",
+      "args": [
+        "--load-addr",
+        "0x08000000",
+        "--spi-loopback",
+        "SPI3",
+        "--run-ms",
+        "500"
+      ],
+      "expect": {
+        "uart": "",
+        "uart_contains_pass": false,
+        "mailbox_addr": "",
+        "mailbox_prefix": "",
+        "ssd1306": false,
+        "st7789": false,
+        "min_spi_tx_len": 1024
+      },
+      "status": "blocked",
+      "issue": "#60,#61,#64,#65,#66,#67"
+    },
+    {
+      "id": "oss/meshtastic-heltec-v3",
+      "suite": "oss",
+      "soc": "esp32s3",
+      "stack": "meshtastic",
+      "version": "v2.8.4.f14ced3",
+      "origin_url": "https://github.com/meshtastic/firmware/releases/download/v2.8.4.f14ced3/firmware-esp32s3-2.8.4.f14ced3.zip",
+      "prebuilt": "prebuilt/oss/esp32s3/meshtastic_2.8.4_heltec_v3.elf",
+      "source_dir": null,
+      "build_output": null,
+      "strip_arch": null,
+      "sha256": "fd865aa77c320fa99eac5cf844f27a24dd6a1a79fd238c66ad980bf89d7b4673",
+      "args": [
+        "--uart",
+        "UART0",
+        "--ssd1306-i2c",
+        "I2C0",
+        "--run-ms",
+        "500"
+      ],
+      "expect": {
+        "uart": "Meshtastic",
+        "uart_contains_pass": false,
+        "mailbox_addr": "",
+        "mailbox_prefix": "",
+        "ssd1306": true,
+        "st7789": false
+      },
+      "status": "blocked",
+      "issue": "#68,#70,#71,#72"
+    }
+  ]
+}

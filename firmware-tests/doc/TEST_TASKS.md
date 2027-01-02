@@ -102,3 +102,35 @@
 | **SPI 射频 (SX1280)** | 双机 2.4GHz FLRC/LoRa（ELRS 风格）经 `RfMedium` 高频双向收发 + `DIO1` | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
 | **串口透传电台** | 经 `transparent_uart`（SiK / MAVLink 或 CRSF 帧）双机无线透传与 NetID 隔离 | `stm32f407vg` ↔ `esp32c3` | `[ ]` |
 | **CAN 总线** | 多节点 DroneCAN 广播联调（待片上 STM32 bxCAN / ESP32 TWAI 建模完成后解锁） | `stm32f407vg` ↔ `stm32g431cb` | `[ ]` |
+
+---
+
+## 5. 真实知名开源固件（单机 & 多芯片联动）测试清单
+
+> 本节跟踪**未经魔改的真实知名开源固件**端到端验证进度（与第 4 节自写联动测试固件互补）。  
+> 验证子代理发现模拟器与硬件行为不符时，严禁私自修改模拟器代码，须按 `agent.md` §6.2 查重后逐条提 GitHub Issue。  
+> 官方开源固件回归成品统一存放于 `firmware-tests/prebuilt/oss/`，并在 `firmware-tests/manifests/oss.json` 登记 SHA256 与阻塞 Issue；复现命令：`python3 firmware-tests/run_tests.py --suite oss --include-blocked --verify-hash`（Windows 若无 `python3` 用 `python`）。
+
+### 5.1 核心梯队（本轮优先实测）
+
+| 开源固件 | 目标芯片 / 拼板外设 | 测试场景（单机 / 多芯片联动） | 状态 |
+| --- | --- | --- | :---: |
+| **MicroPython** (`#7`) | `stm32f407vg` (STM32F4DISC) / `stm32f405rg` (PYBV11) | 单机官方固件 `v1.30.0` 启动至 UART REPL（受 `#59`、`#61` 阻塞） | `[ ]` |
+| **MicroPython** (`#7`) | `esp32c3` (ESP32_GENERIC_C3) | 单机官方固件 `v1.30.0` 启动至 UART0 REPL（受 `#68` 阻塞） | `[ ]` |
+| **MicroPython** (`#7`) | `stm32f407vg` ↔ `esp32c3` | 异构双机经 `UartCrossLink` REPL 互发数据联动（受 `#59`、`#61`、`#68` 阻塞） | `[ ]` |
+| **Betaflight** (`#1`) | `stm32f405rg` / `stm32f411ce` + UART | 单机官方固件 `4.5.0` 启动至 UART CLI / MSP（受 `#58`、`#60`、`#62`、`#63` 阻塞） | `[ ]` |
+| **Betaflight + ELRS RX** (`#1`+`#2`) | `stm32f405rg` ↔ `esp32c3` | 经 `UartCrossLink` 走 **CRSF** 协议联动解析遥控通道（受上述单机缺陷阻塞） | `[ ]` |
+| **ExpressLRS (ELRS)** (`#2`) | `esp32s3` + `sx1280` (TX) ⇄ `esp32c3` + `sx1280` (RX) | 双机 `4.1.0` 经 `RfMedium` 对频、跳频收发与 CRSF 输出（受 `#68`、`#69` 阻塞；另注 `#55`/`#56`） | `[ ]` |
+| **EdgeTX** (`#3`) | `stm32f407vg` (RadioMaster Boxer / TX12 MKII / Pocket) | 单机 `v2.12.6` 启动、外设初始化与 CRSF 输出（受 `#60`、`#61`、`#64`、`#65`、`#66`、`#67` 阻塞；临时 bypass 后已跑通 RTOS + 2.67 MB SPI3 LCD 刷新） | `[ ]` |
+| **FPV 全链路闭环** (`#3`+`#2`+`#1`) | `stm32f407vg` → `esp32s3+sx1280` ⇄ `esp32c3+sx1280` → `stm32f405rg` | `EdgeTX → ELRS TX → ELRS RX → Betaflight` 四芯片全链路联动（受上述各节点缺陷阻塞） | `[ ]` |
+| **Meshtastic** (`#5`) | `esp32s3` + `sx1262` + `ssd1306` (Heltec V3 / T3-S3) | 单机 `v2.8.4` 启动与 OLED 初始化（受 `#68`、`#70`、`#71`、`#72` 阻塞；另注 `#55` 重复 stub；临时 bypass 后已跑通双核 SMP FreeRTOS） | `[ ]` |
+| **Meshtastic Mesh** (`#5`) | `esp32s3+sx1262` ⇄ `esp32s3+sx1262` | 双机 915 MHz LoRa 经 `RfMedium` Mesh 文本消息收发（受上述缺陷阻塞） | `[ ]` |
+
+### 5.2 扩展梯队（后续排期）
+
+| 开源固件 | 目标芯片 / 拼板外设 | 测试场景（单机 / 多芯片联动） | 状态 |
+| --- | --- | --- | :---: |
+| **grblHAL** (`#8`) | `stm32f411ce` / `stm32f407vg` + UART + GPIO + TIM | CNC G-code 串口控制与步进脉冲输出 | `[ ]` |
+| **Klipper (MCU) / Marlin** (`#9`) | `stm32f407vg` / `stm32f103` + UART + ADC | 3D 打印串口协议与双 MCU 时钟同步 | `[ ]` |
+| **Tasmota** (`#6`) | `esp32c3` / `esp32s3` + `wifi_lan` | 双机智能家居局域网互控与 HTTP/Device Group | `[ ]` |
+| **iNav / ArduPilot (ChibiOS)** (`#4`) | `stm32f405rg` / `stm32f427vi` + `transparent_uart` | MAVLink 双向数传联动 | `[ ]` |
