@@ -214,6 +214,33 @@ impl SimMachine {
         self.clock.now_ps()
     }
 
+    /// Returns the earliest pending scheduled event timestamp, if any.
+    #[inline]
+    pub fn next_event_ps(&mut self) -> Option<SimTimePs> {
+        self.scheduler.next_fire_time()
+    }
+
+    /// Advances the virtual clock directly to `target_ps` (monotonic; no-op if `target_ps <= now_ps`).
+    #[inline]
+    pub fn fast_forward_to(&mut self, target_ps: SimTimePs) {
+        self.clock.fast_forward_to(target_ps);
+    }
+
+    /// Returns `true` if all started cores are currently sleeping in `WFI`.
+    #[inline]
+    pub fn all_cores_wfi(&self) -> bool {
+        let mut any_started = false;
+        for slot in &self.cores {
+            if slot.started {
+                any_started = true;
+                if !slot.wfi_waiting {
+                    return false;
+                }
+            }
+        }
+        any_started
+    }
+
     /// Returns the total number of CPU instructions executed across all cores since reset.
     #[inline]
     pub fn total_insns(&self) -> u64 {
@@ -356,10 +383,51 @@ impl SimMachine {
 
     /// Advances simulation by a single event + interrupt + CPU budget quantum.
     pub fn step_quantum(&mut self, max_insns: u64) -> Result<QuantumReport, String> {
-        if self.cores.len() == 1 {
-            return self.step_quantum_single(max_insns);
+        self.step_quantum_with_limit(max_insns, None)
+    }
+
+    /// Advances the machine until its virtual clock reaches `target_ps`, or until `WFI`, `Halted`,
+    /// or `Fault` stops execution. Used by [`crate::MultiMachine`] so a sleeping node never
+    /// fast-forwards past the multi-machine synchronization barrier.
+    pub fn run_until_ps(&mut self, target_ps: SimTimePs) -> Result<QuantumReport, String> {
+        let mut total_insns = 0u64;
+        let mut total_events = 0u64;
+        let mut total_irqs = 0u64;
+        let mut last_reason = StopReason::BudgetReached;
+
+        while self.clock.now_ps() < target_ps {
+            let cpu_hz = self.clocks.hz(&self.cpu_clock_domain).max(1);
+            let remaining_ps = target_ps - self.clock.now_ps();
+            let max_insns = ps_to_cycles(remaining_ps, cpu_hz).clamp(1, DEFAULT_MAX_QUANTUM_INSNS);
+            let report = self.step_quantum_with_limit(max_insns, Some(target_ps))?;
+            total_insns = total_insns.saturating_add(report.insns_executed);
+            total_events = total_events.saturating_add(report.events_fired);
+            total_irqs = total_irqs.saturating_add(report.interrupts_delivered);
+            last_reason = report.stop_reason;
+            match last_reason {
+                StopReason::Halted | StopReason::Fault(_) => break,
+                StopReason::Wfi if self.clock.now_ps() >= target_ps => break,
+                _ => {}
+            }
         }
-        self.step_quantum_smp(max_insns)
+
+        Ok(QuantumReport {
+            insns_executed: total_insns,
+            events_fired: total_events,
+            interrupts_delivered: total_irqs,
+            stop_reason: last_reason,
+        })
+    }
+
+    fn step_quantum_with_limit(
+        &mut self,
+        max_insns: u64,
+        time_limit_ps: Option<SimTimePs>,
+    ) -> Result<QuantumReport, String> {
+        if self.cores.len() == 1 {
+            return self.step_quantum_single(max_insns, time_limit_ps);
+        }
+        self.step_quantum_smp(max_insns, time_limit_ps)
     }
 
     fn apply_pending_core_ops(&mut self) -> Result<(), String> {
@@ -376,7 +444,11 @@ impl SimMachine {
         Ok(())
     }
 
-    fn step_quantum_single(&mut self, max_insns: u64) -> Result<QuantumReport, String> {
+    fn step_quantum_single(
+        &mut self,
+        max_insns: u64,
+        time_limit_ps: Option<SimTimePs>,
+    ) -> Result<QuantumReport, String> {
         let _ = self.poll_external_inputs();
         let events_fired = self.dispatch_due_events();
         self.apply_pending_core_ops()?;
@@ -390,7 +462,10 @@ impl SimMachine {
         // Remain asleep across no-op scheduled events until a real wake event or IRQ arrives.
         if self.cores[0].wfi_waiting {
             if let Some(next_ps) = self.scheduler.next_fire_time() {
-                self.clock.fast_forward_to(next_ps);
+                let target = time_limit_ps.map_or(next_ps, |lim| next_ps.min(lim));
+                self.clock.fast_forward_to(target);
+            } else if let Some(lim) = time_limit_ps {
+                self.clock.fast_forward_to(lim);
             } else {
                 self.clock.advance_ps(cycles_to_ps(cap, cpu_hz));
             }
@@ -447,7 +522,10 @@ impl SimMachine {
         // WFI fast-forward: jump directly to the next scheduled event when no wake IRQ is pending.
         if outcome.stop_reason == StopReason::Wfi && !self.cores[0].intc.has_wake_event() {
             if let Some(next_ps) = self.scheduler.next_fire_time() {
-                self.clock.fast_forward_to(next_ps);
+                let target = time_limit_ps.map_or(next_ps, |lim| next_ps.min(lim));
+                self.clock.fast_forward_to(target);
+            } else if let Some(lim) = time_limit_ps {
+                self.clock.fast_forward_to(lim);
             } else {
                 self.clock.advance_ps(cycles_to_ps(budget, cpu_hz));
             }
@@ -472,7 +550,11 @@ impl SimMachine {
         })
     }
 
-    fn step_quantum_smp(&mut self, max_insns: u64) -> Result<QuantumReport, String> {
+    fn step_quantum_smp(
+        &mut self,
+        max_insns: u64,
+        time_limit_ps: Option<SimTimePs>,
+    ) -> Result<QuantumReport, String> {
         let _ = self.poll_external_inputs();
         let events_fired = self.dispatch_due_events();
         self.apply_pending_core_ops()?;
@@ -571,7 +653,10 @@ impl SimMachine {
 
         if aggregate_reason == StopReason::Wfi && !any_wake {
             if let Some(next_ps) = self.scheduler.next_fire_time() {
-                self.clock.fast_forward_to(next_ps);
+                let target = time_limit_ps.map_or(next_ps, |lim| next_ps.min(lim));
+                self.clock.fast_forward_to(target);
+            } else if let Some(lim) = time_limit_ps {
+                self.clock.fast_forward_to(lim);
             } else {
                 self.clock.advance_ps(cycles_to_ps(slice, cpu_hz));
             }

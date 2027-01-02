@@ -138,3 +138,22 @@ pub trait WifiMedium: Send {
     /// Resets medium state on MCU reset.
     fn reset(&mut self) {}
 }
+
+/// Shared inter-machine communication medium synchronized with [`crate::MultiMachine`].
+///
+/// Media such as cross-linked UARTs, virtual RF channels, CAN buses, or multi-STA Wi-Fi
+/// switches implement this trait so `MultiMachine` can advance their virtual time and
+/// query the earliest pending delivery timestamp when all nodes are sleeping in `WFI`.
+pub trait LinkMedium: Send {
+    /// Notifies the medium of the current synchronized global virtual time.
+    fn sync_time(&mut self, _now_ps: SimTimePs) {}
+
+    /// Returns the earliest virtual timestamp at which a pending in-flight message
+    /// becomes deliverable, if any. Used for global `WFI` fast-forwarding.
+    fn next_delivery_ps(&self) -> Option<SimTimePs> {
+        None
+    }
+
+    /// Resets any queued in-flight data and internal medium state.
+    fn reset(&mut self) {}
+}

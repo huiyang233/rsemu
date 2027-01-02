@@ -5,6 +5,7 @@ pub mod image;
 pub mod intc;
 pub mod memory;
 pub mod mmio;
+pub mod multi_sim;
 pub mod pacer;
 pub mod scheduler;
 pub mod sim;
@@ -15,8 +16,8 @@ pub use address_space::{
     AddressSpace, AliasRegion, BitBandRegion, DispatchEnv, MemorySegment, MmioAccessEntry,
 };
 pub use bus::traits::{
-    AnalogSink, AnalogSource, FrameUpdate, GpioListener, I2cSlave, ParallelDevice, SpiSlave,
-    UartDevice, WifiMedium, WifiRxFrame,
+    AnalogSink, AnalogSource, FrameUpdate, GpioListener, I2cSlave, LinkMedium, ParallelDevice,
+    SpiSlave, UartDevice, WifiMedium, WifiRxFrame,
 };
 pub use bus::{AccessWidth, CanFrame};
 pub use cpu_backend::{CpuBackend, RunContext, StepOutcome, StopReason};
@@ -27,6 +28,7 @@ pub use mmio::{
     CoreControlOp, DmaMemory, DmaReqState, FallbackMmioBank, MmioBusAccess, MmioPeripheral,
     SimContext,
 };
+pub use multi_sim::{DEFAULT_SYNC_QUANTUM_PS, MultiMachine, MultiStepReport, SimNode};
 pub use pacer::{PacingMode, RealTimePacer};
 pub use scheduler::{EventScheduler, EventToken, PeriphId, ScheduledEvent};
 pub use sim::{CoreSpec, QuantumReport, SimMachine};
