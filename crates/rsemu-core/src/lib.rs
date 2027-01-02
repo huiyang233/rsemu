@@ -16,8 +16,8 @@ pub use address_space::{
     AddressSpace, AliasRegion, BitBandRegion, DispatchEnv, MemorySegment, MmioAccessEntry,
 };
 pub use bus::traits::{
-    AnalogSink, AnalogSource, FrameUpdate, GpioListener, I2cSlave, LinkMedium, ParallelDevice,
-    SpiSlave, UartDevice, WifiMedium, WifiRxFrame,
+    AnalogSink, AnalogSource, CanNode, FrameUpdate, GpioListener, I2cSlave, LinkMedium,
+    ParallelDevice, SpiSlave, UartDevice, WifiMedium, WifiRxFrame,
 };
 pub use bus::{AccessWidth, CanFrame};
 pub use cpu_backend::{CpuBackend, RunContext, StepOutcome, StopReason};
