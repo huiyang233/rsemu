@@ -11,7 +11,9 @@
     "hclk": 16000000,
     "sysclk": 16000000,
     "pclk1": 16000000,
-    "pclk2": 16000000
+    "pclk2": 16000000,
+    "pclk1_tim": 16000000,
+    "pclk2_tim": 16000000
   },
   "memory_regions": [
     {
@@ -74,7 +76,7 @@
       "ip": "stm32.tim",
       "base": "0x40000000",
       "size": "0x400",
-      "clock_domain": "pclk1",
+      "clock_domain": "pclk1_tim",
       "irq": 28
     },
     {
@@ -82,7 +84,7 @@
       "ip": "stm32.tim",
       "base": "0x40000400",
       "size": "0x400",
-      "clock_domain": "pclk1",
+      "clock_domain": "pclk1_tim",
       "irq": 29
     },
     {
@@ -90,7 +92,7 @@
       "ip": "stm32.tim",
       "base": "0x40000800",
       "size": "0x400",
-      "clock_domain": "pclk1",
+      "clock_domain": "pclk1_tim",
       "irq": 30
     },
     {
@@ -98,7 +100,7 @@
       "ip": "stm32.tim",
       "base": "0x40000C00",
       "size": "0x400",
-      "clock_domain": "pclk1",
+      "clock_domain": "pclk1_tim",
       "irq": 50
     },
     {
@@ -106,7 +108,7 @@
       "ip": "stm32.tim",
       "base": "0x40001000",
       "size": "0x400",
-      "clock_domain": "pclk1",
+      "clock_domain": "pclk1_tim",
       "irq": 54
     },
     {
@@ -114,7 +116,7 @@
       "ip": "stm32.tim",
       "base": "0x40001400",
       "size": "0x400",
-      "clock_domain": "pclk1",
+      "clock_domain": "pclk1_tim",
       "irq": 55
     },
     {
@@ -122,14 +124,14 @@
       "ip": "stm32.tim",
       "base": "0x40001800",
       "size": "0x400",
-      "clock_domain": "pclk1"
+      "clock_domain": "pclk1_tim"
     },
     {
       "name": "TIM13",
       "ip": "stm32.tim",
       "base": "0x40001C00",
       "size": "0x400",
-      "clock_domain": "pclk1",
+      "clock_domain": "pclk1_tim",
       "irq": 44
     },
     {
@@ -137,7 +139,7 @@
       "ip": "stm32.tim",
       "base": "0x40002000",
       "size": "0x400",
-      "clock_domain": "pclk1"
+      "clock_domain": "pclk1_tim"
     },
     {
       "name": "SPI2",
@@ -225,7 +227,7 @@
       "ip": "stm32.tim",
       "base": "0x40010000",
       "size": "0x400",
-      "clock_domain": "pclk2",
+      "clock_domain": "pclk2_tim",
       "irq": 25
     },
     {
@@ -233,7 +235,7 @@
       "ip": "stm32.tim",
       "base": "0x40010400",
       "size": "0x400",
-      "clock_domain": "pclk2"
+      "clock_domain": "pclk2_tim"
     },
     {
       "name": "USART1",
@@ -294,14 +296,14 @@
       "ip": "stm32.tim",
       "base": "0x40014000",
       "size": "0x400",
-      "clock_domain": "pclk2"
+      "clock_domain": "pclk2_tim"
     },
     {
       "name": "TIM10",
       "ip": "stm32.tim",
       "base": "0x40014400",
       "size": "0x400",
-      "clock_domain": "pclk2",
+      "clock_domain": "pclk2_tim",
       "irq": 25
     },
     {
@@ -309,7 +311,7 @@
       "ip": "stm32.tim",
       "base": "0x40014800",
       "size": "0x400",
-      "clock_domain": "pclk2"
+      "clock_domain": "pclk2_tim"
     },
     {
       "name": "GPIOA",

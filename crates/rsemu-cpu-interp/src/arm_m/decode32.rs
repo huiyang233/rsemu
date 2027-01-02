@@ -42,6 +42,7 @@ pub(crate) fn decode_t32(hw1: u16, hw2: u16, insn_pc: u32, cond: u8) -> (ArmOp, 
         shift: 0,
         aux: 0,
         imm: insn_pc,
+        next_off: 0,
     };
     let mut ends_block = false;
 
@@ -50,6 +51,16 @@ pub(crate) fn decode_t32(hw1: u16, hw2: u16, insn_pc: u32, cond: u8) -> (ArmOp, 
         0b1110100 => decode_ls_multi_dual_excl(hw1, hw2, insn_pc, &mut op, &mut ends_block),
         // 1110101: Data-processing (shifted register)
         0b1110101 => decode_dp_shifted(hw1, hw2, &mut op, &mut ends_block),
+        // 1110110, 1110111, 1111110, 1111111: Coprocessor / VFP (FPv4-SP / VFPv4)
+        0b1110110 | 0b1110111 | 0b1111110 | 0b1111111 => {
+            let cp = (hw2 >> 8) & 0xF;
+            if cp == 10 || cp == 11 {
+                op.kind = OpKind::Vfp;
+                op.imm = (u32::from(hw1) << 16) | u32::from(hw2);
+            } else {
+                ends_block = true;
+            }
+        }
         // 11110xx: Data-processing (modified imm / plain binary imm) or Branches & misc control
         0b1111000..=0b1111011 => {
             if (hw2 & 0x8000) != 0 {
@@ -221,6 +232,17 @@ fn decode_dp_shifted(hw1: u16, hw2: u16, op: &mut ArmOp, ends_block: &mut bool) 
                 op.kind = OpKind::TeqReg;
             } else {
                 op.kind = OpKind::EorReg;
+            }
+        }
+        0x6 => {
+            if !s && (hw2 & 0x0010) == 0 {
+                op.kind = OpKind::Pkh;
+                op.aux = ((hw2 >> 5) & 1) as u8; // 0=PKHBT, 1=PKHTB
+                op.shift = imm5;
+            } else {
+                op.kind = OpKind::Udf;
+                *ends_block = true;
+                return;
             }
         }
         0x8 => {
@@ -483,6 +505,7 @@ fn decode_branch_misc(hw1: u16, hw2: u16, insn_pc: u32, op: &mut ArmOp, ends_blo
                         op.rn = (hw1 & 0xF) as u8;
                         op.aux = (hw2 & 0xFF) as u8;
                         op.flags = ((hw2 >> 10) & 0x3) as u8;
+                        *ends_block = true;
                     }
                     // Hints: NOP.W, YIELD.W, WFE.W, WFI.W, SEV.W
                     0xF3A0 => {
@@ -496,10 +519,14 @@ fn decode_branch_misc(hw1: u16, hw2: u16, insn_pc: u32, op: &mut ArmOp, ends_blo
                     }
                     // CLREX / DSB / DMB / ISB
                     0xF3B0 => {
-                        if (hw2 & 0x00F0) == 0x0020 {
+                        let sub = hw2 & 0x00F0;
+                        if sub == 0x0020 {
                             op.kind = OpKind::Clrex;
                         } else {
                             op.kind = OpKind::Nop;
+                            if matches!(sub, 0x0040 | 0x0050 | 0x0060) {
+                                *ends_block = true;
+                            }
                         }
                     }
                     // MRS

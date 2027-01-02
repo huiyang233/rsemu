@@ -12,6 +12,8 @@ use crate::{extract_read, merge_write};
 
 const WDT_WKEY: u32 = 0x50D8_3AA1;
 const TAG_ALARM: u32 = 1;
+/// Reset value per ESP32-C3 TRM §11.5: `INCREASE=1`, `AUTORELOAD=1`, `DIVIDER=1` (`0x6000_2000`).
+const T0_CONFIG_RESET: u32 = (1 << 30) | (1 << 29) | (1 << 13);
 
 /// ESP32-C3 Timer Group peripheral.
 pub struct Esp32C3Timg {
@@ -45,7 +47,7 @@ impl Esp32C3Timg {
             name: name.into(),
             clock_domain: clock_domain.into(),
             irq_source,
-            t0_config: 0,
+            t0_config: T0_CONFIG_RESET,
             t0_anchor_val: 0,
             t0_anchor_ps: 0,
             t0_latched: 0,
@@ -64,7 +66,12 @@ impl Esp32C3Timg {
 
     fn tick_hz(&self, ctx: &SimContext<'_>) -> u64 {
         let base = ctx.clock_hz(&self.clock_domain).max(1);
-        let div = u64::from((self.t0_config >> 13) & 0xFFFF).max(1);
+        let raw_div = (self.t0_config >> 13) & 0xFFFF;
+        let div = match raw_div {
+            0 => 65_536u64,
+            1 | 2 => 2u64,
+            d => u64::from(d),
+        };
         (base / div).max(1)
     }
 
@@ -220,7 +227,7 @@ impl MmioPeripheral for Esp32C3Timg {
     }
 
     fn reset(&mut self) {
-        self.t0_config = 0;
+        self.t0_config = T0_CONFIG_RESET;
         self.t0_anchor_val = 0;
         self.t0_anchor_ps = 0;
         self.t0_latched = 0;
@@ -234,5 +241,55 @@ impl MmioPeripheral for Esp32C3Timg {
         self.rtccalicfg2 = 0;
         self.int_ena = 0;
         self.int_raw = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsemu_core::{ClockTree, EventScheduler, NullInterruptController, PeriphId};
+
+    fn with_ctx(
+        now_ps: SimTimePs,
+        apb_hz: u64,
+        f: impl FnOnce(&mut SimContext<'_>),
+    ) {
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("apb", apb_hz);
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut ctx = SimContext::new(now_ps, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+        f(&mut ctx);
+    }
+
+    #[test]
+    fn t0_config_reset_value() {
+        let mut timg = Esp32C3Timg::new("TIMG0", "apb", None);
+        with_ctx(0, 80_000_000, |ctx| {
+            assert_eq!(timg.read(0x00, AccessWidth::Word, ctx), 0x6000_2000);
+            timg.write(0x00, AccessWidth::Word, 0, ctx);
+            assert_eq!(timg.read(0x00, AccessWidth::Word, ctx), 0);
+        });
+        timg.reset();
+        with_ctx(0, 80_000_000, |ctx| {
+            assert_eq!(timg.read(0x00, AccessWidth::Word, ctx), 0x6000_2000);
+        });
+    }
+
+    #[test]
+    fn tick_hz_divider_mapping() {
+        let mut timg = Esp32C3Timg::new("TIMG0", "apb", None);
+        let base = 80_000_000u64;
+        with_ctx(0, base, |ctx| {
+            timg.t0_config = 0 << 13;
+            assert_eq!(timg.tick_hz(ctx), base / 65_536);
+            timg.t0_config = 1 << 13;
+            assert_eq!(timg.tick_hz(ctx), base / 2);
+            timg.t0_config = 2 << 13;
+            assert_eq!(timg.tick_hz(ctx), base / 2);
+            timg.t0_config = 80 << 13;
+            assert_eq!(timg.tick_hz(ctx), base / 80);
+        });
     }
 }

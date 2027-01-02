@@ -6,7 +6,7 @@ use crate::fast_mem::{FastMem, FastStore};
 
 use super::{
     ArmMProfile, ArmOp, FLAG_EXT_ADD, FLAG_HAS_IMM_CARRY, FLAG_IMM_CARRY, FLAG_IS_LIT,
-    FLAG_PREINDEX, FLAG_SET_FLAGS, FLAG_WRITEBACK, OpKind,
+    FLAG_PREINDEX, FLAG_SET_FLAGS, FLAG_WRITEBACK, OpKind, vfp,
 };
 
 pub(crate) const ARM_EXC_RETURN_BASE: u32 = 0xFFFF_FFE0;
@@ -14,6 +14,8 @@ pub(crate) const ARM_EXC_RETURN_BASE: u32 = 0xFFFF_FFE0;
 /// Mutable execution state kept in local variables / borrowed tightly during `run_budget`.
 pub(crate) struct ExecState<'a, 'b> {
     pub regs: [u32; 16],
+    pub s: [u32; 32],
+    pub fpscr: u32,
     pub n: bool,
     pub z: bool,
     pub c: bool,
@@ -288,10 +290,11 @@ pub(crate) enum BlockExit {
     Fault(String),
 }
 
-/// Executes a decoded slice of `ArmOp`s starting at `block_pc` and ending at `block_end_pc`.
+/// Executes a decoded slice of `ArmOp`s starting at `block_start_pc` and ending at `block_end_pc`.
 pub(crate) fn exec_block(
     st: &mut ExecState<'_, '_>,
     ops: &[ArmOp],
+    block_start_pc: u32,
     block_end_pc: u32,
 ) -> Result<BlockExit, String> {
     st.block_insns = 0;
@@ -525,6 +528,24 @@ pub(crate) fn exec_block(
                 let (shifted, sc) = shift_imm_c(st.regs[usize::from(op.rm)], op.shift, st.c);
                 set_nzc(st, st.regs[usize::from(op.rn)] ^ shifted, sc);
             }
+            OpKind::Pkh => {
+                let rn = st.regs[usize::from(op.rn)];
+                let rm = st.regs[usize::from(op.rm)];
+                let imm5 = u32::from(op.shift);
+                st.regs[usize::from(op.rd)] = if op.aux == 0 {
+                    // PKHBT: bottom half from Rn, top half from LSL(Rm, imm5)
+                    let shifted = rm.wrapping_shl(imm5);
+                    (rn & 0x0000_FFFF) | (shifted & 0xFFFF_0000)
+                } else {
+                    // PKHTB: top half from Rn, bottom half from ASR(Rm, amt)
+                    let shifted = if imm5 == 0 {
+                        ((rm as i32) >> 31) as u32
+                    } else {
+                        ((rm as i32) >> imm5) as u32
+                    };
+                    (rn & 0xFFFF_0000) | (shifted & 0x0000_FFFF)
+                };
+            }
             OpKind::ShiftReg => {
                 let (res, sc) = shift_reg_c(
                     st.regs[usize::from(op.rn)],
@@ -722,6 +743,10 @@ pub(crate) fn exec_block(
                 if wb {
                     st.regs[usize::from(op.rn)] = next;
                 }
+                if st.stop_requested {
+                    st.regs[15] = block_start_pc.wrapping_add(u32::from(op.next_off));
+                    return Ok(BlockExit::Continue);
+                }
             }
             OpKind::LoadReg => {
                 let addr = st.regs[usize::from(op.rn)]
@@ -737,6 +762,10 @@ pub(crate) fn exec_block(
                     .wrapping_add(st.regs[usize::from(op.rm)] << u32::from(op.shift));
                 let val = st.regs[usize::from(op.rd)];
                 st.store_mem(addr, op.aux, val)?;
+                if st.stop_requested {
+                    st.regs[15] = block_start_pc.wrapping_add(u32::from(op.next_off));
+                    return Ok(BlockExit::Continue);
+                }
             }
             OpKind::Ldrd => {
                 let wb = (op.flags & FLAG_WRITEBACK) != 0;
@@ -764,6 +793,10 @@ pub(crate) fn exec_block(
                 st.store_mem(addr.wrapping_add(4), 4, v2)?;
                 if wb {
                     st.regs[usize::from(op.rn)] = next;
+                }
+                if st.stop_requested {
+                    st.regs[15] = block_start_pc.wrapping_add(u32::from(op.next_off));
+                    return Ok(BlockExit::Continue);
                 }
             }
             OpKind::Ldm => {
@@ -827,6 +860,10 @@ pub(crate) fn exec_block(
                 if (op.flags & FLAG_WRITEBACK) != 0 {
                     st.regs[rn] = new_base;
                 }
+                if st.stop_requested {
+                    st.regs[15] = block_start_pc.wrapping_add(u32::from(op.next_off));
+                    return Ok(BlockExit::Continue);
+                }
             }
             OpKind::Ldrex => {
                 let addr = st.regs[usize::from(op.rn)].wrapping_add(op.imm);
@@ -841,6 +878,10 @@ pub(crate) fn exec_block(
                     st.store_mem(addr, op.aux, val)?;
                     st.exclusive_addr = None;
                     st.regs[usize::from(op.rd)] = 0;
+                    if st.stop_requested {
+                        st.regs[15] = block_start_pc.wrapping_add(u32::from(op.next_off));
+                        return Ok(BlockExit::Continue);
+                    }
                 } else {
                     st.exclusive_addr = None;
                     st.regs[usize::from(op.rd)] = 1;
@@ -903,12 +944,34 @@ pub(crate) fn exec_block(
                 if (op.flags & 0x1) != 0 && st.profile.has_basepri() {
                     st.faultmask = u32::from(disable);
                 }
+                if !disable && ((op.flags & 0x2) != 0 || ((op.flags & 0x1) != 0 && st.profile.has_basepri())) {
+                    st.stop_requested = true;
+                    st.regs[15] = block_start_pc.wrapping_add(u32::from(op.next_off));
+                    return Ok(BlockExit::Continue);
+                }
             }
             OpKind::Mrs => {
                 st.regs[usize::from(op.rd)] = read_sysreg(st, op.aux);
             }
             OpKind::Msr => {
                 write_sysreg(st, op.aux, op.flags, st.regs[usize::from(op.rn)]);
+                if st.stop_requested {
+                    st.regs[15] = block_start_pc.wrapping_add(u32::from(op.next_off));
+                    return Ok(BlockExit::Continue);
+                }
+            }
+            OpKind::Vfp => {
+                let hw1 = (op.imm >> 16) as u16;
+                let hw2 = op.imm as u16;
+                let insn_pc = block_start_pc
+                    .wrapping_add(u32::from(op.next_off))
+                    .wrapping_sub(4);
+                st.control |= 1 << 2; // CONTROL.FPCA
+                vfp::exec_vfp(st, hw1, hw2, insn_pc)?;
+                if st.stop_requested {
+                    st.regs[15] = block_start_pc.wrapping_add(u32::from(op.next_off));
+                    return Ok(BlockExit::Continue);
+                }
             }
             OpKind::Wfi => {
                 st.regs[15] = block_end_pc;
@@ -985,7 +1048,7 @@ fn read_sysreg(st: &ExecState<'_, '_>, sysm: u8) -> u32 {
                 0
             }
         }
-        20 => st.control & 0x3,
+        20 => st.control & 0x7,
         _ => 0,
     }
 }
@@ -1009,10 +1072,22 @@ fn write_sysreg(st: &mut ExecState<'_, '_>, sysm: u8, mask: u8, val: u32) {
                 st.regs[13] = st.psp;
             }
         }
-        16 => st.primask = val & 1,
+        16 => {
+            let old = st.primask & 1;
+            let new = val & 1;
+            st.primask = new;
+            if old != 0 && new == 0 {
+                st.stop_requested = true;
+            }
+        }
         17 => {
             if st.profile.has_basepri() {
-                st.basepri = val & 0xFF;
+                let old = st.basepri & 0xFF;
+                let new = val & 0xFF;
+                st.basepri = new;
+                if new == 0 || (old != 0 && new > old) {
+                    st.stop_requested = true;
+                }
             }
         }
         18 => {
@@ -1025,11 +1100,16 @@ fn write_sysreg(st: &mut ExecState<'_, '_>, sysm: u8, mask: u8, val: u32) {
         }
         19 => {
             if st.profile.has_basepri() {
-                st.faultmask = val & 1;
+                let old = st.faultmask & 1;
+                let new = val & 1;
+                st.faultmask = new;
+                if old != 0 && new == 0 {
+                    st.stop_requested = true;
+                }
             }
         }
         20 => {
-            let new_ctrl = val & 0x3;
+            let new_ctrl = val & 0x7;
             let old_psp = (st.control & 2) != 0 && !st.in_exception;
             let new_psp = (new_ctrl & 2) != 0 && !st.in_exception;
             if old_psp != new_psp {

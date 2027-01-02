@@ -166,6 +166,10 @@ impl MmioPeripheral for Stm32UsartV1 {
             0x0C => {
                 self.cr1 = merge_write(self.cr1, offset, width, value);
                 let _ = self.status_word(ctx);
+                if self.tx_busy && self.tx_irq_enabled() && self.tx_event.is_none() {
+                    let delay = self.tx_done_ps.saturating_sub(ctx.now_ps()).max(1);
+                    self.tx_event = Some(ctx.schedule_after(delay, TAG_TX_DONE));
+                }
                 if (self.cr1 & CR1_RXNEIE) != 0
                     && self.last_rx.is_some()
                     && let Some(irq) = self.irq
@@ -229,5 +233,75 @@ impl MmioPeripheral for Stm32UsartV1 {
         if let Some(dev) = self.device.as_mut() {
             dev.reset();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsemu_core::{ClockTree, EventScheduler, InterruptController, PeriphId};
+
+    use crate::{ArmNvicController, ArmNvicState, NvicMmio};
+
+    use super::*;
+
+    #[test]
+    fn late_tcie_enable_after_dma_tx_schedules_tc_irq() {
+        let state = ArmNvicState::shared(0x410F_C241);
+        let mut intc = ArmNvicController::new(state.clone());
+        let mut nvic = NvicMmio::new(state);
+        let mut usart = Stm32UsartV1::new("USART1", "pclk2", Some(37), None);
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("pclk2", 16_000_000);
+        let mut sched = EventScheduler::new();
+        let mut stop = false;
+
+        {
+            let mut ctx = SimContext::new(
+                0,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            );
+            nvic.write(0x04, AccessWidth::Word, 1 << (37 - 32), &mut ctx); // enable IRQ 37
+            usart.write(0x08, AccessWidth::Word, 16_000_000 / 115_200, &mut ctx);
+            // DMA writes DR while TCIE=0: no event scheduled yet.
+            usart.write(0x04, AccessWidth::Byte, b'X' as u32, &mut ctx);
+        }
+        assert!(sched.next_fire_time().is_none());
+
+        // Firmware enables CR1.TCIE before tx_done_ps.
+        {
+            let mut ctx = SimContext::new(
+                1000,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            );
+            usart.write(0x0C, AccessWidth::Word, CR1_TCIE, &mut ctx);
+        }
+        let fire_at = sched
+            .next_fire_time()
+            .expect("expected TAG_TX_DONE to be scheduled when TCIE enabled mid-TX");
+        let ev = sched.pop_due(fire_at).unwrap();
+        {
+            let mut ctx = SimContext::new(
+                ev.fire_at_ps,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            );
+            usart.on_event(ev.tag, &mut ctx);
+            assert_ne!(usart.read(0x00, AccessWidth::Word, &mut ctx) & SR_TC, 0);
+        }
+        assert_eq!(intc.next_pending().map(|p| p.number), Some(37 + 16));
     }
 }

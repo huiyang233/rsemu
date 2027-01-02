@@ -7,8 +7,9 @@
 //!   driven by `VirtualClock` + `EventScheduler` (zero artificial reload divider).
 //! - `NvicMmio` at `0xE000_E100` (size `0xC00`): ISER0..7, ICER0..7, ISPR0..7, ICPR0..7,
 //!   IABR0..7, IPR0..59 (up to 240 external interrupts).
-//! - `ScbMmio` at `0xE000_ED00` (size `0x90`): CPUID, ICSR (PendSV / SysTick pending),
-//!   VTOR, AIRCR, SCR, CCR, SHPR1..3, SHCSR.
+//! - `ScbMmio` at `0xE000_ED00` (size `0x100`): CPUID, ICSR (PendSV / SysTick pending),
+//!   VTOR, AIRCR, SCR, CCR, SHPR1..3, CPACR, DEMCR.
+//! - `FpuMmio` at `0xE000_EF30` (size `0x20`): FPCCR, FPCAR, FPDSCR, MVFR0..2.
 
 use std::sync::{Arc, Mutex};
 
@@ -41,8 +42,13 @@ pub struct ArmNvicState {
     aircr: u32,
     scr: u32,
     ccr: u32,
+    cpacr: u32,
     demcr: u32,
     shpr: [u8; 12],
+    // FPU
+    fpccr: u32,
+    fpcar: u32,
+    fpdscr: u32,
     pendsv_pending: bool,
     systick_pending: bool,
     pendsv_active: bool,
@@ -77,8 +83,12 @@ impl ArmNvicState {
             aircr: 0xFA05_0000,
             scr: 0,
             ccr: 0x200,
+            cpacr: 0,
             demcr: 0,
             shpr: [0; 12],
+            fpccr: 0xC000_0000,
+            fpcar: 0,
+            fpdscr: 0,
             pendsv_pending: false,
             systick_pending: false,
             pendsv_active: false,
@@ -599,6 +609,7 @@ impl MmioPeripheral for ScbMmio {
             0x0C => s.aircr,
             0x10 => s.scr,
             0x14 => s.ccr,
+            0x88 => s.cpacr,
             0xFC => s.demcr,
             0x18..=0x20 => {
                 let base = (reg - 0x18) as usize;
@@ -647,6 +658,7 @@ impl MmioPeripheral for ScbMmio {
             }
             0x10 => s.scr = merge_write(s.scr, offset, width, value),
             0x14 => s.ccr = merge_write(s.ccr, offset, width, value),
+            0x88 => s.cpacr = merge_write(s.cpacr, offset, width, value),
             0xFC => s.demcr = merge_write(s.demcr, offset, width, value),
             0x18..=0x20 => {
                 let base = (reg - 0x18) as usize;
@@ -661,5 +673,93 @@ impl MmioPeripheral for ScbMmio {
             }
             _ => {}
         }
+    }
+}
+
+/// FPU (Floating-Point Unit) MMIO view (`0xE000_EF30`, size `0x20`).
+pub struct FpuMmio {
+    state: Arc<Mutex<ArmNvicState>>,
+}
+
+impl FpuMmio {
+    /// Creates an FPU MMIO view backed by `state`.
+    pub fn new(state: Arc<Mutex<ArmNvicState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl MmioPeripheral for FpuMmio {
+    fn name(&self) -> &str {
+        "FPU"
+    }
+
+    fn read(&mut self, offset: u64, width: AccessWidth, _ctx: &mut SimContext<'_>) -> u32 {
+        let Ok(s) = self.state.lock() else {
+            return 0;
+        };
+        let reg = offset & !3;
+        let word = match reg {
+            0x04 => s.fpccr,
+            0x08 => s.fpcar,
+            0x0C => s.fpdscr,
+            0x10 => 0x1011_0021, // MVFR0
+            0x14 => 0x1100_0011, // MVFR1
+            0x18 => 0x0000_0000, // MVFR2
+            _ => 0,
+        };
+        extract_read(word, offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: AccessWidth, value: u32, _ctx: &mut SimContext<'_>) {
+        let Ok(mut s) = self.state.lock() else {
+            return;
+        };
+        let reg = offset & !3;
+        match reg {
+            0x04 => s.fpccr = merge_write(s.fpccr, offset, width, value),
+            0x08 => s.fpcar = merge_write(s.fpcar, offset, width, value),
+            0x0C => s.fpdscr = merge_write(s.fpdscr, offset, width, value),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsemu_core::{ClockTree, EventScheduler, PeriphId};
+
+    #[test]
+    fn scb_cpacr_and_fpu_mmio_registers() {
+        let state = ArmNvicState::shared(0x410F_C241);
+        let mut scb = ScbMmio::new(Arc::clone(&state));
+        let mut fpu = FpuMmio::new(Arc::clone(&state));
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = ArmNvicController::new(Arc::clone(&state));
+        let mut stop = false;
+        let mut ctx =
+            SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+
+        assert_eq!(scb.read(0x88, AccessWidth::Word, &mut ctx), 0);
+        scb.write(0x88, AccessWidth::Word, 0x00F0_0000, &mut ctx);
+        assert_eq!(scb.read(0x88, AccessWidth::Word, &mut ctx), 0x00F0_0000);
+
+        assert_eq!(fpu.read(0x04, AccessWidth::Word, &mut ctx), 0xC000_0000);
+        fpu.write(0x04, AccessWidth::Word, 0x8000_0001, &mut ctx);
+        assert_eq!(fpu.read(0x04, AccessWidth::Word, &mut ctx), 0x8000_0001);
+
+        fpu.write(0x08, AccessWidth::Word, 0x2000_1000, &mut ctx);
+        assert_eq!(fpu.read(0x08, AccessWidth::Word, &mut ctx), 0x2000_1000);
+
+        fpu.write(0x0C, AccessWidth::Word, 0x0300_0000, &mut ctx);
+        assert_eq!(fpu.read(0x0C, AccessWidth::Word, &mut ctx), 0x0300_0000);
+
+        assert_eq!(fpu.read(0x10, AccessWidth::Word, &mut ctx), 0x1011_0021);
+        assert_eq!(fpu.read(0x14, AccessWidth::Word, &mut ctx), 0x1100_0011);
+        assert_eq!(fpu.read(0x18, AccessWidth::Word, &mut ctx), 0x0000_0000);
+        // RO MVFR registers ignore writes
+        fpu.write(0x10, AccessWidth::Word, 0, &mut ctx);
+        assert_eq!(fpu.read(0x10, AccessWidth::Word, &mut ctx), 0x1011_0021);
     }
 }

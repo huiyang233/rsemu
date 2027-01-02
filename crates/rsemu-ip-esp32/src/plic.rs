@@ -100,6 +100,18 @@ impl Esp32PlicState {
         best
     }
 
+    fn intr_status_word(&self, word_idx: usize) -> u32 {
+        let base = word_idx * 32;
+        let mut mask = 0u32;
+        for bit in 0..32 {
+            let src = base + bit;
+            if src < NUM_SOURCES && self.src_pending[src] {
+                mask |= 1u32 << bit;
+            }
+        }
+        mask
+    }
+
     fn reset(&mut self) {
         *self = Self::new();
     }
@@ -171,13 +183,26 @@ impl InterruptController for Esp32PlicController {
 pub struct Esp32IntMtxMmio {
     name: String,
     state: Arc<Mutex<Esp32PlicState>>,
+    num_sources: usize,
 }
 
 impl Esp32IntMtxMmio {
     pub fn new(name: impl Into<String>, state: Arc<Mutex<Esp32PlicState>>) -> Self {
+        Self::with_num_sources(name, state, 77)
+    }
+
+    /// Creates an `INTERRUPT_CORE0` mapping matrix view with an explicit source count
+    /// so `CORE_0_INTR_STATUS` registers sit immediately after the map array
+    /// (`0x134..0x140` on ESP32-C6 with `77` sources, `0x104..0x110` on ESP32-H2 with `65`).
+    pub fn with_num_sources(
+        name: impl Into<String>,
+        state: Arc<Mutex<Esp32PlicState>>,
+        num_sources: usize,
+    ) -> Self {
         Self {
             name: name.into(),
             state,
+            num_sources: num_sources.min(NUM_SOURCES),
         }
     }
 }
@@ -193,8 +218,10 @@ impl MmioPeripheral for Esp32IntMtxMmio {
         };
         let reg = offset & !3;
         let idx = (reg / 4) as usize;
-        let word = if idx < NUM_SOURCES {
+        let word = if idx < self.num_sources {
             s.src_to_cpu[idx]
+        } else if idx < self.num_sources + 3 {
+            s.intr_status_word(idx - self.num_sources)
         } else {
             0
         };
@@ -207,7 +234,7 @@ impl MmioPeripheral for Esp32IntMtxMmio {
         };
         let reg = offset & !3;
         let idx = (reg / 4) as usize;
-        if idx < NUM_SOURCES {
+        if idx < self.num_sources && idx < NUM_SOURCES {
             let next = merge_write(s.src_to_cpu[idx], offset, width, value) & 0x1F;
             s.src_to_cpu[idx] = next;
             if s.src_pending[idx] && s.next_pending_line().is_some() {
@@ -291,5 +318,40 @@ impl MmioPeripheral for Esp32PlicMxMmio {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsemu_core::{ClockTree, EventScheduler, NullInterruptController, PeriphId};
+
+    #[test]
+    fn intr_status_registers_match_c6_and_h2_offsets() {
+        let state = Esp32PlicState::shared();
+        let mut intc = Esp32PlicController::new(state.clone());
+        let mut mtx_c6 = Esp32IntMtxMmio::with_num_sources("INT_MATRIX_C6", state.clone(), 77);
+        let mut mtx_h2 = Esp32IntMtxMmio::with_num_sources("INT_MATRIX_H2", state, 65);
+
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut null_intc = NullInterruptController;
+        let mut stop = false;
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut null_intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+
+        intc.raise_irq(51); // C6 TIMG0
+        assert_eq!(mtx_c6.read(0x138, AccessWidth::Word, &mut ctx), 1 << (51 - 32));
+        intc.lower_irq(51);
+
+        intc.raise_irq(41); // H2 TIMG0
+        assert_eq!(mtx_h2.read(0x108, AccessWidth::Word, &mut ctx), 1 << (41 - 32));
     }
 }

@@ -112,35 +112,40 @@
       "ip": "esp32c3.uart",
       "base": "0x60000000",
       "size": "0x400",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 33
     },
     {
       "name": "UART1",
       "ip": "esp32c3.uart",
       "base": "0x60001000",
       "size": "0x400",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 34
     },
     {
       "name": "I2C0",
       "ip": "esp32c3.i2c",
       "base": "0x60004000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 39
     },
     {
       "name": "TIMG0",
       "ip": "esp32c3.timg",
       "base": "0x60009000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 41
     },
     {
       "name": "TIMG1",
       "ip": "esp32c3.timg",
       "base": "0x6000A000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 43
     },
     {
       "name": "SYSTIMER",
@@ -148,9 +153,9 @@
       "base": "0x6000B000",
       "size": "0x1000",
       "irqs": [
-        null,
-        null,
-        null
+        45,
+        46,
+        47
       ]
     },
     {
@@ -158,13 +163,15 @@
       "ip": "esp32c3.spi",
       "base": "0x60081000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 59
     },
     {
       "name": "GPIO",
       "ip": "esp32c3.gpio",
       "base": "0x60091000",
-      "size": "0x800"
+      "size": "0x800",
+      "irq": 22
     },
     {
       "name": "PCR",
@@ -173,7 +180,8 @@
       "size": "0x1000",
       "params": {
         "sysclk_offset": "0x10c",
-        "xtal_mhz": "32"
+        "xtal_mhz": "32",
+        "spll_mhz": "96"
       }
     },
     {

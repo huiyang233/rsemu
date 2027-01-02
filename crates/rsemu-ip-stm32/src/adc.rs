@@ -40,8 +40,17 @@ const G4_IER_EOSIE: u32 = 1 << 3;
 const G4_CR_ADEN: u32 = 1 << 0;
 const G4_CR_ADDIS: u32 = 1 << 1;
 const G4_CR_ADSTART: u32 = 1 << 2;
+const G4_CR_JADSTART: u32 = 1 << 3;
 const G4_CR_ADSTP: u32 = 1 << 4;
+const G4_CR_JADSTP: u32 = 1 << 5;
 const G4_CR_ADCAL: u32 = 1 << 31;
+const G4_CR_W1S_MASK: u32 = G4_CR_ADEN
+    | G4_CR_ADDIS
+    | G4_CR_ADSTART
+    | G4_CR_JADSTART
+    | G4_CR_ADSTP
+    | G4_CR_JADSTP
+    | G4_CR_ADCAL;
 const G4_CFGR_CONT: u32 = 1 << 13;
 
 const TAG_EOC: u32 = 1;
@@ -333,9 +342,13 @@ impl Stm32Adc {
             }
             0x04 => self.cr1 = merge_write(self.cr1, offset, width, value),
             0x08 => {
-                let next = merge_write(self.cr2, offset, width, value);
+                // In ADC_CR (RM0440 §21.7.3), ADEN/ADDIS/ADSTART/JADSTART/ADSTP/JADSTP/ADCAL
+                // are write-1-only control bits: writing 0 to them must not clear them.
+                let written = merge_write(0, offset, width, value);
+                let merged_non_w1s = merge_write(self.cr2, offset, width, value) & !G4_CR_W1S_MASK;
+                let next = merged_non_w1s | ((self.cr2 | written) & G4_CR_W1S_MASK);
                 let mut cr = next & !G4_CR_ADCAL; // ADCAL self-clears immediately
-                if (next & G4_CR_ADDIS) != 0 {
+                if (written & G4_CR_ADDIS) != 0 {
                     cr &= !(G4_CR_ADEN | G4_CR_ADDIS | G4_CR_ADSTART | G4_CR_ADSTP);
                     self.sr &= !G4_ISR_ADRDY;
                     self.conv_pending = false;
@@ -343,10 +356,10 @@ impl Stm32Adc {
                     if let Some(tok) = self.event.take() {
                         ctx.cancel_event(tok);
                     }
-                } else if (next & G4_CR_ADEN) != 0 {
+                } else if (written & G4_CR_ADEN) != 0 {
                     self.sr |= G4_ISR_ADRDY;
                 }
-                if (next & G4_CR_ADSTP) != 0 {
+                if (written & G4_CR_ADSTP) != 0 {
                     cr &= !(G4_CR_ADSTART | G4_CR_ADSTP);
                     self.conv_pending = false;
                     self.next_step_after_dr = false;
@@ -355,7 +368,7 @@ impl Stm32Adc {
                     }
                 }
                 self.cr2 = cr;
-                if (next & G4_CR_ADSTART) != 0 && (self.cr2 & G4_CR_ADEN) != 0 {
+                if (written & G4_CR_ADSTART) != 0 && (self.cr2 & G4_CR_ADEN) != 0 {
                     self.start_sequence(ctx);
                 }
             }
@@ -471,5 +484,63 @@ impl MmioPeripheral for Stm32Adc {
         self.next_step_after_dr = false;
         self.conv_done_ps = 0;
         self.event = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsemu_core::{ClockTree, EventScheduler, NullInterruptController, PeriphId, ms_to_ps};
+
+    use super::*;
+
+    #[test]
+    fn g4_adc_cr_w1s_preserves_aden_and_triggers_conversion() {
+        let mut adc = Stm32Adc::new_with_variant("ADC1", "pclk2", Some(18), None, AdcVariant::G4);
+        adc.input_handle().set_channel(1, 2048);
+
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("pclk2", 16_000_000);
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+
+        {
+            let mut ctx = SimContext::new(
+                0,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            );
+            adc.write(0x30, AccessWidth::Word, 1 << 6, &mut ctx); // L=0, SQ1=1
+            adc.write(0x08, AccessWidth::Word, G4_CR_ADEN, &mut ctx);
+            assert_ne!(adc.read(0x00, AccessWidth::Word, &mut ctx) & G4_ISR_ADRDY, 0);
+            // Write ADVREGEN (bit 28) | ADSTART with ADEN bit 0 = 0.
+            let advregen = 1 << 28;
+            adc.write(0x08, AccessWidth::Word, advregen | G4_CR_ADSTART, &mut ctx);
+            let cr = adc.read(0x08, AccessWidth::Word, &mut ctx);
+            assert_ne!(cr & G4_CR_ADEN, 0);
+            assert_ne!(cr & advregen, 0);
+            assert_ne!(cr & G4_CR_ADSTART, 0);
+        }
+
+        let mut ctx = SimContext::new(
+            ms_to_ps(1),
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+        let isr = adc.read(0x00, AccessWidth::Word, &mut ctx);
+        assert_ne!(isr & G4_ISR_EOC, 0);
+        // Single-conversion mode clears ADSTART when complete while keeping ADEN=1.
+        let cr_done = adc.read(0x08, AccessWidth::Word, &mut ctx);
+        assert_ne!(cr_done & G4_CR_ADEN, 0);
+        assert_eq!(cr_done & G4_CR_ADSTART, 0);
+        assert_eq!(adc.read(0x40, AccessWidth::Word, &mut ctx), 2048);
     }
 }

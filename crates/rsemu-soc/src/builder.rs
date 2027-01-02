@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use rsemu_core::{
     AddressSpace, AliasRegion, AnalogSource, BitBandRegion, ClockTree, CoreSpec, CpuBackend,
@@ -21,11 +22,11 @@ use rsemu_ip_esp32::{
     Esp32C3Uart, Esp32ClicController, Esp32ClicIntMtxMmio, Esp32ClicMmio, Esp32ClicState,
     Esp32GpioInputHandle, Esp32I2cAnaMst, Esp32IntMtxMmio, Esp32LpTimer, Esp32LpWdt, Esp32Pcr,
     Esp32PhyStub, Esp32PlicController, Esp32PlicMxMmio, Esp32PlicState, Esp32Pmu, Esp32Rng,
-    Esp32WifiMac, Esp32XtensaIntController, Esp32XtensaIntMatrixMmio, Esp32XtensaIntMatrixState,
-    encode_rom_stub, encode_xtensa_rom_stub,
+    Esp32SmpBootState, Esp32WifiMac, Esp32XtensaIntController, Esp32XtensaIntMatrixMmio,
+    Esp32XtensaIntMatrixState, encode_rom_stub, encode_xtensa_j, encode_xtensa_rom_stub,
 };
 use rsemu_ip_stm32::{
-    AdcInputHandle, AdcVariant, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle,
+    AdcInputHandle, AdcVariant, ArmNvicController, ArmNvicState, DwtMmio, ExtiHandle, FpuMmio,
     GpioInputHandle, NvicMmio, RccVariant, ScbMmio, Stm32Adc, Stm32DmaV1, Stm32DmaV2, Stm32Exti,
     Stm32Flash, Stm32GpioV1, Stm32GpioV2, Stm32I2cV1, Stm32I2cV2, Stm32Pwr, Stm32Rcc, Stm32SpiV1,
     Stm32SpiV2, Stm32Timer, Stm32UsartV1, Stm32UsartV2, SysTickMmio,
@@ -172,6 +173,11 @@ impl SocBuilder {
                     0x100,
                     Box::new(ScbMmio::new(state.clone())),
                 );
+                space.register_peripheral(
+                    0xE000_EF30,
+                    0x20,
+                    Box::new(FpuMmio::new(state.clone())),
+                );
                 Box::new(ArmNvicController::new(state))
             }
             IntcConfig::Esp32c3IntMatrix => {
@@ -196,11 +202,16 @@ impl SocBuilder {
                     Some(raw) => parse_u64_addr(raw)?,
                     None => 0x2000_1000,
                 };
+                let num_sources = if config.id == "esp32h2" { 65 } else { 77 };
                 let state = Esp32PlicState::shared();
                 space.register_peripheral(
                     mtx_base,
                     0x1000,
-                    Box::new(Esp32IntMtxMmio::new("INT_MATRIX", state.clone())),
+                    Box::new(Esp32IntMtxMmio::with_num_sources(
+                        "INT_MATRIX",
+                        state.clone(),
+                        num_sources,
+                    )),
                 );
                 space.register_peripheral(
                     plic_base,
@@ -237,14 +248,14 @@ impl SocBuilder {
                     None => 0x600C_2000,
                 };
                 let state = Esp32XtensaIntMatrixState::shared();
+                let status_base = if config.id == "esp32s3" { 0x18C } else { 0x190 };
                 space.register_peripheral(
                     base,
                     0x800,
-                    Box::new(Esp32XtensaIntMatrixMmio::for_core(
-                        "INT_MATRIX",
-                        state.clone(),
-                        0,
-                    )),
+                    Box::new(
+                        Esp32XtensaIntMatrixMmio::for_core("INT_MATRIX", state.clone(), 0)
+                            .with_status_base(status_base),
+                    ),
                 );
                 if config.cores >= 2 {
                     let core1_base = match &config.intc_core1_base {
@@ -254,11 +265,14 @@ impl SocBuilder {
                     space.register_peripheral(
                         core1_base,
                         0x800,
-                        Box::new(Esp32XtensaIntMatrixMmio::for_core(
-                            "INT_MATRIX_CORE1",
-                            state.clone(),
-                            1,
-                        )),
+                        Box::new(
+                            Esp32XtensaIntMatrixMmio::for_core(
+                                "INT_MATRIX_CORE1",
+                                state.clone(),
+                                1,
+                            )
+                            .with_status_base(status_base),
+                        ),
                     );
                     smp_core1_intc = Some(Box::new(Esp32XtensaIntController::for_core(
                         state.clone(),
@@ -288,6 +302,11 @@ impl SocBuilder {
 
         let default_adc_variant = infer_adc_variant(config);
         let default_esp32_pins = infer_esp32_gpio_pins(config);
+        let smp_boot = if config.arch == SocArchConfig::Xtensa && config.cores >= 2 {
+            Some(Esp32SmpBootState::shared())
+        } else {
+            None
+        };
 
         for p in &config.peripherals {
             if p.ip == "stm32.exti" {
@@ -300,6 +319,7 @@ impl SocBuilder {
                 default_adc_variant,
                 default_esp32_pins,
                 default_exti.as_ref(),
+                smp_boot.as_ref(),
                 &mut devices,
                 &mut handles,
             )?;
@@ -333,11 +353,35 @@ impl SocBuilder {
                     let sz = parse_u64_addr(&r.size).ok()?;
                     Some(s + sz.saturating_sub(0x1000))
                 });
+            let mut xtensa_pool_addr = config
+                .memory_regions
+                .iter()
+                .find(|r| r.name == "IROM_MASK")
+                .and_then(|r| {
+                    let s = parse_u64_addr(&r.start).ok()?;
+                    let sz = parse_u64_addr(&r.size).ok()?;
+                    if sz > 0x10000 {
+                        Some(s + 0x10000)
+                    } else {
+                        None
+                    }
+                });
             for stub in &config.rom_stubs {
                 let addr = parse_u64_addr(&stub.addr)?;
                 if config.arch == SocArchConfig::Xtensa {
                     let code = encode_xtensa_rom_stub(&stub.kind)?;
-                    space.load_bytes(addr, &code)?;
+                    if code.len() > 12
+                        && let Some(pool) = xtensa_pool_addr.as_mut()
+                    {
+                        let target = *pool;
+                        space.load_bytes(target, &code)?;
+                        *pool += ((code.len() as u64) + 3) & !3;
+                        let off = (target as i64 - addr as i64) as i32;
+                        let jmp = encode_xtensa_j(off)?;
+                        space.load_bytes(addr, &jmp)?;
+                    } else {
+                        space.load_bytes(addr, &code)?;
+                    }
                     continue;
                 }
                 let code = encode_rom_stub(&stub.kind)?;
@@ -378,7 +422,7 @@ impl SocBuilder {
                 Some(raw) => (parse_u64_addr(raw)?, true),
                 None => (entry_addr, false),
             };
-            let machine = SimMachine::new_smp(
+            let mut machine = SimMachine::new_smp(
                 vec![
                     CoreSpec {
                         cpu: Box::new(cpu0),
@@ -397,6 +441,9 @@ impl SocBuilder {
                 clocks,
                 config.cpu_clock_domain.clone(),
             )?;
+            if let Some(init_sp) = infer_initial_sp(config)? {
+                machine.set_initial_sp(1, init_sp);
+            }
             return Ok((machine, handles));
         }
 
@@ -460,7 +507,7 @@ impl SocBuilder {
             }
         };
 
-        let machine = SimMachine::new(
+        let mut machine = SimMachine::new(
             cpu,
             space,
             intc,
@@ -468,6 +515,19 @@ impl SocBuilder {
             config.cpu_clock_domain.clone(),
             entry_addr,
         );
+        match config.arch {
+            SocArchConfig::Riscv32 => {
+                if let Some(init_sp) = infer_initial_sp(config)? {
+                    machine.set_initial_sp(2, init_sp);
+                }
+            }
+            SocArchConfig::Xtensa => {
+                if let Some(init_sp) = infer_initial_sp(config)? {
+                    machine.set_initial_sp(1, init_sp);
+                }
+            }
+            SocArchConfig::ArmM => {}
+        }
         Ok((machine, handles))
     }
 }
@@ -515,11 +575,32 @@ fn infer_esp32_gpio_pins(config: &SocConfig) -> usize {
     }
 }
 
+fn infer_initial_sp(config: &SocConfig) -> Result<Option<u64>, String> {
+    if let Some(raw) = &config.initial_sp {
+        return Ok(Some(parse_u64_addr(raw)?));
+    }
+    let ram = config
+        .memory_regions
+        .iter()
+        .find(|r| r.writable && (r.name == "RAM" || r.name == "DRAM"))
+        .or_else(|| config.memory_regions.iter().find(|r| r.writable));
+    let Some(region) = ram else {
+        return Ok(None);
+    };
+    let start = parse_u64_addr(&region.start)?;
+    let size = parse_u64_addr(&region.size)?;
+    if size < 0x100 {
+        return Ok(None);
+    }
+    Ok(Some((start + size - 0x100) & !0xF))
+}
+
 fn build_peripheral(
     p: &SocPeripheralConfig,
     default_adc_variant: AdcVariant,
     default_esp32_pins: usize,
     default_exti: Option<&ExtiHandle>,
+    smp_boot: Option<&Arc<Mutex<Esp32SmpBootState>>>,
     devices: &mut BoardDevices,
     handles: &mut BoardHandles,
 ) -> Result<Box<dyn MmioPeripheral>, String> {
@@ -674,15 +755,19 @@ fn build_peripheral(
             Ok(Box::new(adc))
         }
         "esp32c3.system" => {
-            if p.irqs.is_empty() {
-                Ok(Box::new(Esp32C3System::new(&p.name)))
+            let mut sys = if p.irqs.is_empty() {
+                Esp32C3System::new(&p.name)
             } else {
                 let mut sw_irqs = [None; 4];
                 for (i, v) in p.irqs.iter().take(4).enumerate() {
                     sw_irqs[i] = *v;
                 }
-                Ok(Box::new(Esp32C3System::with_sw_irqs(&p.name, sw_irqs)))
+                Esp32C3System::with_sw_irqs(&p.name, sw_irqs)
+            };
+            if let Some(boot) = smp_boot {
+                sys = sys.with_smp_boot(boot.clone());
             }
+            Ok(Box::new(sys))
         }
         "esp32.rng" => {
             let data_offset = param_u64(p, "data_offset", 0x0B0);
@@ -709,19 +794,41 @@ fn build_peripheral(
                 Ok(Box::new(Esp32PhyStub::with_presets(&p.name, presets)))
             }
         }
-        "esp32c3.rtc_cntl" => Ok(Box::new(Esp32C3RtcCntl::new(&p.name))),
-        "esp32.pcr" => Ok(Box::new(Esp32Pcr::new(
-            &p.name,
-            param_u64(p, "sysclk_offset", 0x110),
-            param_u64(p, "xtal_mhz", 40) as u32,
-        ))),
+        "esp32c3.rtc_cntl" => {
+            let mut rtc = Esp32C3RtcCntl::new(&p.name);
+            if let Some(boot) = smp_boot {
+                rtc = rtc.with_smp_boot(boot.clone());
+            }
+            Ok(Box::new(rtc))
+        }
+        "esp32.pcr" => {
+            let mut pcr = Esp32Pcr::new(
+                &p.name,
+                param_u64(p, "sysclk_offset", 0x110),
+                param_u64(p, "xtal_mhz", 40) as u32,
+            );
+            if let Some(raw) = p.params.get("spll_mhz")
+                && let Ok(mhz) = parse_u64_addr(raw)
+            {
+                pcr = pcr.with_spll_mhz(mhz as u32);
+            }
+            Ok(Box::new(pcr))
+        }
         "esp32.pmu" => Ok(Box::new(Esp32Pmu::new(&p.name))),
         "esp32.lp_wdt" => Ok(Box::new(Esp32LpWdt::new(&p.name))),
         "esp32.lp_timer" => Ok(Box::new(Esp32LpTimer::new(
             &p.name,
             param_u64(p, "freq_hz", 136_000),
         ))),
-        "esp32.i2c_ana_mst" => Ok(Box::new(Esp32I2cAnaMst::new(&p.name))),
+        "esp32.i2c_ana_mst" => {
+            let mut mst = Esp32I2cAnaMst::new(&p.name);
+            if let Some(raw) = p.params.get("cal_done_offset")
+                && let Ok(off) = parse_u64_addr(raw)
+            {
+                mst = mst.with_cal_done_offset(off);
+            }
+            Ok(Box::new(mst))
+        }
         "esp32c3.efuse" => {
             let mut words = HashMap::new();
             for (k, v) in &p.params {

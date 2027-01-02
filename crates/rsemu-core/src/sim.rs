@@ -6,7 +6,7 @@ use crate::address_space::{AddressSpace, DispatchEnv};
 use crate::bus::AccessWidth;
 use crate::cpu_backend::{CpuBackend, RunContext, StopReason};
 use crate::intc::InterruptController;
-use crate::mmio::DmaMemory;
+use crate::mmio::{CoreControlOp, DmaMemory};
 use crate::pacer::{PacingMode, RealTimePacer};
 use crate::scheduler::EventScheduler;
 use crate::time::{ClockTree, SimTimePs, VirtualClock, cycles_to_ps, ps_to_cycles};
@@ -52,6 +52,7 @@ struct CoreSlot {
     cpu: Box<dyn CpuBackend>,
     intc: Box<dyn InterruptController>,
     entry_addr: u64,
+    initial_sp: Option<(u32, u64)>,
     initial_started: bool,
     started: bool,
 }
@@ -83,6 +84,7 @@ impl SimMachine {
                 cpu,
                 intc,
                 entry_addr,
+                initial_sp: None,
                 initial_started: true,
                 started: true,
             }],
@@ -112,6 +114,7 @@ impl SimMachine {
                 cpu: spec.cpu,
                 intc: spec.intc,
                 entry_addr: spec.entry_addr,
+                initial_sp: None,
                 initial_started: spec.started,
                 started: spec.started,
             })
@@ -165,6 +168,11 @@ impl SimMachine {
         self.cores[0].entry_addr = addr;
     }
 
+    /// Configures an initial stack pointer written to core 0 register `sp_reg_index` on `reset()`.
+    pub fn set_initial_sp(&mut self, sp_reg_index: u32, sp_addr: u64) {
+        self.cores[0].initial_sp = Some((sp_reg_index, sp_addr));
+    }
+
     /// Resets all cores, peripherals, interrupt controllers, scheduler, and virtual clock.
     pub fn reset(&mut self) -> Result<(), String> {
         self.scheduler.clear();
@@ -177,6 +185,9 @@ impl SimMachine {
             slot.intc.reset();
             slot.started = slot.initial_started;
             slot.cpu.reset(&self.address_space, slot.entry_addr)?;
+            if let Some((reg_idx, sp_val)) = slot.initial_sp {
+                let _ = slot.cpu.write_reg(reg_idx, sp_val);
+            }
         }
         Ok(())
     }
@@ -335,9 +346,24 @@ impl SimMachine {
         self.step_quantum_smp(max_insns)
     }
 
+    fn apply_pending_core_ops(&mut self) -> Result<(), String> {
+        for op in self.address_space.take_core_ops() {
+            match op {
+                CoreControlOp::Start { core, entry_addr } => {
+                    self.start_core(core, entry_addr)?;
+                }
+                CoreControlOp::Halt { core } => {
+                    self.halt_core(core);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn step_quantum_single(&mut self, max_insns: u64) -> Result<QuantumReport, String> {
         let _ = self.poll_external_inputs();
         let events_fired = self.dispatch_due_events();
+        self.apply_pending_core_ops()?;
         let interrupts_delivered = self.try_deliver_interrupt()?;
 
         let cpu_hz = self.clocks.hz(&self.cpu_clock_domain).max(1);
@@ -349,6 +375,7 @@ impl SimMachine {
             }
             Some(_) => {
                 let more = self.dispatch_due_events();
+                self.apply_pending_core_ops()?;
                 let more_irqs = self.try_deliver_interrupt()?;
                 return Ok(QuantumReport {
                     insns_executed: 0,
@@ -372,6 +399,7 @@ impl SimMachine {
             };
             core0.cpu.run_budget(budget, &mut run_ctx)?
         };
+        self.apply_pending_core_ops()?;
 
         self.total_insns = self.total_insns.saturating_add(outcome.insns_executed);
         self.clock.advance_cycles(outcome.insns_executed, cpu_hz);
@@ -386,6 +414,7 @@ impl SimMachine {
         }
 
         let extra_events = self.dispatch_due_events();
+        self.apply_pending_core_ops()?;
         let extra_irqs = self.try_deliver_interrupt()?;
         self.pacer.pace(self.clock.now_ps());
 
@@ -400,6 +429,7 @@ impl SimMachine {
     fn step_quantum_smp(&mut self, max_insns: u64) -> Result<QuantumReport, String> {
         let _ = self.poll_external_inputs();
         let events_fired = self.dispatch_due_events();
+        self.apply_pending_core_ops()?;
         let interrupts_delivered = self.try_deliver_all_interrupts()?;
 
         let cpu_hz = self.clocks.hz(&self.cpu_clock_domain).max(1);
@@ -411,6 +441,7 @@ impl SimMachine {
             }
             Some(_) => {
                 let more = self.dispatch_due_events();
+                self.apply_pending_core_ops()?;
                 let more_irqs = self.try_deliver_all_interrupts()?;
                 return Ok(QuantumReport {
                     insns_executed: 0,
@@ -449,6 +480,7 @@ impl SimMachine {
                 };
                 slot.cpu.run_budget(slice, &mut run_ctx)?
             };
+            self.apply_pending_core_ops()?;
             max_insns_executed = max_insns_executed.max(outcome.insns_executed);
             total_slice_insns = total_slice_insns.saturating_add(outcome.insns_executed);
             if self.cores[idx].intc.has_wake_event() {
@@ -488,6 +520,7 @@ impl SimMachine {
         }
 
         let extra_events = self.dispatch_due_events();
+        self.apply_pending_core_ops()?;
         let extra_irqs = self.try_deliver_all_interrupts()?;
         self.pacer.pace(self.clock.now_ps());
 
@@ -641,5 +674,198 @@ impl SimMachine {
         } else {
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu_backend::StepOutcome;
+    use crate::intc::NullInterruptController;
+    use crate::mmio::{MmioPeripheral, SimContext};
+
+    struct MockCpu {
+        pc: u64,
+        sp: u64,
+        regs: [u64; 4],
+        action: Option<(u64, u32)>,
+        steps: u64,
+    }
+
+    impl MockCpu {
+        fn new(action: Option<(u64, u32)>) -> Self {
+            Self {
+                pc: 0,
+                sp: 0,
+                regs: [0; 4],
+                action,
+                steps: 0,
+            }
+        }
+    }
+
+    impl CpuBackend for MockCpu {
+        fn reset(&mut self, _as: &AddressSpace, entry_addr: u64) -> Result<(), String> {
+            self.pc = entry_addr;
+            self.sp = 0x1000;
+            self.regs = [0; 4];
+            Ok(())
+        }
+
+        fn run_budget(
+            &mut self,
+            _budget: u64,
+            ctx: &mut RunContext<'_>,
+        ) -> Result<StepOutcome, String> {
+            self.steps += 1;
+            if let Some((addr, val)) = self.action.take() {
+                let mut stop = false;
+                let mut env = DispatchEnv {
+                    now_ps: ctx.now_ps,
+                    clocks: ctx.clocks,
+                    scheduler: ctx.scheduler,
+                    intc: ctx.intc,
+                    stop_requested: &mut stop,
+                    dma_override: None,
+                };
+                ctx.address_space
+                    .write(addr, AccessWidth::Word, val, &mut env)?;
+                return Ok(StepOutcome {
+                    insns_executed: 1,
+                    stop_reason: if stop {
+                        StopReason::MmioStop
+                    } else {
+                        StopReason::BudgetReached
+                    },
+                });
+            }
+            Ok(StepOutcome {
+                insns_executed: 1,
+                stop_reason: StopReason::BudgetReached,
+            })
+        }
+
+        fn pc(&self) -> u64 {
+            self.pc
+        }
+        fn sp(&self) -> u64 {
+            self.sp
+        }
+        fn read_reg(&self, index: u32) -> Result<u64, String> {
+            self.regs
+                .get(index as usize)
+                .copied()
+                .ok_or_else(|| "bad reg".to_string())
+        }
+        fn write_reg(&mut self, index: u32, value: u64) -> Result<(), String> {
+            let slot = self
+                .regs
+                .get_mut(index as usize)
+                .ok_or_else(|| "bad reg".to_string())?;
+            *slot = value;
+            if index == 2 {
+                self.sp = value;
+            }
+            Ok(())
+        }
+        fn read_mem(&self, _addr: u64, _buf: &mut [u8]) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+        fn write_mem(&mut self, _addr: u64, _data: &[u8]) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+        fn can_accept_exception(&self, _priority: u8) -> bool {
+            false
+        }
+        fn in_exception(&self) -> bool {
+            false
+        }
+        fn deliver_exception(
+            &mut self,
+            _exception_num: u32,
+            _ctx: &mut RunContext<'_>,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    struct CoreCtrlPeriph;
+    impl MmioPeripheral for CoreCtrlPeriph {
+        fn name(&self) -> &str {
+            "CORE_CTRL"
+        }
+        fn read(&mut self, _offset: u64, _width: AccessWidth, _ctx: &mut SimContext<'_>) -> u32 {
+            0
+        }
+        fn write(
+            &mut self,
+            _offset: u64,
+            _width: AccessWidth,
+            value: u32,
+            ctx: &mut SimContext<'_>,
+        ) {
+            if value == 0 {
+                ctx.request_core_halt(1);
+            } else {
+                ctx.request_core_start(1, Some(u64::from(value)));
+            }
+        }
+    }
+
+    #[test]
+    fn smp_dynamic_core_start_and_halt_via_mmio() {
+        let mut space = AddressSpace::new();
+        space.register_peripheral(0x5000_0000, 0x100, Box::new(CoreCtrlPeriph));
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("cpu", 10_000_000);
+
+        let mut machine = SimMachine::new_smp(
+            vec![
+                CoreSpec {
+                    cpu: Box::new(MockCpu::new(Some((0x5000_0000, 0x4200_1234)))),
+                    intc: Box::new(NullInterruptController),
+                    entry_addr: 0x4000_0000,
+                    started: true,
+                },
+                CoreSpec {
+                    cpu: Box::new(MockCpu::new(Some((0x5000_0000, 0)))),
+                    intc: Box::new(NullInterruptController),
+                    entry_addr: 0x4000_0004,
+                    started: false,
+                },
+            ],
+            space,
+            clocks,
+            "cpu",
+        )
+        .unwrap();
+
+        machine.reset().unwrap();
+        assert!(machine.is_core_started(0));
+        assert!(!machine.is_core_started(1));
+
+        // First quantum: core 0 writes 0x4200_1234 -> starts core 1 at 0x4200_1234,
+        // and core 1 immediately runs in the same quantum and writes 0 -> halts itself.
+        machine.step_quantum(16).unwrap();
+        assert_eq!(machine.core_pc(1), Some(0x4200_1234));
+        assert!(!machine.is_core_started(1));
+    }
+
+    #[test]
+    fn set_initial_sp_applies_on_reset() {
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("cpu", 10_000_000);
+        let mut machine = SimMachine::new(
+            Box::new(MockCpu::new(None)),
+            AddressSpace::new(),
+            Box::new(NullInterruptController),
+            clocks,
+            "cpu",
+            0x4000_0000,
+        );
+        machine.set_initial_sp(2, 0x3FCE_FFF0);
+        machine.reset().unwrap();
+        assert_eq!(machine.read_reg(2).unwrap(), 0x3FCE_FFF0);
+        assert_eq!(machine.sp(), 0x3FCE_FFF0);
     }
 }

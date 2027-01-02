@@ -11,6 +11,7 @@ use crate::{extract_read, merge_write};
 const CR1_START: u32 = 1 << 8;
 const CR1_STOP: u32 = 1 << 9;
 const CR1_ACK: u32 = 1 << 10;
+const CR1_POS: u32 = 1 << 11;
 const SR1_SB: u32 = 1 << 0;
 const SR1_ADDR: u32 = 1 << 1;
 const SR1_BTF: u32 = 1 << 2;
@@ -46,8 +47,11 @@ pub struct Stm32I2cV1 {
     phase: I2cV1Phase,
     busy_until_ps: SimTimePs,
     rx_ready_ps: SimTimePs,
-    rx_pending: bool,
+    rx_dr: Option<u8>,
+    rx_shift_full: bool,
+    rx_in_flight: bool,
     stop_pending: bool,
+    method2_tail: bool,
     last_rx: u8,
 }
 
@@ -75,8 +79,11 @@ impl Stm32I2cV1 {
             phase: I2cV1Phase::Idle,
             busy_until_ps: 0,
             rx_ready_ps: 0,
-            rx_pending: false,
+            rx_dr: None,
+            rx_shift_full: false,
+            rx_in_flight: false,
             stop_pending: false,
+            method2_tail: false,
             last_rx: 0,
         }
     }
@@ -88,19 +95,48 @@ impl Stm32I2cV1 {
             slave.stop();
         }
         self.phase = I2cV1Phase::Idle;
-        self.rx_pending = false;
+        self.rx_dr = None;
+        self.rx_shift_full = false;
+        self.rx_in_flight = false;
         self.stop_pending = false;
+        self.method2_tail = false;
         self.sr1 &= !(SR1_SB | SR1_ADDR | SR1_TXE | SR1_BTF | SR1_RXNE);
         self.sr2 &= !(SR2_MSL | SR2_BUSY | SR2_TRA);
     }
 
-    fn update_rx_flags(&mut self, now_ps: SimTimePs) {
-        if self.phase == I2cV1Phase::MasterRead && self.rx_pending && now_ps >= self.rx_ready_ps {
-            self.rx_pending = false;
-            self.sr1 |= SR1_RXNE;
-            if (self.cr1 & CR1_ACK) != 0 {
-                self.sr1 |= SR1_BTF;
+    fn update_rx_flags(&mut self, now_ps: SimTimePs, byte_time_ps: SimTimePs) {
+        if self.phase != I2cV1Phase::MasterRead {
+            return;
+        }
+        // Advance at most two pipeline stages (DR + shift register).
+        // Defer slave.read_byte() until a byte enters DR so speculative shift-register
+        // prefetch never consumes an unread byte from a slave before STOP.
+        for _ in 0..2 {
+            if !self.rx_in_flight || now_ps < self.rx_ready_ps {
+                break;
             }
+            let ready_at = self.rx_ready_ps;
+            self.rx_in_flight = false;
+            if self.rx_dr.is_none() {
+                let b = self.slave.as_mut().map_or(0xFF, |s| s.read_byte());
+                self.rx_dr = Some(b);
+                if (self.cr1 & CR1_ACK) != 0 && !self.stop_pending && !self.rx_shift_full {
+                    self.rx_in_flight = true;
+                    self.rx_ready_ps = ready_at.saturating_add(byte_time_ps);
+                }
+            } else if !self.rx_shift_full {
+                self.rx_shift_full = true;
+            }
+        }
+        if self.rx_dr.is_some() {
+            self.sr1 |= SR1_RXNE;
+        } else {
+            self.sr1 &= !SR1_RXNE;
+        }
+        if self.rx_dr.is_some() && self.rx_shift_full {
+            self.sr1 |= SR1_BTF;
+        } else {
+            self.sr1 &= !SR1_BTF;
         }
     }
 
@@ -132,17 +168,40 @@ impl MmioPeripheral for Stm32I2cV1 {
             0x0C => self.oar2,
             0x10 => {
                 if self.phase == I2cV1Phase::MasterRead {
-                    let b = self.slave.as_mut().map_or(0xFF, |s| s.read_byte());
+                    let byte_time = self.byte_time_ps(ctx);
+                    self.update_rx_flags(ctx.now_ps(), byte_time);
+                    let had_btf = (self.sr1 & SR1_BTF) != 0;
+                    let b = self
+                        .rx_dr
+                        .take()
+                        .or_else(|| self.slave.as_mut().map(|s| s.read_byte()))
+                        .unwrap_or(0xFF);
                     self.last_rx = b;
-                    self.sr1 &= !(SR1_RXNE | SR1_BTF);
-                    if self.stop_pending {
-                        self.finish_stop();
-                    } else if (self.cr1 & CR1_ACK) != 0 {
-                        // Schedule next byte lazily while master continues ACKing reads.
-                        self.rx_pending = true;
-                        self.rx_ready_ps = ctx.now_ps().saturating_add(self.byte_time_ps(ctx));
+                    if self.rx_shift_full {
+                        self.rx_shift_full = false;
+                        let next_b = self.slave.as_mut().map_or(0xFF, |s| s.read_byte());
+                        self.rx_dr = Some(next_b);
+                    }
+                    if self.rx_dr.is_some() {
+                        self.sr1 |= SR1_RXNE;
                     } else {
-                        self.rx_pending = false;
+                        self.sr1 &= !SR1_RXNE;
+                    }
+                    self.sr1 &= !SR1_BTF;
+                    if self.stop_pending {
+                        if self.rx_dr.is_none() && !self.rx_shift_full && !self.rx_in_flight {
+                            self.finish_stop();
+                        }
+                    } else if (self.cr1 & CR1_ACK) != 0 || had_btf {
+                        if had_btf && (self.cr1 & CR1_ACK) == 0 {
+                            // RM0008 §26.3.3 Method 2 tail: ACK cleared with BTF=1 before reading
+                            // byte N-2; clock final byte N before STOP completes.
+                            self.method2_tail = true;
+                        }
+                        if !self.rx_in_flight && (self.rx_dr.is_none() || !self.rx_shift_full) {
+                            self.rx_in_flight = true;
+                            self.rx_ready_ps = ctx.now_ps().saturating_add(byte_time);
+                        }
                     }
                     u32::from(b)
                 } else {
@@ -150,7 +209,8 @@ impl MmioPeripheral for Stm32I2cV1 {
                 }
             }
             0x14 => {
-                self.update_rx_flags(ctx.now_ps());
+                let byte_time = self.byte_time_ps(ctx);
+                self.update_rx_flags(ctx.now_ps(), byte_time);
                 let mut sr1 = self.sr1;
                 if ctx.now_ps() < self.busy_until_ps {
                     sr1 &= !(SR1_TXE | SR1_BTF);
@@ -159,7 +219,18 @@ impl MmioPeripheral for Stm32I2cV1 {
             }
             0x18 => {
                 // Reading SR2 after SR1 clears ADDR flag per RM0090.
+                let was_addr = (self.sr1 & SR1_ADDR) != 0;
                 self.sr1 &= !SR1_ADDR;
+                if was_addr
+                    && self.phase == I2cV1Phase::MasterRead
+                    && !self.rx_in_flight
+                    && !self.rx_shift_full
+                    && !self.stop_pending
+                    && (self.cr1 & (CR1_ACK | CR1_POS)) != 0
+                {
+                    self.rx_in_flight = true;
+                    self.rx_ready_ps = ctx.now_ps().saturating_add(self.byte_time_ps(ctx));
+                }
                 self.sr2
             }
             0x1C => self.ccr,
@@ -186,13 +257,22 @@ impl MmioPeripheral for Stm32I2cV1 {
                     }
                 }
                 if (next & CR1_STOP) != 0 {
-                    // Per RM0090 1-byte / last-byte read sequence, firmware clears ACK and sets STOP
-                    // before reading the final byte from DR; defer STOP until DR is drained.
-                    if self.phase == I2cV1Phase::MasterRead
-                        && (self.cr1 & CR1_ACK) == 0
-                        && ((self.sr1 & SR1_RXNE) != 0 || self.rx_pending)
-                    {
-                        self.stop_pending = true;
+                    if self.phase == I2cV1Phase::MasterRead && (self.cr1 & CR1_ACK) == 0 {
+                        let byte_time = self.byte_time_ps(ctx);
+                        self.update_rx_flags(ctx.now_ps(), byte_time);
+                        if self.rx_dr.is_some() {
+                            if !self.method2_tail && (self.cr1 & CR1_POS) == 0 {
+                                // Simple polling / 1-byte read: firmware cleared ACK and set STOP
+                                // expecting to drain only the byte already in DR, then finish STOP.
+                                self.rx_shift_full = false;
+                                self.rx_in_flight = false;
+                            }
+                            self.stop_pending = true;
+                        } else if self.rx_shift_full || self.rx_in_flight {
+                            self.stop_pending = true;
+                        } else {
+                            self.finish_stop();
+                        }
                     } else {
                         self.finish_stop();
                     }
@@ -217,12 +297,14 @@ impl MmioPeripheral for Stm32I2cV1 {
                             if is_read {
                                 self.phase = I2cV1Phase::MasterRead;
                                 self.sr2 &= !SR2_TRA;
-                                self.sr1 |= SR1_RXNE;
-                                self.rx_pending = false;
+                                let b0 = self.slave.as_mut().map_or(0xFF, |s| s.read_byte());
+                                self.rx_dr = Some(b0);
+                                self.rx_shift_full = false;
+                                self.rx_in_flight = false;
                                 self.stop_pending = false;
-                                if (self.cr1 & CR1_ACK) != 0 {
-                                    self.sr1 |= SR1_BTF;
-                                }
+                                self.method2_tail = false;
+                                self.sr1 |= SR1_RXNE;
+                                self.sr1 &= !SR1_BTF;
                             } else {
                                 self.phase = I2cV1Phase::MasterWrite;
                                 self.sr2 |= SR2_TRA;
@@ -268,11 +350,414 @@ impl MmioPeripheral for Stm32I2cV1 {
         self.phase = I2cV1Phase::Idle;
         self.busy_until_ps = 0;
         self.rx_ready_ps = 0;
-        self.rx_pending = false;
+        self.rx_dr = None;
+        self.rx_shift_full = false;
+        self.rx_in_flight = false;
         self.stop_pending = false;
+        self.method2_tail = false;
         self.last_rx = 0;
         if let Some(slave) = self.slave.as_mut() {
             slave.reset();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use rsemu_core::{ClockTree, EventScheduler, NullInterruptController, PeriphId, ms_to_ps};
+
+    use super::*;
+
+    struct SeqI2c {
+        data: VecDeque<u8>,
+        stops: Arc<Mutex<u32>>,
+    }
+
+    impl I2cSlave for SeqI2c {
+        fn address(&mut self, addr7: u8, _read: bool) -> bool {
+            addr7 == 0x50
+        }
+        fn write_byte(&mut self, _data: u8) {}
+        fn read_byte(&mut self) -> u8 {
+            self.data.pop_front().unwrap_or(0xFF)
+        }
+        fn stop(&mut self) {
+            *self.stops.lock().unwrap() += 1;
+        }
+        fn reset(&mut self) {}
+    }
+
+    fn make_i2c(data: Vec<u8>) -> (Stm32I2cV1, Arc<Mutex<u32>>) {
+        let stops = Arc::new(Mutex::new(0u32));
+        let i2c = Stm32I2cV1::new(
+            "I2C1",
+            "pclk1",
+            None,
+            Some(Box::new(SeqI2c {
+                data: VecDeque::from(data),
+                stops: stops.clone(),
+            })),
+        );
+        (i2c, stops)
+    }
+
+    fn wait_sr1_flag(
+        i2c: &mut Stm32I2cV1,
+        flag: u32,
+        t: &mut SimTimePs,
+        clocks: &mut ClockTree,
+        sched: &mut EventScheduler,
+        intc: &mut NullInterruptController,
+        stop: &mut bool,
+    ) {
+        for _ in 0..20 {
+            let mut ctx = SimContext::new(*t, clocks, sched, intc, PeriphId(0), stop, None);
+            if (i2c.read(0x14, AccessWidth::Word, &mut ctx) & flag) != 0 {
+                return;
+            }
+            *t += ms_to_ps(1) / 10; // 100us step (> 1 byte at 100kHz)
+        }
+        panic!("timed out waiting for SR1 flag {flag:#x}");
+    }
+
+    #[test]
+    fn i2c_v1_method2_one_two_three_four_byte_reads() {
+        let mut clocks = ClockTree::new();
+        clocks.set_hz("pclk1", 16_000_000);
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+
+        // 1-byte read (stm32f1xx-hal sequence: ACK cleared before SR2 clears ADDR).
+        {
+            let (mut i2c, stops) = make_i2c(vec![0xA1, 0xFF]);
+            let mut t = 0;
+            {
+                let mut ctx = SimContext::new(
+                    t,
+                    &mut clocks,
+                    &mut sched,
+                    &mut intc,
+                    PeriphId(0),
+                    &mut stop,
+                    None,
+                );
+                i2c.write(0x1C, AccessWidth::Word, 80, &mut ctx);
+                i2c.write(0x00, AccessWidth::Word, CR1_ACK | CR1_START, &mut ctx);
+                i2c.write(0x10, AccessWidth::Byte, (0x50 << 1) | 1, &mut ctx);
+                i2c.write(0x00, AccessWidth::Word, 0, &mut ctx); // ACK=0 before SR2
+                let _ = i2c.read(0x14, AccessWidth::Word, &mut ctx);
+                let _ = i2c.read(0x18, AccessWidth::Word, &mut ctx); // clear ADDR
+                i2c.write(0x00, AccessWidth::Word, CR1_STOP, &mut ctx);
+            }
+            wait_sr1_flag(
+                &mut i2c,
+                SR1_RXNE,
+                &mut t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                &mut stop,
+            );
+            let mut ctx = SimContext::new(
+                t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            );
+            assert_eq!(i2c.read(0x10, AccessWidth::Byte, &mut ctx), 0xA1);
+            assert_eq!(*stops.lock().unwrap(), 1);
+        }
+
+        // 2-byte read (stm32f1xx-hal POS=1 sequence).
+        {
+            let (mut i2c, stops) = make_i2c(vec![0xB1, 0xB2, 0xFF]);
+            let mut t = 0;
+            {
+                let mut ctx = SimContext::new(
+                    t,
+                    &mut clocks,
+                    &mut sched,
+                    &mut intc,
+                    PeriphId(0),
+                    &mut stop,
+                    None,
+                );
+                i2c.write(0x1C, AccessWidth::Word, 80, &mut ctx);
+                i2c.write(0x00, AccessWidth::Word, CR1_START, &mut ctx);
+                i2c.write(0x10, AccessWidth::Byte, (0x50 << 1) | 1, &mut ctx);
+                i2c.write(0x00, AccessWidth::Word, CR1_POS | CR1_ACK, &mut ctx);
+                let _ = i2c.read(0x14, AccessWidth::Word, &mut ctx);
+                let _ = i2c.read(0x18, AccessWidth::Word, &mut ctx); // clear ADDR
+                i2c.write(0x00, AccessWidth::Word, CR1_POS, &mut ctx); // ACK=0, keep POS=1
+            }
+            wait_sr1_flag(
+                &mut i2c,
+                SR1_BTF,
+                &mut t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                &mut stop,
+            );
+            let mut ctx = SimContext::new(
+                t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            );
+            i2c.write(0x00, AccessWidth::Word, CR1_POS | CR1_STOP, &mut ctx);
+            let b0 = i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8;
+            assert_eq!(*stops.lock().unwrap(), 0);
+            let b1 = i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8;
+            assert_eq!([b0, b1], [0xB1, 0xB2]);
+            assert_eq!(*stops.lock().unwrap(), 1);
+        }
+
+        // 3-byte read (RM0008 §26.3.3 Method 2).
+        {
+            let (mut i2c, stops) = make_i2c(vec![0xC1, 0xC2, 0xC3, 0xFF]);
+            let mut t = 0;
+            {
+                let mut ctx = SimContext::new(
+                    t,
+                    &mut clocks,
+                    &mut sched,
+                    &mut intc,
+                    PeriphId(0),
+                    &mut stop,
+                    None,
+                );
+                i2c.write(0x1C, AccessWidth::Word, 80, &mut ctx);
+                i2c.write(0x00, AccessWidth::Word, CR1_ACK | CR1_START, &mut ctx);
+                i2c.write(0x10, AccessWidth::Byte, (0x50 << 1) | 1, &mut ctx);
+                let _ = i2c.read(0x14, AccessWidth::Word, &mut ctx);
+                let _ = i2c.read(0x18, AccessWidth::Word, &mut ctx);
+            }
+            wait_sr1_flag(
+                &mut i2c,
+                SR1_BTF,
+                &mut t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                &mut stop,
+            );
+            let b0;
+            let b1;
+            {
+                let mut ctx = SimContext::new(
+                    t,
+                    &mut clocks,
+                    &mut sched,
+                    &mut intc,
+                    PeriphId(0),
+                    &mut stop,
+                    None,
+                );
+                i2c.write(0x00, AccessWidth::Word, 0, &mut ctx); // ACK=0
+                b0 = i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8;
+                i2c.write(0x00, AccessWidth::Word, CR1_STOP, &mut ctx);
+                b1 = i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8;
+                assert_eq!(*stops.lock().unwrap(), 0);
+            }
+            wait_sr1_flag(
+                &mut i2c,
+                SR1_RXNE,
+                &mut t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                &mut stop,
+            );
+            let mut ctx = SimContext::new(
+                t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            );
+            let b2 = i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8;
+            assert_eq!([b0, b1, b2], [0xC1, 0xC2, 0xC3]);
+            assert_eq!(*stops.lock().unwrap(), 1);
+        }
+
+        // 4-byte read (RM0008 §26.3.3 Method 2).
+        {
+            let (mut i2c, stops) = make_i2c(vec![0xD1, 0xD2, 0xD3, 0xD4, 0xFF]);
+            let mut t = 0;
+            {
+                let mut ctx = SimContext::new(
+                    t,
+                    &mut clocks,
+                    &mut sched,
+                    &mut intc,
+                    PeriphId(0),
+                    &mut stop,
+                    None,
+                );
+                i2c.write(0x1C, AccessWidth::Word, 80, &mut ctx);
+                i2c.write(0x00, AccessWidth::Word, CR1_ACK | CR1_START, &mut ctx);
+                i2c.write(0x10, AccessWidth::Byte, (0x50 << 1) | 1, &mut ctx);
+                let _ = i2c.read(0x14, AccessWidth::Word, &mut ctx);
+                let _ = i2c.read(0x18, AccessWidth::Word, &mut ctx);
+            }
+            wait_sr1_flag(
+                &mut i2c,
+                SR1_RXNE,
+                &mut t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                &mut stop,
+            );
+            let b0 = {
+                let mut ctx = SimContext::new(
+                    t,
+                    &mut clocks,
+                    &mut sched,
+                    &mut intc,
+                    PeriphId(0),
+                    &mut stop,
+                    None,
+                );
+                i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8
+            };
+            wait_sr1_flag(
+                &mut i2c,
+                SR1_BTF,
+                &mut t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                &mut stop,
+            );
+            let b1;
+            let b2;
+            {
+                let mut ctx = SimContext::new(
+                    t,
+                    &mut clocks,
+                    &mut sched,
+                    &mut intc,
+                    PeriphId(0),
+                    &mut stop,
+                    None,
+                );
+                i2c.write(0x00, AccessWidth::Word, 0, &mut ctx); // ACK=0
+                b1 = i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8;
+                i2c.write(0x00, AccessWidth::Word, CR1_STOP, &mut ctx);
+                b2 = i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8;
+                assert_eq!(*stops.lock().unwrap(), 0);
+            }
+            wait_sr1_flag(
+                &mut i2c,
+                SR1_RXNE,
+                &mut t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                &mut stop,
+            );
+            let mut ctx = SimContext::new(
+                t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            );
+            let b3 = i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8;
+            assert_eq!([b0, b1, b2, b3], [0xD1, 0xD2, 0xD3, 0xD4]);
+            assert_eq!(*stops.lock().unwrap(), 1);
+        }
+
+        // 4-byte simple polling read (stm32f4xx-hal style: ACK=0 + STOP before final read).
+        {
+            let (mut i2c, stops) = make_i2c(vec![0xE1, 0xE2, 0xE3, 0xE4, 0xFF]);
+            let mut t = 0;
+            {
+                let mut ctx = SimContext::new(
+                    t,
+                    &mut clocks,
+                    &mut sched,
+                    &mut intc,
+                    PeriphId(0),
+                    &mut stop,
+                    None,
+                );
+                i2c.write(0x1C, AccessWidth::Word, 80, &mut ctx);
+                i2c.write(0x00, AccessWidth::Word, CR1_ACK | CR1_START, &mut ctx);
+                i2c.write(0x10, AccessWidth::Byte, (0x50 << 1) | 1, &mut ctx);
+                let _ = i2c.read(0x18, AccessWidth::Word, &mut ctx);
+            }
+            let mut out = Vec::new();
+            for _ in 0..3 {
+                wait_sr1_flag(
+                    &mut i2c,
+                    SR1_RXNE,
+                    &mut t,
+                    &mut clocks,
+                    &mut sched,
+                    &mut intc,
+                    &mut stop,
+                );
+                let mut ctx = SimContext::new(
+                    t,
+                    &mut clocks,
+                    &mut sched,
+                    &mut intc,
+                    PeriphId(0),
+                    &mut stop,
+                    None,
+                );
+                out.push(i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8);
+            }
+            {
+                let mut ctx = SimContext::new(
+                    t,
+                    &mut clocks,
+                    &mut sched,
+                    &mut intc,
+                    PeriphId(0),
+                    &mut stop,
+                    None,
+                );
+                i2c.write(0x00, AccessWidth::Word, CR1_STOP, &mut ctx); // ACK=0 | STOP=1
+            }
+            wait_sr1_flag(
+                &mut i2c,
+                SR1_RXNE,
+                &mut t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                &mut stop,
+            );
+            let mut ctx = SimContext::new(
+                t,
+                &mut clocks,
+                &mut sched,
+                &mut intc,
+                PeriphId(0),
+                &mut stop,
+                None,
+            );
+            out.push(i2c.read(0x10, AccessWidth::Byte, &mut ctx) as u8);
+            assert_eq!(out, vec![0xE1, 0xE2, 0xE3, 0xE4]);
+            assert_eq!(*stops.lock().unwrap(), 1);
         }
     }
 }

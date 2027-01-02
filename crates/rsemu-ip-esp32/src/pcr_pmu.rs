@@ -17,29 +17,38 @@ pub struct Esp32Pcr {
     name: String,
     sysclk_offset: u64,
     xtal_mhz: u32,
+    spll_mhz: u32,
     regs: HashMap<u64, u32>,
 }
 
 impl Esp32Pcr {
     /// Creates a new `PCR` block with `sysclk_offset` (e.g., `0x110` on C6, `0x10C` on H2).
     pub fn new(name: impl Into<String>, sysclk_offset: u64, xtal_mhz: u32) -> Self {
+        let spll_mhz = if xtal_mhz == 32 { 96 } else { 160 };
         let mut pcr = Self {
             name: name.into(),
             sysclk_offset,
             xtal_mhz,
+            spll_mhz,
             regs: HashMap::new(),
         };
         pcr.reset();
         pcr
     }
 
+    /// Overrides the SPLL frequency in MHz (e.g., `96` on ESP32-H2, `160` on ESP32-C6).
+    pub fn with_spll_mhz(mut self, spll_mhz: u32) -> Self {
+        self.spll_mhz = spll_mhz;
+        self
+    }
+
     fn update_clocks(&self, word: u32, ctx: &mut SimContext<'_>) {
         let sel = (word >> 16) & 0x3;
         let xtal_hz = u64::from(self.xtal_mhz.max(1)) * 1_000_000;
         let cpu_hz = match sel {
-            0 => xtal_hz,        // XTAL
-            1 => 160_000_000u64, // SPLL default
-            2 => 17_500_000u64,  // FOSC
+            0 => xtal_hz,                                 // XTAL
+            1 => u64::from(self.spll_mhz.max(1)) * 1_000_000, // SPLL
+            2 => 17_500_000u64,                           // FOSC
             _ => xtal_hz,
         };
         let ls_div = u64::from(word & 0xFF).saturating_add(1);
@@ -63,7 +72,11 @@ impl MmioPeripheral for Esp32Pcr {
     fn write(&mut self, offset: u64, width: AccessWidth, value: u32, ctx: &mut SimContext<'_>) {
         let reg = offset & !3;
         let cur = self.regs.get(&reg).copied().unwrap_or(0);
-        let next = merge_write(cur, offset, width, value);
+        let mut next = merge_write(cur, offset, width, value);
+        if reg == 0x148 {
+            // PCR_BUS_CLK_UPDATE_REG bit 0 is WTC (auto-clears immediately).
+            next &= !1;
+        }
         self.regs.insert(reg, next);
         if reg == self.sysclk_offset {
             self.update_clocks(next, ctx);
@@ -264,11 +277,13 @@ impl MmioPeripheral for Esp32LpTimer {
     }
 }
 
-/// Analog I2C Master (`I2C_ANA_MST`) stub for C5/C6/C61/H2/P4 BBPLL calibration.
+/// Analog I2C Master (`I2C_ANA_MST`) stub for ESP32-S3/C5/C6/C61/H2/P4 BBPLL calibration.
 ///
-/// Mirrors `ANA_CONF0.CAL_DONE` (`0x18` bit 24) asserted and `I2C_CTRL.BUSY` (`0x00`/`0x04` bit 25) clear.
+/// Mirrors `ANA_CONF0.CAL_DONE` (bit 24 at `cal_done_offset`, default `0x18` on C6/H2 or `0x00`
+/// relative to `0x6000_E040` on S3) asserted and `I2C_CTRL.BUSY` (`0x00`/`0x04` bit 25) clear.
 pub struct Esp32I2cAnaMst {
     name: String,
+    cal_done_offset: u64,
     regs: HashMap<u64, u32>,
 }
 
@@ -276,10 +291,18 @@ impl Esp32I2cAnaMst {
     pub fn new(name: impl Into<String>) -> Self {
         let mut s = Self {
             name: name.into(),
+            cal_done_offset: 0x18,
             regs: HashMap::new(),
         };
         s.reset();
         s
+    }
+
+    /// Configures the register offset carrying `ANA_CONF0.CAL_DONE` (bit 24).
+    pub fn with_cal_done_offset(mut self, offset: u64) -> Self {
+        self.cal_done_offset = offset & !3;
+        self.reset();
+        self
     }
 }
 
@@ -291,10 +314,11 @@ impl MmioPeripheral for Esp32I2cAnaMst {
     fn read(&mut self, offset: u64, width: AccessWidth, _ctx: &mut SimContext<'_>) -> u32 {
         let reg = offset & !3;
         let mut word = self.regs.get(&reg).copied().unwrap_or(0);
-        match reg {
-            0x00 | 0x04 => word &= !(1 << 25), // BUSY = 0
-            0x18 => word |= 1 << 24,           // ANA_CONF0.CAL_DONE = 1
-            _ => {}
+        if (reg == 0x00 || reg == 0x04) && reg != self.cal_done_offset {
+            word &= !(1 << 25); // BUSY = 0
+        }
+        if reg == self.cal_done_offset {
+            word |= 1 << 24; // ANA_CONF0.CAL_DONE = 1
         }
         extract_read(word, offset, width)
     }
@@ -303,7 +327,7 @@ impl MmioPeripheral for Esp32I2cAnaMst {
         let reg = offset & !3;
         let cur = self.regs.get(&reg).copied().unwrap_or(0);
         let mut next = merge_write(cur, offset, width, value);
-        if reg == 0x00 || reg == 0x04 {
+        if (reg == 0x00 || reg == 0x04) && reg != self.cal_done_offset {
             next &= !(1 << 25); // complete analog I2C register write immediately
         }
         self.regs.insert(reg, next);
@@ -311,6 +335,50 @@ impl MmioPeripheral for Esp32I2cAnaMst {
 
     fn reset(&mut self) {
         self.regs.clear();
-        self.regs.insert(0x18, 1 << 24);
+        self.regs.insert(self.cal_done_offset, 1 << 24);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsemu_core::{ClockTree, EventScheduler, NullInterruptController, PeriphId};
+
+    #[test]
+    fn pcr_bus_clk_update_auto_clears() {
+        let mut pcr = Esp32Pcr::new("PCR", 0x10C, 32);
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut ctx = SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+
+        pcr.write(0x148, AccessWidth::Word, 0x3, &mut ctx);
+        assert_eq!(pcr.read(0x148, AccessWidth::Word, &mut ctx), 0x2);
+    }
+
+    #[test]
+    fn pcr_spll_clock_h2_vs_c6() {
+        let mut pcr_h2 = Esp32Pcr::new("PCR", 0x10C, 32);
+        let mut pcr_c6 = Esp32Pcr::new("PCR", 0x110, 40);
+        let mut pcr_custom = Esp32Pcr::new("PCR", 0x110, 40).with_spll_mhz(240);
+
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        {
+            let mut ctx = SimContext::new(0, &mut clocks, &mut sched, &mut intc, PeriphId(0), &mut stop, None);
+            pcr_h2.write(0x10C, AccessWidth::Word, 1 << 16, &mut ctx);
+            assert_eq!(ctx.clock_hz("cpu"), 96_000_000);
+            assert_eq!(ctx.clock_hz("xtal"), 32_000_000);
+
+            pcr_c6.write(0x110, AccessWidth::Word, 1 << 16, &mut ctx);
+            assert_eq!(ctx.clock_hz("cpu"), 160_000_000);
+            assert_eq!(ctx.clock_hz("xtal"), 40_000_000);
+
+            pcr_custom.write(0x110, AccessWidth::Word, 1 << 16, &mut ctx);
+            assert_eq!(ctx.clock_hz("cpu"), 240_000_000);
+        }
     }
 }

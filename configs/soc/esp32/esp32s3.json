@@ -52,6 +52,13 @@
       "executable": true
     },
     {
+      "name": "RTC_SLOW",
+      "start": "0x50000000",
+      "size": "0x2000",
+      "writable": true,
+      "executable": true
+    },
+    {
       "name": "RTC_FAST",
       "start": "0x600FE000",
       "size": "0x2000",
@@ -65,19 +72,335 @@
       "end": "0x600FE000"
     }
   ],
+  "rom_stubs": [
+    {
+      "addr": "0x4000057c",
+      "kind": "reset_reason"
+    },
+    {
+      "addr": "0x400005d0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400005e8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000600",
+      "kind": "delay_us"
+    },
+    {
+      "addr": "0x40000630",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000690",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000069c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006b4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006c0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006d8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400006e4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000720",
+      "kind": "set_appcpu_boot_addr"
+    },
+    {
+      "addr": "0x40000894",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400008a0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400008b8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400008e8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000093c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000954",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000960",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000096c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400009fc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000a14",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000a20",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000a44",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000a50",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000c60",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000dbc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000dd4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000de0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000dec",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000df8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000e04",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000e1c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000e28",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40000e34",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400011dc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400011e8",
+      "kind": "memset"
+    },
+    {
+      "addr": "0x400011f4",
+      "kind": "memcpy"
+    },
+    {
+      "addr": "0x40001200",
+      "kind": "memmove"
+    },
+    {
+      "addr": "0x4000120c",
+      "kind": "memcmp"
+    },
+    {
+      "addr": "0x400015fc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001608",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001668",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400016b0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000186c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001878",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001884",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001890",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x4000189c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400018a8",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400018b4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400018c0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400018e4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400018f0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x400018fc",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001908",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001914",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001950",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001a1c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001a28",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001a40",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001a4c",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001a94",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001aa0",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001b18",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001b54",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001be4",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40001c38",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40002544",
+      "kind": "udivdi3"
+    },
+    {
+      "addr": "0x40002574",
+      "kind": "umoddi3"
+    },
+    {
+      "addr": "0x40005d48",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40005d54",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40005d60",
+      "kind": "ret_zero"
+    },
+    {
+      "addr": "0x40005d6c",
+      "kind": "ret_zero"
+    }
+  ],
   "peripherals": [
     {
       "name": "UART0",
       "ip": "esp32c3.uart",
       "base": "0x60000000",
       "size": "0x400",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 27
+    },
+    {
+      "name": "UART1",
+      "ip": "esp32c3.uart",
+      "base": "0x60010000",
+      "size": "0x400",
+      "clock_domain": "apb",
+      "irq": 28
+    },
+    {
+      "name": "I2C0",
+      "ip": "esp32c3.i2c",
+      "base": "0x60013000",
+      "size": "0x1000",
+      "clock_domain": "apb",
+      "irq": 42
     },
     {
       "name": "GPIO",
       "ip": "esp32c3.gpio",
       "base": "0x60004000",
       "size": "0x800",
+      "irq": 16,
       "params": {
         "num_pins": "49"
       }
@@ -99,11 +422,29 @@
       "size": "0x800"
     },
     {
+      "name": "I2C_ANA_MST",
+      "ip": "esp32.i2c_ana_mst",
+      "base": "0x6000E040",
+      "size": "0x100",
+      "params": {
+        "cal_done_offset": "0x0"
+      }
+    },
+    {
       "name": "TIMG0",
       "ip": "esp32c3.timg",
       "base": "0x6001F000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 50
+    },
+    {
+      "name": "TIMG1",
+      "ip": "esp32c3.timg",
+      "base": "0x60020000",
+      "size": "0x1000",
+      "clock_domain": "apb",
+      "irq": 53
     },
     {
       "name": "SYSTIMER",
@@ -111,9 +452,9 @@
       "base": "0x60023000",
       "size": "0x1000",
       "irqs": [
-        null,
-        null,
-        null
+        57,
+        58,
+        59
       ]
     },
     {
@@ -121,7 +462,8 @@
       "ip": "esp32c3.spi",
       "base": "0x60024000",
       "size": "0x1000",
-      "clock_domain": "apb"
+      "clock_domain": "apb",
+      "irq": 21
     },
     {
       "name": "WIFI_MAC",
@@ -136,7 +478,7 @@
       "base": "0x60035000",
       "size": "0x1000",
       "params": {
-        "data_offset": "0x110"
+        "data_offset": "0x7c"
       }
     },
     {

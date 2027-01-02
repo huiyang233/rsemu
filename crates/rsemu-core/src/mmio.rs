@@ -57,6 +57,18 @@ pub trait MmioBusAccess: Send {
     ) -> Option<Result<(), String>>;
 }
 
+/// Dynamic CPU core start/halt request emitted by power/system control peripherals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreControlOp {
+    Start {
+        core: usize,
+        entry_addr: Option<u64>,
+    },
+    Halt {
+        core: usize,
+    },
+}
+
 /// Execution context passed to every `MmioPeripheral` read, write, and event callback.
 pub struct SimContext<'a> {
     now_ps: SimTimePs,
@@ -67,6 +79,7 @@ pub struct SimContext<'a> {
     stop_requested: &'a mut bool,
     dma_mem: Option<&'a mut dyn DmaMemory>,
     mmio_bus: Option<&'a mut dyn MmioBusAccess>,
+    core_ops: Option<&'a mut Vec<CoreControlOp>>,
 }
 
 impl<'a> SimContext<'a> {
@@ -90,6 +103,7 @@ impl<'a> SimContext<'a> {
             stop_requested,
             dma_mem,
             mmio_bus: None,
+            core_ops: None,
         }
     }
 
@@ -97,6 +111,28 @@ impl<'a> SimContext<'a> {
     pub fn with_mmio_bus(mut self, mmio_bus: &'a mut dyn MmioBusAccess) -> Self {
         self.mmio_bus = Some(mmio_bus);
         self
+    }
+
+    /// Attaches a queue for dynamic SMP core start/halt requests.
+    pub fn with_core_ops(mut self, core_ops: &'a mut Vec<CoreControlOp>) -> Self {
+        self.core_ops = Some(core_ops);
+        self
+    }
+
+    /// Requests starting (and optionally resetting to `entry_addr`) a CPU core.
+    pub fn request_core_start(&mut self, core: usize, entry_addr: Option<u64>) {
+        if let Some(ops) = self.core_ops.as_deref_mut() {
+            ops.push(CoreControlOp::Start { core, entry_addr });
+        }
+        *self.stop_requested = true;
+    }
+
+    /// Requests halting a CPU core.
+    pub fn request_core_halt(&mut self, core: usize) {
+        if let Some(ops) = self.core_ops.as_deref_mut() {
+            ops.push(CoreControlOp::Halt { core });
+        }
+        *self.stop_requested = true;
     }
 
     /// Returns the current global virtual time in picoseconds.

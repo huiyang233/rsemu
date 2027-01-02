@@ -316,6 +316,7 @@ pub struct Esp32XtensaIntMatrixMmio {
     name: String,
     state: Arc<Mutex<Esp32XtensaIntMatrixState>>,
     core_id: usize,
+    status_base: u64,
 }
 
 impl Esp32XtensaIntMatrixMmio {
@@ -334,7 +335,14 @@ impl Esp32XtensaIntMatrixMmio {
             name: name.into(),
             state,
             core_id: clamp_core(core_id),
+            status_base: 0x190,
         }
+    }
+
+    /// Overrides the `INTR_STATUS_0..3` base offset (e.g., `0x18C` on ESP32-S3 with 99 map entries).
+    pub fn with_status_base(mut self, status_base: u64) -> Self {
+        self.status_base = status_base & !3;
+        self
     }
 }
 
@@ -349,23 +357,29 @@ impl MmioPeripheral for Esp32XtensaIntMatrixMmio {
         };
         let c = self.core_id;
         let reg = offset & !3;
-        let word = match reg {
-            0x000..=0x18C => {
-                let idx = (reg / 4) as usize;
-                s.source_map[c]
-                    .get(idx)
-                    .copied()
-                    .map(u32::from)
-                    .unwrap_or(0)
+        let word = if reg >= self.status_base && reg < self.status_base + 16 {
+            match (reg - self.status_base) / 4 {
+                0 => s.source_status[0] as u32,
+                1 => (s.source_status[0] >> 32) as u32,
+                2 => s.source_status[1] as u32,
+                3 => (s.source_status[1] >> 32) as u32,
+                _ => 0,
             }
-            0x190 => s.source_status[0] as u32,
-            0x194 => (s.source_status[0] >> 32) as u32,
-            0x198 => s.source_status[1] as u32,
-            0x19C => (s.source_status[1] >> 32) as u32,
-            0x1A0 => s.cpu_int_enable[c],
-            0x1A4 => s.cpu_int_type[c],
-            0x1AC => s.cpu_int_pending[c] & s.cpu_int_enable[c],
-            _ => 0,
+        } else {
+            match reg {
+                0x000..=0x18C => {
+                    let idx = (reg / 4) as usize;
+                    s.source_map[c]
+                        .get(idx)
+                        .copied()
+                        .map(u32::from)
+                        .unwrap_or(0)
+                }
+                0x1A0 => s.cpu_int_enable[c],
+                0x1A4 => s.cpu_int_type[c],
+                0x1AC => s.cpu_int_pending[c] & s.cpu_int_enable[c],
+                _ => 0,
+            }
         };
         extract_read(word, offset, width)
     }

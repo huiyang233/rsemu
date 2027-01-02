@@ -114,7 +114,7 @@ impl Stm32Rcc {
     fn recompute_clocks(&self, ctx: &mut SimContext<'_>) {
         let cr = self.regs.get(&self.cr_offset()).copied().unwrap_or(0);
         let cfgr = self.regs.get(&self.cfgr_offset()).copied().unwrap_or(0);
-        let (sysclk, hclk, pclk1, pclk2) = match self.variant {
+        let clocks = match self.variant {
             RccVariant::F1 => self.compute_f1_clocks(cr, cfgr),
             RccVariant::F4 => {
                 let pllcfgr = self.regs.get(&0x04).copied().unwrap_or(0x2400_3010);
@@ -125,14 +125,18 @@ impl Stm32Rcc {
                 self.compute_g4_clocks(cr, cfgr, pllcfgr)
             }
         };
-        ctx.set_clock_hz("sysclk", sysclk.max(1));
-        ctx.set_clock_hz("cpu", hclk.max(1));
-        ctx.set_clock_hz("hclk", hclk.max(1));
-        ctx.set_clock_hz("pclk1", pclk1.max(1));
-        ctx.set_clock_hz("pclk2", pclk2.max(1));
+        let pclk1_tim = apb_tim_clk(clocks.pclk1, clocks.apb1_div);
+        let pclk2_tim = apb_tim_clk(clocks.pclk2, clocks.apb2_div);
+        ctx.set_clock_hz("sysclk", clocks.sysclk.max(1));
+        ctx.set_clock_hz("cpu", clocks.hclk.max(1));
+        ctx.set_clock_hz("hclk", clocks.hclk.max(1));
+        ctx.set_clock_hz("pclk1", clocks.pclk1.max(1));
+        ctx.set_clock_hz("pclk2", clocks.pclk2.max(1));
+        ctx.set_clock_hz("pclk1_tim", pclk1_tim.max(1));
+        ctx.set_clock_hz("pclk2_tim", pclk2_tim.max(1));
     }
 
-    fn compute_f1_clocks(&self, cr: u32, cfgr: u32) -> (u64, u64, u64, u64) {
+    fn compute_f1_clocks(&self, cr: u32, cfgr: u32) -> ComputedClocks {
         let sysclk = match cfgr & 0x3 {
             0b00 => self.hsi_hz,
             0b01 => {
@@ -156,12 +160,21 @@ impl Stm32Rcc {
             _ => self.hsi_hz,
         };
         let hclk = sysclk / ahb_div((cfgr >> 4) & 0xF);
-        let pclk1 = hclk / apb_div((cfgr >> 8) & 0x7);
-        let pclk2 = hclk / apb_div((cfgr >> 11) & 0x7);
-        (sysclk, hclk, pclk1, pclk2)
+        let apb1_div = apb_div((cfgr >> 8) & 0x7);
+        let apb2_div = apb_div((cfgr >> 11) & 0x7);
+        let pclk1 = hclk / apb1_div;
+        let pclk2 = hclk / apb2_div;
+        ComputedClocks {
+            sysclk,
+            hclk,
+            pclk1,
+            pclk2,
+            apb1_div,
+            apb2_div,
+        }
     }
 
-    fn compute_f4_clocks(&self, cr: u32, cfgr: u32, pllcfgr: u32) -> (u64, u64, u64, u64) {
+    fn compute_f4_clocks(&self, cr: u32, cfgr: u32, pllcfgr: u32) -> ComputedClocks {
         let sysclk = match cfgr & 0x3 {
             0b00 => self.hsi_hz,
             0b01 => {
@@ -190,12 +203,21 @@ impl Stm32Rcc {
             _ => self.hsi_hz,
         };
         let hclk = sysclk / ahb_div((cfgr >> 4) & 0xF);
-        let pclk1 = hclk / apb_div((cfgr >> 10) & 0x7);
-        let pclk2 = hclk / apb_div((cfgr >> 13) & 0x7);
-        (sysclk, hclk, pclk1, pclk2)
+        let apb1_div = apb_div((cfgr >> 10) & 0x7);
+        let apb2_div = apb_div((cfgr >> 13) & 0x7);
+        let pclk1 = hclk / apb1_div;
+        let pclk2 = hclk / apb2_div;
+        ComputedClocks {
+            sysclk,
+            hclk,
+            pclk1,
+            pclk2,
+            apb1_div,
+            apb2_div,
+        }
     }
 
-    fn compute_g4_clocks(&self, cr: u32, cfgr: u32, pllcfgr: u32) -> (u64, u64, u64, u64) {
+    fn compute_g4_clocks(&self, cr: u32, cfgr: u32, pllcfgr: u32) -> ComputedClocks {
         let sysclk = match cfgr & 0x3 {
             0b01 => self.hsi_hz,
             0b10 => {
@@ -224,9 +246,18 @@ impl Stm32Rcc {
             _ => self.hsi_hz,
         };
         let hclk = sysclk / ahb_div((cfgr >> 4) & 0xF);
-        let pclk1 = hclk / apb_div((cfgr >> 8) & 0x7);
-        let pclk2 = hclk / apb_div((cfgr >> 11) & 0x7);
-        (sysclk, hclk, pclk1, pclk2)
+        let apb1_div = apb_div((cfgr >> 8) & 0x7);
+        let apb2_div = apb_div((cfgr >> 11) & 0x7);
+        let pclk1 = hclk / apb1_div;
+        let pclk2 = hclk / apb2_div;
+        ComputedClocks {
+            sysclk,
+            hclk,
+            pclk1,
+            pclk2,
+            apb1_div,
+            apb2_div,
+        }
     }
 }
 
@@ -297,6 +328,23 @@ fn ahb_div(bits: u32) -> u64 {
     }
 }
 
+struct ComputedClocks {
+    sysclk: u64,
+    hclk: u64,
+    pclk1: u64,
+    pclk2: u64,
+    apb1_div: u64,
+    apb2_div: u64,
+}
+
+fn apb_tim_clk(pclk: u64, apb_div: u64) -> u64 {
+    if apb_div == 1 {
+        pclk
+    } else {
+        pclk.saturating_mul(2)
+    }
+}
+
 fn apb_div(bits: u32) -> u64 {
     match bits {
         0..=3 => 1,
@@ -304,5 +352,43 @@ fn apb_div(bits: u32) -> u64 {
         5 => 4,
         6 => 8,
         _ => 16,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsemu_core::{ClockTree, EventScheduler, NullInterruptController, PeriphId};
+
+    use super::*;
+
+    #[test]
+    fn rcc_f4_publishes_apb_timer_multiplier_clocks() {
+        let mut rcc = Stm32Rcc::new("RCC", RccVariant::F4, 16_000_000, 8_000_000);
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut ctx = SimContext::new(
+            0,
+            &mut clocks,
+            &mut sched,
+            &mut intc,
+            PeriphId(0),
+            &mut stop,
+            None,
+        );
+
+        // HSE=8MHz, PLL M=8, N=200, P=2 -> SYSCLK=HCLK=100MHz.
+        rcc.write(0x00, AccessWidth::Word, (1 << 16) | (1 << 24), &mut ctx);
+        let pllcfgr = 8 | (200 << 6) | (1 << 22);
+        rcc.write(0x04, AccessWidth::Word, pllcfgr, &mut ctx);
+        // SW=PLL(2), PPRE1=/2 (4<<10), PPRE2=/1 (0<<13).
+        rcc.write(0x08, AccessWidth::Word, 2 | (4 << 10), &mut ctx);
+
+        assert_eq!(clocks.hz("cpu"), 100_000_000);
+        assert_eq!(clocks.hz("pclk1"), 50_000_000);
+        assert_eq!(clocks.hz("pclk1_tim"), 100_000_000);
+        assert_eq!(clocks.hz("pclk2"), 100_000_000);
+        assert_eq!(clocks.hz("pclk2_tim"), 100_000_000);
     }
 }

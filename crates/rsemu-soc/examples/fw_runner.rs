@@ -142,6 +142,7 @@ struct Args {
     realtime: bool,
     rom_path: Option<std::path::PathBuf>,
     smp_core1_entry: Option<u64>,
+    init_sp: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -182,6 +183,7 @@ fn parse_args() -> Result<Args, String> {
     let mut realtime = false;
     let mut rom_path = None;
     let mut smp_core1_entry = None;
+    let mut init_sp = None;
 
     while let Some(flag) = it.next() {
         let mut next = || it.next().ok_or_else(|| format!("missing value for {flag}"));
@@ -325,6 +327,7 @@ fn parse_args() -> Result<Args, String> {
             "--realtime" => realtime = true,
             "--rom" => rom_path = Some(std::path::PathBuf::from(next()?)),
             "--smp-core1-entry" => smp_core1_entry = Some(parse_u64_addr(&next()?)?),
+            "--init-sp" => init_sp = Some(parse_u64_addr(&next()?)?),
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
@@ -362,6 +365,7 @@ fn parse_args() -> Result<Args, String> {
         realtime,
         rom_path,
         smp_core1_entry,
+        init_sp,
     })
 }
 
@@ -602,6 +606,15 @@ fn main() -> Result<(), String> {
         }
     }
 
+    if let Some(sp) = args.init_sp {
+        let sp_reg = match config.arch {
+            SocArchConfig::Riscv32 => 2,
+            SocArchConfig::Xtensa => 1,
+            SocArchConfig::ArmM => 13,
+        };
+        machine.set_initial_sp(sp_reg, sp);
+    }
+
     machine.reset()?;
     if let Some(core1_ep) = args.smp_core1_entry {
         machine.start_core(1, Some(core1_ep))?;
@@ -635,7 +648,7 @@ fn main() -> Result<(), String> {
                 machine.intc_mut().raise_irq(irq);
             }
         }
-        let _ = machine.step_quantum(4_096)?;
+        let _ = machine.run_insns_with_reason(4_096)?;
     }
 
     for (port, pin, high) in &args.gpio_pulse {

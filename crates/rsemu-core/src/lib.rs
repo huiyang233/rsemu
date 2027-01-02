@@ -23,7 +23,9 @@ pub use cpu_backend::{CpuBackend, RunContext, StepOutcome, StopReason};
 pub use image::{FirmwareFormat, FirmwareLoader};
 pub use intc::{InterruptController, NullInterruptController, PendingException};
 pub use memory::{FirmwareImage, FirmwareSegment};
-pub use mmio::{DmaMemory, FallbackMmioBank, MmioBusAccess, MmioPeripheral, SimContext};
+pub use mmio::{
+    CoreControlOp, DmaMemory, FallbackMmioBank, MmioBusAccess, MmioPeripheral, SimContext,
+};
 pub use pacer::{PacingMode, RealTimePacer};
 pub use scheduler::{EventScheduler, EventToken, PeriphId, ScheduledEvent};
 pub use sim::{CoreSpec, QuantumReport, SimMachine};

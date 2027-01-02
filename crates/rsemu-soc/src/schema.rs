@@ -103,6 +103,8 @@ pub struct SocConfig {
     #[serde(default)]
     pub core1_entry_addr: Option<String>,
     pub entry_addr: String,
+    #[serde(default)]
+    pub initial_sp: Option<String>,
     #[serde(default = "default_cpu_domain")]
     pub cpu_clock_domain: String,
     #[serde(default)]

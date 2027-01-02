@@ -26,6 +26,7 @@ pub(crate) fn decode_t16(
         shift: 0,
         aux: 0,
         imm: u32::from(hw),
+        next_off: 0,
     };
     let set_f = if in_it { 0 } else { FLAG_SET_FLAGS };
     let mut ends_block = false;
@@ -450,6 +451,7 @@ fn decode_misc16(
                 op.kind = OpKind::Cps;
                 op.aux = ((hw >> 4) & 1) as u8; // 0=CPSIE, 1=CPSID
                 op.flags = (hw & 0x3) as u8; // bit0 = i (or f? ARM: bit1=i, bit0=f!)
+                *ends_block = true;
             } else {
                 op.kind = OpKind::Udf;
                 op.imm = insn_pc;

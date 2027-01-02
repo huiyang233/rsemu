@@ -27,7 +27,7 @@ pub use gpio_v1::Stm32GpioV1;
 pub use gpio_v2::Stm32GpioV2;
 pub use i2c_v1::Stm32I2cV1;
 pub use i2c_v2::Stm32I2cV2;
-pub use nvic::{ArmNvicController, ArmNvicState, DwtMmio, NvicMmio, ScbMmio, SysTickMmio};
+pub use nvic::{ArmNvicController, ArmNvicState, DwtMmio, FpuMmio, NvicMmio, ScbMmio, SysTickMmio};
 pub use pwr_flash::{Stm32Flash, Stm32Pwr};
 pub use rcc::{RccVariant, Stm32Rcc};
 pub use spi_v1::Stm32SpiV1;

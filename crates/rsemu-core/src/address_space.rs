@@ -5,7 +5,9 @@ use std::ops::Range;
 
 use crate::bus::AccessWidth;
 use crate::intc::InterruptController;
-use crate::mmio::{DmaMemory, FallbackMmioBank, MmioBusAccess, MmioPeripheral, SimContext};
+use crate::mmio::{
+    CoreControlOp, DmaMemory, FallbackMmioBank, MmioBusAccess, MmioPeripheral, SimContext,
+};
 use crate::scheduler::{EventScheduler, PeriphId};
 use crate::target::PeripheralSpec;
 use crate::time::{ClockTree, SimTimePs};
@@ -336,6 +338,7 @@ pub struct AddressSpace {
     fallback_ranges: Vec<Range<u64>>,
     fallback_bank: FallbackMmioBank,
     mmio_trace: Option<MmioTrace>,
+    pending_core_ops: Vec<CoreControlOp>,
 }
 
 impl Default for AddressSpace {
@@ -355,7 +358,13 @@ impl AddressSpace {
             fallback_ranges: Vec::new(),
             fallback_bank: FallbackMmioBank::new(),
             mmio_trace: None,
+            pending_core_ops: Vec::new(),
         }
+    }
+
+    /// Drains pending dynamic core start/halt requests emitted by MMIO peripherals.
+    pub fn take_core_ops(&mut self) -> Vec<CoreControlOp> {
+        std::mem::take(&mut self.pending_core_ops)
     }
 
     /// Enables or disables lightweight MMIO access tracking for SVD live heatmaps.
@@ -540,6 +549,12 @@ impl AddressSpace {
         if let Some((target_byte_addr, bit)) = self.resolve_bitband(resolved) {
             let word_addr = target_byte_addr & !3;
             let byte_shift = ((target_byte_addr & 3) * 8) as u32;
+            if let Some(dma) = env.dma_override.as_deref() {
+                let mut buf = [0u8; 4];
+                if dma.read_bytes(word_addr, &mut buf).is_ok() {
+                    return Ok((u32::from_le_bytes(buf) >> (byte_shift + u32::from(bit))) & 1);
+                }
+            }
             let word = self.read(word_addr, AccessWidth::Word, env)?;
             return Ok((word >> (byte_shift + u32::from(bit))) & 1);
         }
@@ -573,7 +588,8 @@ impl AddressSpace {
                     env.stop_requested,
                     Some(dma_ref),
                 )
-                .with_mmio_bus(&mut mmio_router);
+                .with_mmio_bus(&mut mmio_router)
+                .with_core_ops(&mut self.pending_core_ops);
                 periph.read(offset, width, &mut ctx)
             };
             self.peripherals[idx].periph = Some(periph);
@@ -612,6 +628,19 @@ impl AddressSpace {
             let word_addr = target_byte_addr & !3;
             let byte_shift = ((target_byte_addr & 3) * 8) as u32;
             let bit_mask = 1u32 << (byte_shift + u32::from(bit));
+            if let Some(dma) = env.dma_override.as_deref_mut() {
+                let mut buf = [0u8; 4];
+                if dma.read_bytes(word_addr, &mut buf).is_ok() {
+                    let cur = u32::from_le_bytes(buf);
+                    let next = if value & 1 != 0 {
+                        cur | bit_mask
+                    } else {
+                        cur & !bit_mask
+                    };
+                    dma.write_bytes(word_addr, &next.to_le_bytes())?;
+                    return Ok(());
+                }
+            }
             let cur = self.read(word_addr, AccessWidth::Word, env)?;
             let next = if value & 1 != 0 {
                 cur | bit_mask
@@ -650,7 +679,8 @@ impl AddressSpace {
                     env.stop_requested,
                     Some(dma_ref),
                 )
-                .with_mmio_bus(&mut mmio_router);
+                .with_mmio_bus(&mut mmio_router)
+                .with_core_ops(&mut self.pending_core_ops);
                 periph.write(offset, width, value & width.mask(), &mut ctx);
             }
             self.peripherals[idx].periph = Some(periph);
@@ -703,7 +733,8 @@ impl AddressSpace {
                 env.stop_requested,
                 Some(dma_ref),
             )
-            .with_mmio_bus(&mut mmio_router);
+            .with_mmio_bus(&mut mmio_router)
+            .with_core_ops(&mut self.pending_core_ops);
             periph.on_event(tag, &mut ctx);
         }
         if let Some(slot) = self.peripherals.get_mut(target.0) {
@@ -743,6 +774,7 @@ impl AddressSpace {
     /// Resets all registered MMIO peripherals.
     pub fn reset_peripherals(&mut self) {
         self.clear_mmio_trace();
+        self.pending_core_ops.clear();
         for slot in &mut self.peripherals {
             if let Some(p) = slot.periph.as_mut() {
                 p.reset();
@@ -968,5 +1000,109 @@ mod tests {
             space.read(0x2004, AccessWidth::Word, &mut env).unwrap(),
             0x4433_2211
         );
+    }
+
+    struct MockDmaMem {
+        base: u64,
+        data: Vec<u8>,
+    }
+
+    impl DmaMemory for MockDmaMem {
+        fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
+            let end = addr
+                .checked_add(buf.len() as u64)
+                .ok_or_else(|| "overflow".to_string())?;
+            if addr < self.base || end > self.base + self.data.len() as u64 {
+                return Err("out of bounds".to_string());
+            }
+            let off = (addr - self.base) as usize;
+            buf.copy_from_slice(&self.data[off..off + buf.len()]);
+            Ok(())
+        }
+
+        fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+            let end = addr
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| "overflow".to_string())?;
+            if addr < self.base || end > self.base + self.data.len() as u64 {
+                return Err("out of bounds".to_string());
+            }
+            let off = (addr - self.base) as usize;
+            self.data[off..off + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bitband_sram_uses_dma_override_and_falls_back_for_mmio() {
+        let mut space = AddressSpace::new();
+        space.add_segment(MemorySegment::new("sram", 0x2000_0000, 0x100, true, false));
+        space.add_bitband(BitBandRegion {
+            alias_start: 0x2200_0000,
+            alias_end: 0x2400_0000,
+            target_base: 0x2000_0000,
+        });
+        space.add_bitband(BitBandRegion {
+            alias_start: 0x4200_0000,
+            alias_end: 0x4400_0000,
+            target_base: 0x4000_0000,
+        });
+        space.register_peripheral(0x4000_0000, 0x100, Box::new(EchoReg(0)));
+        // Stale value in backing segments: 0x0000_0000
+        space.load_bytes(0x2000_0000, &0u32.to_le_bytes()).unwrap();
+
+        // Live value in mock DMA override (simulating FastMem): bit 5 set (0x20)
+        let mut live = MockDmaMem {
+            base: 0x2000_0000,
+            data: vec![0u8; 0x100],
+        };
+        live.data[..4].copy_from_slice(&0x20u32.to_le_bytes());
+
+        let mut clocks = ClockTree::new();
+        let mut sched = EventScheduler::new();
+        let mut intc = NullInterruptController;
+        let mut stop = false;
+        let mut env = DispatchEnv {
+            now_ps: 0,
+            clocks: &mut clocks,
+            scheduler: &mut sched,
+            intc: &mut intc,
+            stop_requested: &mut stop,
+            dma_override: Some(&mut live),
+        };
+
+        // Read bit 5 via SRAM bit-band: must observe live override (1), not stale backing (0).
+        assert_eq!(
+            space
+                .read(0x2200_0000 + 5 * 4, AccessWidth::Word, &mut env)
+                .unwrap(),
+            1
+        );
+        // Set bit 2 and clear bit 5 via SRAM bit-band.
+        space
+            .write(0x2200_0000 + 2 * 4, AccessWidth::Word, 1, &mut env)
+            .unwrap();
+        space
+            .write(0x2200_0000 + 5 * 4, AccessWidth::Word, 0, &mut env)
+            .unwrap();
+
+        // Verify peripheral bit-band falls back cleanly to MMIO when override fails.
+        space
+            .write(0x4200_0000 + 3 * 4, AccessWidth::Word, 1, &mut env)
+            .unwrap();
+        assert_eq!(
+            space
+                .read(0x4200_0000 + 3 * 4, AccessWidth::Word, &mut env)
+                .unwrap(),
+            1
+        );
+
+        let mut live_word = [0u8; 4];
+        live_word.copy_from_slice(&live.data[..4]);
+        assert_eq!(u32::from_le_bytes(live_word), 0x04);
+        // Backing segment stays stale because bit-band routed through dma_override.
+        let mut stale_word = [0u8; 4];
+        space.read_mem_bytes(0x2000_0000, &mut stale_word).unwrap();
+        assert_eq!(u32::from_le_bytes(stale_word), 0x00);
     }
 }
