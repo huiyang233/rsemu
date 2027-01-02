@@ -11,6 +11,7 @@ pub mod pcap;
 pub mod telemetry;
 pub mod virtual_ap;
 pub mod virtual_sta;
+pub mod wifi_switch;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
@@ -30,6 +31,7 @@ pub use telemetry::{
 };
 use virtual_ap::VirtualAp;
 use virtual_sta::VirtualSta;
+pub use wifi_switch::{WifiAirMedium, WifiAirPort, WifiLanConfig, WifiLanPort, WifiLanSwitch};
 
 const VIRTUAL_MTU: usize = 1514;
 
