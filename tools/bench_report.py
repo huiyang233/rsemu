@@ -32,6 +32,9 @@ def unwrap_num(val: Any) -> float | None:
 def extract_pair(val: Any) -> tuple[float | None, float | None]:
     """Return `(new, old)` from a Gungraun metric entry."""
     if isinstance(val, dict):
+        # Gungraun summary schema v7 wraps metric values under `{"values": {"new": ..., "old": ...}}`.
+        if "values" in val and isinstance(val["values"], dict):
+            return extract_pair(val["values"])
         if "left" in val or "right" in val:
             return unwrap_num(val.get("left")), unwrap_num(val.get("right"))
         if "new" in val or "old" in val:
@@ -53,8 +56,18 @@ def extract_metric_map(metrics: dict[str, Any]) -> dict[str, tuple[float | None,
 
 
 def find_callgrind_metrics(node: Any) -> dict[str, tuple[float | None, float | None]] | None:
-    """Recursively locate the metric dict containing Callgrind `Ir` / `Instructions`."""
+    """Locate the metric dict containing Callgrind `Ir` / `Instructions`."""
     if isinstance(node, dict):
+        # Prefer Gungraun v7 explicit Callgrind profile -> data.total.metrics.
+        profiles = node.get("profiles")
+        if isinstance(profiles, list):
+            for prof in profiles:
+                if isinstance(prof, dict) and prof.get("tool") == "Callgrind":
+                    data = prof.get("data")
+                    if isinstance(data, dict):
+                        total = data.get("total")
+                        if isinstance(total, dict) and isinstance(total.get("metrics"), dict):
+                            return extract_metric_map(total["metrics"])
         metrics = node.get("metrics")
         if isinstance(metrics, dict):
             # Gungraun v6/v7 stores either flat metrics (`Ir`, `Dr`, `EstimatedCycles`)
@@ -68,7 +81,7 @@ def find_callgrind_metrics(node: Any) -> dict[str, tuple[float | None, float | N
                 found = find_callgrind_metrics({"metrics": metrics["Left"]})
                 if found:
                     return found
-        # Handle Gungraun v6/v7 summaries where tool metrics sit under `summaries.total.summary.metrics`.
+        # Handle Gungraun v6/v7 summaries where tool metrics sit under `total.metrics`.
         for key in ("total", "summary", "summaries", "profiles", "callgrind"):
             if key in node:
                 found = find_callgrind_metrics(node[key])

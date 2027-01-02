@@ -36,6 +36,7 @@ impl WorkloadId {
     ];
 
     /// Stable string identifier used in JSON baselines and CLI filters.
+    #[allow(dead_code)]
     pub const fn as_str(self) -> &'static str {
         match self {
             WorkloadId::ArmCpuRtos => "bench_arm_cpu_rtos",
@@ -127,6 +128,7 @@ pub enum PreparedWorkload {
 
 /// Deterministic counters returned from running a prepared workload.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct WorkloadMetrics {
     pub insns: u64,
     pub sim_time_ps: u64,

@@ -116,14 +116,14 @@ jobs:
 
           if [ "${{ inputs.verify_repeatability }}" = "true" ] || [ "$BASE_HAS_BENCH" = "false" ]; then
             echo "mode=repeatability" >> "$GITHUB_OUTPUT"
-            rm -rf target/gungraun .perf-reps
-            mkdir -p .perf-reps
+            rm -rf target/gungraun perf-reps
+            mkdir -p perf-reps
             for i in 1 2 3; do
               echo "=== Gungraun Repeatability Run ${i}/3 ==="
               rm -rf target/gungraun
               cargo bench -p rsemu-soc --bench ci_instr_bench -- --save-summary=json
-              mkdir -p ".perf-reps/rep${i}"
-              cp -r target/gungraun/. ".perf-reps/rep${i}/"
+              mkdir -p "perf-reps/rep${i}"
+              cp -r target/gungraun/. "perf-reps/rep${i}/"
             done
           else
             echo "mode=compare" >> "$GITHUB_OUTPUT"
@@ -150,8 +150,8 @@ jobs:
         run: |
           set -euo pipefail
           EXTRA_ARGS=()
-          if [ -d ".perf-reps/rep1" ] && [ -d ".perf-reps/rep2" ] && [ -d ".perf-reps/rep3" ]; then
-            EXTRA_ARGS+=(--repeatability-dirs .perf-reps/rep1 .perf-reps/rep2 .perf-reps/rep3)
+          if [ -d "perf-reps/rep1" ] && [ -d "perf-reps/rep2" ] && [ -d "perf-reps/rep3" ]; then
+            EXTRA_ARGS+=(--repeatability-dirs perf-reps/rep1 perf-reps/rep2 perf-reps/rep3)
           fi
           python3 tools/bench_report.py \
             --perf-current perf_head.json \
@@ -170,7 +170,7 @@ jobs:
             perf_head.json
             perf_report.md
             target/gungraun/**/summary.json
-            .perf-reps/**/summary.json
+            perf-reps/**/summary.json
 
       - name: Post or update sticky PR comment
         if: github.event_name == 'pull_request'
