@@ -1234,7 +1234,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "sim-gap:dma_v1-circ-ht,eager-spi-adc-dma"
+      "issue": "#36,#37"
     },
     {
       "id": "cube-f407/ext",
@@ -1275,7 +1275,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "sim-gap:eager-spi-adc-dma,spurious-wfi-wake"
+      "issue": "#37,#38"
     },
     {
       "id": "cube-f411/ext",
@@ -1316,7 +1316,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "sim-gap:eager-spi-adc-dma,spurious-wfi-wake"
+      "issue": "#37,#38"
     },
     {
       "id": "cube-g431/ext",
@@ -1357,7 +1357,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "sim-gap:dma_v1-circ-ht,eager-spi-adc-dma"
+      "issue": "#36,#37"
     },
     {
       "id": "hal-esp32c2",
@@ -1398,7 +1398,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "sim-gap:c2-pll-ready"
+      "issue": "#39"
     },
     {
       "id": "hal-esp32c5",
@@ -1439,7 +1439,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "sim-gap:c5-clic-timg0,gpio-in,clk"
+      "issue": "#40"
     },
     {
       "id": "hal-esp32c61",
@@ -1480,7 +1480,7 @@
         "st7789": false
       },
       "status": "blocked",
-      "issue": "sim-gap:c61-clic-timg0,gpio-in"
+      "issue": "#40"
     },
     {
       "id": "hal-esp32c3/ext_periph",
@@ -1523,7 +1523,7 @@
         "st7789": true
       },
       "status": "blocked",
-      "issue": "sim-gap:c3-gpio-pulse-irq"
+      "issue": "#41"
     },
     {
       "id": "hal-esp32c6/ext_periph",
@@ -1566,7 +1566,7 @@
         "st7789": true
       },
       "status": "blocked",
-      "issue": "sim-gap:c6-systimer-irq,rng"
+      "issue": "#42,#43"
     },
     {
       "id": "hal-esp32h2/ext_periph",
@@ -1609,7 +1609,7 @@
         "st7789": true
       },
       "status": "blocked",
-      "issue": "sim-gap:h2-systimer-irq,rng"
+      "issue": "#42,#43"
     },
     {
       "id": "hal-esp32s3/ext_periph",
@@ -1652,7 +1652,7 @@
         "st7789": true
       },
       "status": "blocked",
-      "issue": "sim-gap:s3-systimer-irq"
+      "issue": "#42"
     },
     {
       "id": "hal-esp32s3/i2c_read",
